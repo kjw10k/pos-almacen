@@ -1,0 +1,424 @@
+import { sql } from "drizzle-orm";
+import {
+  bigint,
+  boolean,
+  check,
+  index,
+  integer,
+  pgTable,
+  smallint,
+  text,
+  timestamp,
+  unique,
+  uuid,
+} from "drizzle-orm/pg-core";
+
+// 1. Tiendas / Almacenes (SaaS Multi-Tenant)
+export const stores = pgTable(
+  "stores",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    name: text("name").notNull(),
+    accessCode: text("access_code").notNull(),
+    rut: text("rut"),
+    address: text("address"),
+    logoUrl: text("logo_url"),
+    primaryColor: text("primary_color").notNull().default("#10b981"),
+    ticketFooter: text("ticket_footer"),
+    ticketWidthMm: smallint("ticket_width_mm").notNull().default(80),
+    taxRate: smallint("tax_rate").notNull().default(19),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("uq_stores_access_code").on(table.accessCode),
+    index("idx_stores_access_code").on(table.accessCode),
+    check("chk_stores_name_not_empty", sql`length(trim(${table.name})) > 0`),
+    check(
+      "chk_stores_access_code_not_empty",
+      sql`length(trim(${table.accessCode})) > 0`
+    ),
+    check(
+      "chk_stores_tax_rate_range",
+      sql`${table.taxRate} >= 0 AND ${table.taxRate} <= 100`
+    ),
+    check(
+      "chk_stores_ticket_width",
+      sql`${table.ticketWidthMm} IN (58, 80)`
+    ),
+  ]
+);
+
+// 2. Productos e Inventario Actual
+export const products = pgTable(
+  "products",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    barcode: text("barcode"),
+    name: text("name").notNull(),
+    familyGroup: text("family_group"),
+    costNet: integer("cost_net").notNull().default(0),
+    salePriceGross: integer("sale_price_gross").notNull(),
+    pricingMode: text("pricing_mode").notNull().default("margin"),
+    targetMarginPercent: smallint("target_margin_percent")
+      .notNull()
+      .default(30),
+    stock: integer("stock").notNull().default(0),
+    minStock: integer("min_stock").notNull().default(0),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("uq_products_store_barcode").on(table.storeId, table.barcode),
+    index("idx_products_store_active").on(table.storeId, table.isActive),
+    index("idx_products_store_updated_at").on(table.storeId, table.updatedAt),
+    index("idx_products_store_family").on(table.storeId, table.familyGroup),
+    check(
+      "chk_products_barcode_valid",
+      sql`${table.barcode} IS NULL OR length(trim(${table.barcode})) > 0`
+    ),
+    check("chk_products_name_not_empty", sql`length(trim(${table.name})) > 0`),
+    check("chk_products_cost_net_non_negative", sql`${table.costNet} >= 0`),
+    check(
+      "chk_products_sale_price_non_negative",
+      sql`${table.salePriceGross} >= 0`
+    ),
+    check(
+      "chk_products_pricing_mode",
+      sql`${table.pricingMode} IN ('margin', 'fixed_suggested')`
+    ),
+    check(
+      "chk_products_target_margin_range",
+      sql`${table.targetMarginPercent} >= 0 AND ${table.targetMarginPercent} <= 500`
+    ),
+    check("chk_products_stock_non_negative", sql`${table.stock} >= 0`),
+    check("chk_products_min_stock_non_negative", sql`${table.minStock} >= 0`),
+  ]
+);
+
+// 3. Cabecera de Ventas (Tickets de Caja — Online y Sincronizados desde Offline)
+export const sales = pgTable(
+  "sales",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    clientSaleId: uuid("client_sale_id").notNull(),
+    netAmount: integer("net_amount").notNull(),
+    taxAmount: integer("tax_amount").notNull(),
+    totalAmount: integer("total_amount").notNull(),
+    taxRate: smallint("tax_rate").notNull().default(19),
+    paymentMethod: text("payment_method").notNull(),
+    cashReceived: integer("cash_received"),
+    changeGiven: integer("change_given"),
+    status: text("status").notNull().default("completed"),
+    soldAt: timestamp("sold_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    syncedAt: timestamp("synced_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("uq_sales_store_client_sale_id").on(
+      table.storeId,
+      table.clientSaleId
+    ),
+    index("idx_sales_store_sold_at").on(table.storeId, table.soldAt),
+    check("chk_sales_net_non_negative", sql`${table.netAmount} >= 0`),
+    check("chk_sales_tax_non_negative", sql`${table.taxAmount} >= 0`),
+    check("chk_sales_total_non_negative", sql`${table.totalAmount} >= 0`),
+    check(
+      "chk_sales_payment_method",
+      sql`${table.paymentMethod} IN ('cash', 'debit', 'credit', 'transfer')`
+    ),
+    check(
+      "chk_sales_status",
+      sql`${table.status} IN ('completed', 'voided')`
+    ),
+    check(
+      "chk_sales_tax_balance",
+      sql`${table.netAmount} + ${table.taxAmount} = ${table.totalAmount}`
+    ),
+    check(
+      "chk_sales_cash_change",
+      sql`(${table.paymentMethod} <> 'cash') OR (${table.cashReceived} IS NOT NULL AND ${table.cashReceived} >= ${table.totalAmount} AND ${table.changeGiven} = ${table.cashReceived} - ${table.totalAmount})`
+    ),
+  ]
+);
+
+// 4. Detalle de Ventas (con snapshot histórico de precios y costos)
+export const saleItems = pgTable(
+  "sale_items",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    saleId: bigint("sale_id", { mode: "number" })
+      .notNull()
+      .references(() => sales.id, { onDelete: "cascade" }),
+    productId: bigint("product_id", { mode: "number" })
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    productNameSnapshot: text("product_name_snapshot").notNull(),
+    barcodeSnapshot: text("barcode_snapshot"),
+    unitCostNetSnapshot: integer("unit_cost_net_snapshot").notNull(),
+    unitPriceGross: integer("unit_price_gross").notNull(),
+    quantity: integer("quantity").notNull(),
+    lineTotalGross: integer("line_total_gross").notNull(),
+  },
+  (table) => [
+    index("idx_sale_items_sale_id").on(table.saleId),
+    index("idx_sale_items_product_id").on(table.productId),
+    check(
+      "chk_sale_items_cost_non_negative",
+      sql`${table.unitCostNetSnapshot} >= 0`
+    ),
+    check(
+      "chk_sale_items_price_non_negative",
+      sql`${table.unitPriceGross} >= 0`
+    ),
+    check("chk_sale_items_quantity_positive", sql`${table.quantity} > 0`),
+    check(
+      "chk_sale_items_line_total",
+      sql`${table.lineTotalGross} = ${table.unitPriceGross} * ${table.quantity}`
+    ),
+  ]
+);
+
+// 5. Kardex / Movimientos de Stock (Auditoría inmutable y base para Facturas IA Fase 2)
+export const stockMovements = pgTable(
+  "stock_movements",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    productId: bigint("product_id", { mode: "number" })
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    movementType: text("movement_type").notNull(),
+    quantityDelta: integer("quantity_delta").notNull(),
+    stockAfter: integer("stock_after").notNull(),
+    unitCostNet: integer("unit_cost_net"),
+    referenceType: text("reference_type"),
+    referenceId: bigint("reference_id", { mode: "number" }),
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_stock_movements_product_created").on(
+      table.productId,
+      table.createdAt
+    ),
+    index("idx_stock_movements_store_created").on(
+      table.storeId,
+      table.createdAt
+    ),
+    check(
+      "chk_stock_movements_type",
+      sql`${table.movementType} IN ('initial', 'sale', 'manual_entry', 'adjustment', 'invoice_entry', 'void_reversal')`
+    ),
+    check(
+      "chk_stock_movements_delta_nonzero",
+      sql`${table.quantityDelta} <> 0`
+    ),
+    check(
+      "chk_stock_movements_stock_after_non_negative",
+      sql`${table.stockAfter} >= 0`
+    ),
+    check(
+      "chk_stock_movements_cost_non_negative",
+      sql`${table.unitCostNet} IS NULL OR ${table.unitCostNet} >= 0`
+    ),
+  ]
+);
+
+// 6. Facturas de Proveedores (Ingesta IA Fase 2 — Revisión Humana Obligatoria)
+export const supplierInvoices = pgTable(
+  "supplier_invoices",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    supplierName: text("supplier_name").notNull(),
+    supplierRut: text("supplier_rut"),
+    folioNumber: text("folio_number"),
+    invoiceDate: text("invoice_date"),
+    netTotal: integer("net_total").notNull().default(0),
+    taxTotal: integer("tax_total").notNull().default(0),
+    grossTotal: integer("gross_total").notNull().default(0),
+    status: text("status").notNull().default("confirmed"),
+    confirmedAt: timestamp("confirmed_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_supplier_invoices_store_created").on(
+      table.storeId,
+      table.createdAt
+    ),
+    check(
+      "chk_supplier_invoices_name_not_empty",
+      sql`length(trim(${table.supplierName})) > 0`
+    ),
+    check(
+      "chk_supplier_invoices_status",
+      sql`${table.status} IN ('draft', 'confirmed')`
+    ),
+    check("chk_supplier_invoices_net_non_negative", sql`${table.netTotal} >= 0`),
+    check("chk_supplier_invoices_tax_non_negative", sql`${table.taxTotal} >= 0`),
+    check(
+      "chk_supplier_invoices_gross_non_negative",
+      sql`${table.grossTotal} >= 0`
+    ),
+  ]
+);
+
+// 7. Detalle de Facturas de Proveedores confirmadas
+export const supplierInvoiceItems = pgTable(
+  "supplier_invoice_items",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    invoiceId: bigint("invoice_id", { mode: "number" })
+      .notNull()
+      .references(() => supplierInvoices.id, { onDelete: "cascade" }),
+    productId: bigint("product_id", { mode: "number" })
+      .notNull()
+      .references(() => products.id, { onDelete: "restrict" }),
+    rawCode: text("raw_code"),
+    rawDescription: text("raw_description").notNull(),
+    quantity: integer("quantity").notNull(),
+    unitCostNet: integer("unit_cost_net").notNull(),
+    discountNet: integer("discount_net").notNull().default(0),
+    lineTotalNet: integer("line_total_net").notNull(),
+  },
+  (table) => [
+    index("idx_supplier_invoice_items_invoice_id").on(table.invoiceId),
+    index("idx_supplier_invoice_items_product_id").on(table.productId),
+    check("chk_supplier_invoice_items_qty_pos", sql`${table.quantity} > 0`),
+    check(
+      "chk_supplier_invoice_items_cost_non_neg",
+      sql`${table.unitCostNet} >= 0`
+    ),
+    check(
+      "chk_supplier_invoice_items_discount_non_neg",
+      sql`${table.discountNet} >= 0`
+    ),
+    check(
+      "chk_supplier_invoice_items_total_non_neg",
+      sql`${table.lineTotalNet} >= 0`
+    ),
+  ]
+);
+
+// 8. Sesiones temporales QR para subir foto de factura desde el celular al PC
+export const invoiceUploadSessions = pgTable(
+  "invoice_upload_sessions",
+  {
+    token: uuid("token").defaultRandom().primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    status: text("status").notNull().default("waiting"),
+    fileName: text("file_name"),
+    mimeType: text("mime_type"),
+    fileBase64: text("file_base64"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_invoice_upload_sessions_store_created").on(
+      table.storeId,
+      table.createdAt
+    ),
+    index("idx_invoice_upload_sessions_expires_at").on(table.expiresAt),
+    check(
+      "chk_invoice_upload_sessions_status",
+      sql`${table.status} IN ('waiting', 'uploaded', 'consumed', 'expired')`
+    ),
+  ]
+);
+
+// 9. Memoria de Proveedores (Aprendizaje automático SKU/descripción -> producto del catálogo)
+export const supplierProductAliases = pgTable(
+  "supplier_product_aliases",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    supplierRut: text("supplier_rut"),
+    supplierSku: text("supplier_sku"),
+    supplierDescription: text("supplier_description").notNull(),
+    productId: bigint("product_id", { mode: "number" })
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    unitsPerPack: integer("units_per_pack").notNull().default(1),
+    unpackToUnits: boolean("unpack_to_units").notNull().default(false),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_supplier_aliases_store_rut_sku").on(
+      table.storeId,
+      table.supplierRut,
+      table.supplierSku
+    ),
+    index("idx_supplier_aliases_store_product").on(
+      table.storeId,
+      table.productId
+    ),
+    check(
+      "chk_supplier_aliases_desc_not_empty",
+      sql`length(trim(${table.supplierDescription})) > 0`
+    ),
+    check(
+      "chk_supplier_aliases_units_per_pack_pos",
+      sql`${table.unitsPerPack} >= 1`
+    ),
+  ]
+);
+
+export type StoreRow = typeof stores.$inferSelect;
+export type ProductRow = typeof products.$inferSelect;
+export type SaleRow = typeof sales.$inferSelect;
+export type SaleItemRow = typeof saleItems.$inferSelect;
+export type StockMovementRow = typeof stockMovements.$inferSelect;
+export type SupplierInvoiceRow = typeof supplierInvoices.$inferSelect;
+export type SupplierInvoiceItemRow = typeof supplierInvoiceItems.$inferSelect;
+export type InvoiceUploadSessionRow = typeof invoiceUploadSessions.$inferSelect;
+export type SupplierProductAliasRow = typeof supplierProductAliases.$inferSelect;

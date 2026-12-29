@@ -1,0 +1,55 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1798562605439,
+      "tag": "0000_init_pos_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1798564953559,
+      "tag": "0001_phase2_invoices_and_store_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1798566014206,
+      "tag": "0002_add_supplier_product_aliases",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1798566452604,
+      "tag": "0003_add_product_pricing_rules",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1798566994340,
+      "tag": "0004_add_product_family_group",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798568612561,
+      "tag": "0005_add_alias_pack_unpack",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798577415077,
+      "tag": "0006_saas_multi_tenant_stores",
+      "breakpoints": true
+    }
+  ]
+}

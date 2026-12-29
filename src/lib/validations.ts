@@ -1,0 +1,385 @@
+import { z } from "zod";
+import { breakdownGrossCLP } from "./currency";
+
+export const paymentMethodSchema = z.enum([
+  "cash",
+  "debit",
+  "credit",
+  "transfer",
+]);
+
+export const syncSaleItemSchema = z
+  .object({
+    productId: z.number().int().positive(),
+    productNameSnapshot: z.string().trim().min(1).max(200),
+    barcodeSnapshot: z.string().trim().min(1).max(80).nullable(),
+    unitCostNetSnapshot: z.number().int().min(0),
+    unitPriceGross: z.number().int().min(0),
+    quantity: z.number().int().positive(),
+    lineTotalGross: z.number().int().min(0),
+  })
+  .refine((item) => item.lineTotalGross === item.unitPriceGross * item.quantity, {
+    message: "lineTotalGross debe ser igual a unitPriceGross * quantity",
+  });
+
+export const syncSalePayloadSchema = z
+  .object({
+    clientSaleId: z.string().uuid(),
+    soldAt: z.string().datetime({ offset: true }),
+    paymentMethod: paymentMethodSchema,
+    cashReceived: z.number().int().min(0).nullable(),
+    changeGiven: z.number().int().min(0).nullable(),
+    netAmount: z.number().int().min(0),
+    taxAmount: z.number().int().min(0),
+    totalAmount: z.number().int().min(0),
+    taxRate: z.literal(19),
+    items: z.array(syncSaleItemSchema).min(1, "La venta debe tener al menos 1 producto"),
+  })
+  .superRefine((data, ctx) => {
+    const itemsTotal = data.items.reduce(
+      (sum, item) => sum + item.lineTotalGross,
+      0
+    );
+    if (itemsTotal !== data.totalAmount) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "El totalAmount no coincide con la suma de las líneas",
+        path: ["totalAmount"],
+      });
+    }
+
+    if (data.netAmount + data.taxAmount !== data.totalAmount) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "netAmount + taxAmount debe cuadrar exactamente con totalAmount",
+        path: ["taxAmount"],
+      });
+    }
+
+    const expected = breakdownGrossCLP(data.totalAmount);
+    if (
+      data.netAmount !== expected.netAmount ||
+      data.taxAmount !== expected.taxAmount
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Desglose de IVA 19% no cumple la fórmula estándar CLP",
+        path: ["netAmount"],
+      });
+    }
+
+    if (data.paymentMethod === "cash") {
+      if (data.cashReceived === null || data.cashReceived < data.totalAmount) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "El efectivo recibido debe ser mayor o igual al total",
+          path: ["cashReceived"],
+        });
+      } else if (data.changeGiven !== data.cashReceived - data.totalAmount) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "El vuelto calculado no cuadra con el efectivo recibido",
+          path: ["changeGiven"],
+        });
+      }
+    } else if (data.cashReceived !== null || data.changeGiven !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Solo pagos en efectivo registran cashReceived y changeGiven",
+        path: ["paymentMethod"],
+      });
+    }
+  });
+
+export type SyncSalePayload = z.infer<typeof syncSalePayloadSchema>;
+
+const optionalBarcodeSchema = z
+  .string()
+  .trim()
+  .max(80, "Código de barras demasiado largo")
+  .optional()
+  .nullable()
+  .transform((v) => (v && v.length > 0 ? v : null));
+
+export const pricingModeSchema = z.enum(["margin", "fixed_suggested"]);
+
+const optionalFamilyGroupSchema = z
+  .string()
+  .trim()
+  .max(120, "La familia no puede superar 120 caracteres")
+  .optional()
+  .nullable()
+  .transform((v) => (v && v.length > 0 ? v : null));
+
+export const createProductSchema = z.object({
+  barcode: optionalBarcodeSchema,
+  name: z
+    .string()
+    .trim()
+    .min(1, "El nombre del producto es obligatorio")
+    .max(160, "El nombre no puede superar 160 caracteres"),
+  familyGroup: optionalFamilyGroupSchema,
+  costNet: z.number().int("Costo neto debe ser entero CLP").min(0, "Costo no puede ser negativo"),
+  salePriceGross: z
+    .number()
+    .int("Precio venta debe ser entero CLP")
+    .min(0, "Precio no puede ser negativo"),
+  pricingMode: pricingModeSchema.default("margin"),
+  targetMarginPercent: z
+    .number()
+    .int("Margen objetivo debe ser entero")
+    .min(0, "Margen no puede ser negativo")
+    .max(500, "Margen no puede superar 500%")
+    .default(30),
+  stock: z.number().int("Stock debe ser entero").min(0, "Stock inicial no puede ser negativo"),
+  minStock: z
+    .number()
+    .int("Stock mínimo debe ser entero")
+    .min(0, "Stock mínimo no puede ser negativo"),
+});
+
+export type CreateProductInput = z.infer<typeof createProductSchema>;
+
+export const updateProductSchema = z.object({
+  id: z.number().int().positive(),
+  barcode: optionalBarcodeSchema,
+  name: z
+    .string()
+    .trim()
+    .min(1, "El nombre del producto es obligatorio")
+    .max(160, "El nombre no puede superar 160 caracteres"),
+  familyGroup: optionalFamilyGroupSchema,
+  costNet: z.number().int("Costo neto debe ser entero CLP").min(0, "Costo no puede ser negativo"),
+  salePriceGross: z
+    .number()
+    .int("Precio venta debe ser entero CLP")
+    .min(0, "Precio no puede ser negativo"),
+  pricingMode: pricingModeSchema.default("margin"),
+  targetMarginPercent: z
+    .number()
+    .int("Margen objetivo debe ser entero")
+    .min(0, "Margen no puede ser negativo")
+    .max(500, "Margen no puede superar 500%")
+    .default(30),
+  minStock: z
+    .number()
+    .int("Stock mínimo debe ser entero")
+    .min(0, "Stock mínimo no puede ser negativo"),
+  isActive: z.boolean().optional(),
+});
+
+export type UpdateProductInput = z.infer<typeof updateProductSchema>;
+
+export const bulkUpdatePricesSchema = z.discriminatedUnion("mode", [
+  z.object({
+    mode: z.literal("set_exact"),
+    productIds: z
+      .array(z.number().int().positive())
+      .min(1, "Selecciona al menos 1 producto"),
+    exactPriceGross: z
+      .number()
+      .int("El precio debe ser un entero CLP")
+      .min(0, "El precio no puede ser negativo"),
+  }),
+  z.object({
+    mode: z.literal("adjust_fixed"),
+    productIds: z
+      .array(z.number().int().positive())
+      .min(1, "Selecciona al menos 1 producto"),
+    deltaAmount: z
+      .number()
+      .int("El ajuste debe ser un entero CLP")
+      .refine((v) => v !== 0, "El monto de ajuste no puede ser 0"),
+  }),
+  z.object({
+    mode: z.literal("adjust_percent"),
+    productIds: z
+      .array(z.number().int().positive())
+      .min(1, "Selecciona al menos 1 producto"),
+    percentDelta: z
+      .number()
+      .min(-95, "No puedes reducir más del 95%")
+      .max(500, "No puedes aumentar más del 500%")
+      .refine((v) => v !== 0, "El porcentaje no puede ser 0"),
+  }),
+]);
+
+export type BulkUpdatePricesInput = z.infer<typeof bulkUpdatePricesSchema>;
+
+export const registerStockEntrySchema = z.object({
+  productId: z.number().int().positive(),
+  movementType: z.enum(["manual_entry", "adjustment"]),
+  quantityDelta: z
+    .number()
+    .int("Cantidad debe ser un número entero")
+    .refine((val) => val !== 0, "La variación de stock no puede ser 0"),
+  unitCostNet: z.number().int().min(0).nullable().optional(),
+  note: z
+    .string()
+    .trim()
+    .max(300, "La nota no puede superar 300 caracteres")
+    .optional()
+    .nullable()
+    .transform((v) => (v && v.length > 0 ? v : null)),
+});
+
+export type RegisterStockEntryInput = z.infer<typeof registerStockEntrySchema>;
+
+const optionalShortText = (maxLen: number) =>
+  z
+    .string()
+    .trim()
+    .max(maxLen)
+    .optional()
+    .nullable()
+    .transform((v) => (v && v.length > 0 ? v : null));
+
+export const updateStoreSettingsSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, "El nombre del almacén es obligatorio")
+    .max(120, "El nombre no puede superar 120 caracteres"),
+  rut: optionalShortText(30),
+  address: optionalShortText(200),
+  logoUrl: z
+    .string()
+    .max(220_000, "El logo es demasiado pesado. Sube una imagen más liviana.")
+    .optional()
+    .nullable()
+    .transform((v) => (v && v.trim().length > 0 ? v.trim() : null)),
+  primaryColor: z
+    .string()
+    .trim()
+    .regex(/^#[0-9a-fA-F]{6}$/, "Color principal debe ser hexadecimal (#RRGGBB)")
+    .default("#10b981"),
+  ticketFooter: optionalShortText(260),
+  ticketWidthMm: z.union([z.literal(58), z.literal(80)]),
+});
+
+export type UpdateStoreSettingsInput = z.infer<
+  typeof updateStoreSettingsSchema
+>;
+
+const confirmInvoiceItemExistingSchema = z.object({
+  mode: z.literal("match_existing"),
+  productId: z.number().int().positive(),
+  rawCode: optionalBarcodeSchema,
+  rawDescription: z.string().trim().min(1).max(240),
+  quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
+  unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
+  discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
+  unitsPerPack: z.number().int().min(1).max(10000).default(1),
+  unpackToUnits: z.boolean().default(false),
+  newBarcode: z
+    .string()
+    .trim()
+    .max(80, "Código de barras demasiado largo")
+    .nullable()
+    .optional(),
+  newSalePriceGross: z.number().int().min(0).optional(),
+});
+
+const confirmInvoiceItemNewSchema = z.object({
+  mode: z.literal("create_new"),
+  rawCode: optionalBarcodeSchema,
+  rawDescription: z.string().trim().min(1).max(240),
+  newProductName: z
+    .string()
+    .trim()
+    .min(1, "El nombre del nuevo producto es obligatorio")
+    .max(160),
+  newBarcode: optionalBarcodeSchema,
+  newSalePriceGross: z
+    .number()
+    .int("Precio de venta debe ser entero CLP")
+    .min(0, "Precio de venta no puede ser negativo"),
+  newPricingMode: pricingModeSchema.default("margin"),
+  newTargetMarginPercent: z.number().int().min(0).max(500).default(30),
+  newMinStock: z.number().int().min(0).default(5),
+  quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
+  unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
+  discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
+  unitsPerPack: z.number().int().min(1).max(10000).default(1),
+  unpackToUnits: z.boolean().default(false),
+});
+
+export const confirmInvoicePayloadSchema = z.object({
+  supplierName: z
+    .string()
+    .trim()
+    .min(1, "El nombre del proveedor es obligatorio")
+    .max(160),
+  supplierRut: optionalShortText(30),
+  folioNumber: optionalShortText(60),
+  invoiceDate: optionalShortText(30),
+  items: z
+    .array(
+      z.discriminatedUnion("mode", [
+        confirmInvoiceItemExistingSchema,
+        confirmInvoiceItemNewSchema,
+      ])
+    )
+    .min(1, "Debes incluir al menos 1 producto para ingresar al inventario"),
+});
+
+export type ConfirmInvoicePayload = z.infer<typeof confirmInvoicePayloadSchema>;
+
+export const importCatalogProductRowSchema = z.object({
+  action: z.enum(["create_new", "update_existing"]).default("create_new"),
+  matchedProductId: z.number().int().positive().nullable().optional(),
+  barcode: optionalBarcodeSchema,
+  name: z
+    .string()
+    .trim()
+    .min(1, "El nombre del producto es obligatorio")
+    .max(160, "El nombre no puede superar 160 caracteres"),
+  familyGroup: optionalFamilyGroupSchema,
+  costNet: z.number().int().min(0),
+  salePriceGross: z.number().int().min(0),
+  stock: z.number().int().min(0),
+  minStock: z.number().int().min(0).default(5),
+  pricingMode: pricingModeSchema.default("margin"),
+  targetMarginPercent: z.number().int().min(0).max(500).default(30),
+});
+
+export const importCatalogProductsSchema = z.object({
+  duplicatePolicy: z
+    .enum(["skip", "update_info", "update_add_stock"])
+    .default("update_add_stock"),
+  rows: z
+    .array(importCatalogProductRowSchema)
+    .min(1, "Debes seleccionar al menos 1 producto para importar.")
+    .max(1000, "Máximo 1.000 productos por importación."),
+});
+
+export type ImportCatalogProductsInput = z.infer<
+  typeof importCatalogProductsSchema
+>;
+
+export const bulkRenameProductsSchema = z.object({
+  updates: z
+    .array(
+      z.object({
+        id: z.number().int().positive(),
+        name: z
+          .string()
+          .trim()
+          .min(1, "El nombre no puede estar vacío")
+          .max(160, "El nombre no puede superar 160 caracteres"),
+        familyGroup: z
+          .string()
+          .trim()
+          .max(120)
+          .nullable()
+          .optional()
+          .transform((v) =>
+            v === undefined ? undefined : v && v.length > 0 ? v : null
+          ),
+      })
+    )
+    .min(1, "Selecciona al menos 1 producto para renombrar.")
+    .max(1000, "Máximo 1.000 productos por lote."),
+});
+
+export type BulkRenameProductsInput = z.infer<typeof bulkRenameProductsSchema>;

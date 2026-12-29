@@ -1,0 +1,12 @@
+.neon
+node_modules/
+.env
+.env.local
+.env*.local
+.next/
+out/
+public/sw.js
+public/sw.js.map
+public/swe-worker-*.js
+public/swe-worker-*.js.map
+tsconfig.tsbuildinfo

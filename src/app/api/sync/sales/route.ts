@@ -1,0 +1,299 @@
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { NextRequest, NextResponse } from "next/server";
+import { db } from "@/db";
+import { products, saleItems, sales, stockMovements } from "@/db/schema";
+import { getActiveStore, StoreAuthError } from "@/db/store";
+import type { SaleConflictItem } from "@/lib/offline/db";
+import { syncSalePayloadSchema } from "@/lib/validations";
+
+export const dynamic = "force-dynamic";
+
+class InsufficientStockConflictError extends Error {
+  public readonly conflicts: SaleConflictItem[];
+
+  constructor(conflicts: SaleConflictItem[]) {
+    super(
+      "Stock insuficiente en Neon Postgres para completar la sincronización de esta venta."
+    );
+    this.name = "InsufficientStockConflictError";
+    this.conflicts = conflicts;
+  }
+}
+
+function isUniqueViolation(err: unknown): boolean {
+  if (typeof err !== "object" || err === null) return false;
+  const maybePg = err as { code?: string; cause?: { code?: string } };
+  return maybePg.code === "23505" || maybePg.cause?.code === "23505";
+}
+
+export async function POST(request: NextRequest) {
+  let rawBody: unknown;
+  try {
+    rawBody = await request.json();
+  } catch {
+    return NextResponse.json(
+      { error: "JSON inválido en solicitud de sincronización" },
+      { status: 400 }
+    );
+  }
+
+  const parsed = syncSalePayloadSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return NextResponse.json(
+      {
+        error: "Datos de venta inválidos",
+        details: parsed.error.issues.map((i) => ({
+          path: i.path.join("."),
+          message: i.message,
+        })),
+      },
+      { status: 400 }
+    );
+  }
+
+  const payload = parsed.data;
+
+  try {
+    const store = await getActiveStore();
+
+    const result = await db.transaction(async (tx) => {
+      // 1. Verificación de idempotencia por (store_id, client_sale_id)
+      const [existingSale] = await tx
+        .select({
+          id: sales.id,
+          syncedAt: sales.syncedAt,
+        })
+        .from(sales)
+        .where(
+          and(
+            eq(sales.storeId, store.id),
+            eq(sales.clientSaleId, payload.clientSaleId)
+          )
+        )
+        .limit(1);
+
+      if (existingSale) {
+        return {
+          status: "already_synced" as const,
+          serverSaleId: existingSale.id,
+          syncedAt: existingSale.syncedAt.toISOString(),
+        };
+      }
+
+      // 2. Agrupar cantidades por product_id y ordenar ASC para prevenir deadlocks
+      const qtyByProduct = new Map<
+        number,
+        { qty: number; fallbackName: string; unitCostNet: number }
+      >();
+
+      for (const item of payload.items) {
+        const current = qtyByProduct.get(item.productId);
+        if (current) {
+          current.qty += item.quantity;
+        } else {
+          qtyByProduct.set(item.productId, {
+            qty: item.quantity,
+            fallbackName: item.productNameSnapshot,
+            unitCostNet: item.unitCostNetSnapshot,
+          });
+        }
+      }
+
+      const orderedProductIds = Array.from(qtyByProduct.keys()).sort(
+        (a, b) => a - b
+      );
+
+      // 3. Descuento atómico con guarda WHERE stock >= qty (y CHECK (stock >= 0) en Postgres)
+      const stockAfterByProduct = new Map<number, number>();
+      const failedProductIds: number[] = [];
+
+      for (const productId of orderedProductIds) {
+        const entry = qtyByProduct.get(productId);
+        if (!entry) continue;
+
+        const updatedRows = await tx
+          .update(products)
+          .set({
+            stock: sql`${products.stock} - ${entry.qty}`,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              eq(products.id, productId),
+              eq(products.storeId, store.id),
+              sql`${products.stock} >= ${entry.qty}`
+            )
+          )
+          .returning({
+            id: products.id,
+            stock: products.stock,
+          });
+
+        if (updatedRows.length === 0) {
+          failedProductIds.push(productId);
+        } else {
+          stockAfterByProduct.set(productId, updatedRows[0].stock);
+        }
+      }
+
+      if (failedProductIds.length > 0) {
+        // Inspeccionar stock real en servidor para informar al cajero el conflicto exacto
+        const serverProducts = await tx
+          .select({
+            id: products.id,
+            name: products.name,
+            stock: products.stock,
+          })
+          .from(products)
+          .where(
+            and(
+              eq(products.storeId, store.id),
+              inArray(products.id, orderedProductIds)
+            )
+          );
+
+        const serverMap = new Map(serverProducts.map((p) => [p.id, p]));
+        const conflicts: SaleConflictItem[] = [];
+
+        for (const productId of orderedProductIds) {
+          const entry = qtyByProduct.get(productId);
+          if (!entry) continue;
+
+          if (failedProductIds.includes(productId)) {
+            const serverRow = serverMap.get(productId);
+            conflicts.push({
+              productId,
+              productName: serverRow?.name ?? entry.fallbackName,
+              requestedQty: entry.qty,
+              availableStock: serverRow?.stock ?? 0,
+            });
+          }
+        }
+
+        // Lanza error para disparar ROLLBACK automático de toda la transacción
+        throw new InsufficientStockConflictError(conflicts);
+      }
+
+      // 4. Insertar cabecera de venta
+      const [insertedSale] = await tx
+        .insert(sales)
+        .values({
+          storeId: store.id,
+          clientSaleId: payload.clientSaleId,
+          netAmount: payload.netAmount,
+          taxAmount: payload.taxAmount,
+          totalAmount: payload.totalAmount,
+          taxRate: payload.taxRate,
+          paymentMethod: payload.paymentMethod,
+          cashReceived: payload.cashReceived,
+          changeGiven: payload.changeGiven,
+          status: "completed",
+          soldAt: new Date(payload.soldAt),
+          syncedAt: new Date(),
+        })
+        .returning({
+          id: sales.id,
+          syncedAt: sales.syncedAt,
+        });
+
+      // 5. Insertar detalle histórico de venta (sale_items)
+      await tx.insert(saleItems).values(
+        payload.items.map((item) => ({
+          saleId: insertedSale.id,
+          productId: item.productId,
+          productNameSnapshot: item.productNameSnapshot,
+          barcodeSnapshot: item.barcodeSnapshot,
+          unitCostNetSnapshot: item.unitCostNetSnapshot,
+          unitPriceGross: item.unitPriceGross,
+          quantity: item.quantity,
+          lineTotalGross: item.lineTotalGross,
+        }))
+      );
+
+      // 6. Registrar movimientos inmutables en Kardex (stock_movements)
+      await tx.insert(stockMovements).values(
+        orderedProductIds.map((productId) => {
+          const entry = qtyByProduct.get(productId)!;
+          return {
+            storeId: store.id,
+            productId,
+            movementType: "sale" as const,
+            quantityDelta: -entry.qty,
+            stockAfter: stockAfterByProduct.get(productId) ?? 0,
+            unitCostNet: entry.unitCostNet,
+            referenceType: "sale",
+            referenceId: insertedSale.id,
+            note: `Venta POS #${insertedSale.id}`,
+          };
+        })
+      );
+
+      return {
+        status: "synced" as const,
+        serverSaleId: insertedSale.id,
+        syncedAt: insertedSale.syncedAt.toISOString(),
+      };
+    });
+
+    return NextResponse.json(result, {
+      status: 200,
+      headers: { "Cache-Control": "no-store" },
+    });
+  } catch (err) {
+    if (err instanceof StoreAuthError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    if (err instanceof InsufficientStockConflictError) {
+      return NextResponse.json(
+        {
+          error: err.message,
+          code: "INSUFFICIENT_STOCK",
+          conflicts: err.conflicts,
+        },
+        {
+          status: 409,
+          headers: { "Cache-Control": "no-store" },
+        }
+      );
+    }
+
+    // Condición de carrera simultánea sobre client_sale_id -> resolver idempotentemente
+    if (isUniqueViolation(err)) {
+      try {
+        const store = await getActiveStore();
+        const [existing] = await db
+          .select({ id: sales.id, syncedAt: sales.syncedAt })
+          .from(sales)
+          .where(
+            and(
+              eq(sales.storeId, store.id),
+              eq(sales.clientSaleId, payload.clientSaleId)
+            )
+          )
+          .limit(1);
+
+        if (existing) {
+          return NextResponse.json(
+            {
+              status: "already_synced",
+              serverSaleId: existing.id,
+              syncedAt: existing.syncedAt.toISOString(),
+            },
+            { status: 200 }
+          );
+        }
+      } catch {
+        // Fall through to 500
+      }
+    }
+
+    console.error("[POST /api/sync/sales] Error:", err);
+    return NextResponse.json(
+      { error: "Error interno sincronizando la venta con Neon Postgres." },
+      { status: 500 }
+    );
+  }
+}

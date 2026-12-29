@@ -1,0 +1,578 @@
+"use client";
+
+import { useLiveQuery } from "dexie-react-hooks";
+import {
+  CheckCircle2,
+  ImagePlus,
+  Palette,
+  Printer,
+  Save,
+  Settings,
+  Store,
+  Trash2,
+  WifiOff,
+} from "lucide-react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  getStoreSettingsAction,
+  updateStoreSettingsAction,
+} from "@/actions/store";
+import { formatCLP } from "@/lib/currency";
+import {
+  BRAND_COLOR_PRESETS,
+  normalizeHexColor,
+  resizeStoreLogoFile,
+} from "@/lib/logo-resize";
+import {
+  posDb,
+  saveLastStoreBranding,
+  SYNC_META_KEYS,
+  type LocalStoreInfo,
+} from "@/lib/offline/db";
+import {
+  getSyncEngineState,
+  pullCatalogDelta,
+  subscribeSyncEngine,
+  type SyncEngineState,
+} from "@/lib/offline/sync-engine";
+import {
+  DEFAULT_STORE_INFO,
+  printThermalTicket,
+} from "@/lib/thermal-ticket";
+
+export default function ConfiguracionPage() {
+  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [name, setName] = useState(DEFAULT_STORE_INFO.name);
+  const [rut, setRut] = useState("");
+  const [address, setAddress] = useState("");
+  const [logoUrl, setLogoUrl] = useState<string | null>(null);
+  const [primaryColor, setPrimaryColor] = useState<string>("#10b981");
+  const [ticketFooter, setTicketFooter] = useState(
+    DEFAULT_STORE_INFO.ticketFooter ?? "¡Gracias por su compra!"
+  );
+  const [ticketWidthMm, setTicketWidthMm] = useState<58 | 80>(80);
+  const logoInputRef = useRef<HTMLInputElement>(null);
+
+  const [initialized, setInitialized] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+
+  useEffect(() => {
+    return subscribeSyncEngine(setSyncState);
+  }, []);
+
+  // Leer configuración local desde Dexie.js (disponible incluso offline)
+  const localStore = useLiveQuery(async () => {
+    const rec = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
+    if (!rec?.value) return null;
+    try {
+      return JSON.parse(rec.value) as LocalStoreInfo;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  // Hidratar formulario desde Neon si online, o desde Dexie si offline
+  useEffect(() => {
+    if (initialized) return;
+
+    let active = true;
+    async function load() {
+      if (syncState.isOnline) {
+        const res = await getStoreSettingsAction();
+        if (active && res.ok && res.data) {
+          setName(res.data.name);
+          setRut(res.data.rut ?? "");
+          setAddress(res.data.address ?? "");
+          setLogoUrl(res.data.logoUrl ?? null);
+          setPrimaryColor(normalizeHexColor(res.data.primaryColor));
+          setTicketFooter(res.data.ticketFooter ?? "¡Gracias por su compra!");
+          setTicketWidthMm(res.data.ticketWidthMm === 58 ? 58 : 80);
+          setInitialized(true);
+          return;
+        }
+      }
+      if (active && localStore) {
+        setName(localStore.name);
+        setRut(localStore.rut ?? "");
+        setAddress(localStore.address ?? "");
+        setLogoUrl(localStore.logoUrl ?? null);
+        setPrimaryColor(normalizeHexColor(localStore.primaryColor));
+        setTicketFooter(localStore.ticketFooter ?? "¡Gracias por su compra!");
+        setTicketWidthMm(localStore.ticketWidthMm === 58 ? 58 : 80);
+        setInitialized(true);
+      }
+    }
+
+    void load();
+    return () => {
+      active = false;
+    };
+  }, [initialized, syncState.isOnline, localStore]);
+
+  async function handleLogoSelected(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setMessage(null);
+    try {
+      const resized = await resizeStoreLogoFile(file);
+      setLogoUrl(resized);
+    } catch (err) {
+      setMessage({
+        type: "error",
+        text:
+          err instanceof Error
+            ? err.message
+            : "No se pudo procesar la imagen del logo.",
+      });
+    }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setMessage(null);
+
+    if (!syncState.isOnline) {
+      setMessage({
+        type: "error",
+        text: "Necesitas conexión a internet para guardar la configuración en Neon.",
+      });
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const cleanColor = normalizeHexColor(primaryColor);
+      const res = await updateStoreSettingsAction({
+        name: name.trim(),
+        rut: rut.trim() || null,
+        address: address.trim() || null,
+        logoUrl,
+        primaryColor: cleanColor,
+        ticketFooter: ticketFooter.trim() || null,
+        ticketWidthMm,
+      });
+
+      if (!res.ok || !res.data) {
+        setMessage({
+          type: "error",
+          text: res.error ?? "No se pudo guardar la configuración.",
+        });
+        return;
+      }
+
+      // Actualizar Dexie.js y branding del login inmediatamente
+      await posDb.syncMeta.put({
+        key: SYNC_META_KEYS.ACTIVE_STORE,
+        value: JSON.stringify(res.data),
+      });
+      saveLastStoreBranding({
+        name: res.data.name,
+        logoUrl: res.data.logoUrl ?? null,
+        primaryColor: normalizeHexColor(res.data.primaryColor),
+      });
+      void pullCatalogDelta();
+
+      setMessage({
+        type: "success",
+        text: "Configuración e identidad visual guardadas y sincronizadas en Caja.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const previewStore: LocalStoreInfo = {
+    id: localStore?.id ?? "preview",
+    name: name.trim() || "Mi Almacén",
+    rut: rut.trim() || null,
+    address: address.trim() || null,
+    logoUrl,
+    primaryColor: normalizeHexColor(primaryColor),
+    ticketFooter: ticketFooter.trim() || "¡Gracias por su compra!",
+    ticketWidthMm,
+    taxRate: 19,
+  };
+
+  function handleTestPrint() {
+    printThermalTicket({
+      store: previewStore,
+      widthMm: ticketWidthMm,
+      sale: {
+        ticketNumber: "#PRUEBA-001",
+        soldAt: new Date().toISOString(),
+        paymentMethod: "cash",
+        cashReceived: 5000,
+        changeGiven: 1410,
+        netAmount: 3017,
+        taxAmount: 573,
+        totalAmount: 3590,
+        items: [
+          {
+            productNameSnapshot: "Coca-Cola Original 1.5L",
+            quantity: 1,
+            unitPriceGross: 2190,
+            lineTotalGross: 2190,
+          },
+          {
+            productNameSnapshot: "Pan Marraqueta (kg)",
+            quantity: 1,
+            unitPriceGross: 1400,
+            lineTotalGross: 1400,
+          },
+        ],
+      },
+    });
+  }
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6 p-4 sm:p-6">
+      <div>
+        <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
+          <Settings className="h-7 w-7 text-emerald-600" />
+          Configuración del Almacén y Ticket
+        </h1>
+        <p className="mt-1 text-base text-slate-600">
+          Personaliza los datos de tu negocio para la barra superior y el
+          comprobante térmico de caja (58mm / 80mm).
+        </p>
+      </div>
+
+      {!syncState.isOnline && (
+        <div className="flex items-center gap-3 rounded-xl border-2 border-orange-300 bg-orange-50 px-4 py-3 text-sm font-medium text-orange-950">
+          <WifiOff className="h-5 w-5 shrink-0 text-orange-600" />
+          <span>
+            Modo sin internet: puedes ver tus datos guardados y probar la
+            impresión, pero editar requiere conexión con Neon.
+          </span>
+        </div>
+      )}
+
+      {message && (
+        <div
+          className={`flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm font-semibold ${
+            message.type === "success"
+              ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+              : "border-red-300 bg-red-50 text-red-800"
+          }`}
+        >
+          {message.type === "success" && (
+            <CheckCircle2 className="h-5 w-5 shrink-0 text-emerald-600" />
+          )}
+          <span>{message.text}</span>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Formulario */}
+        <form
+          onSubmit={handleSubmit}
+          className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs lg:col-span-7"
+        >
+          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+            <Store className="h-5 w-5 text-emerald-600" />
+            <h2 className="text-base font-extrabold text-slate-900">
+              Datos del Almacén
+            </h2>
+          </div>
+
+          <div>
+            <label
+              htmlFor="store-name"
+              className="mb-1.5 block text-sm font-bold tracking-wide text-slate-700 uppercase"
+            >
+              Nombre del Almacén *
+            </label>
+            <input
+              id="store-name"
+              type="text"
+              required
+              maxLength={120}
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Ej. Almacén Don Pedro"
+              className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="store-rut"
+                className="mb-1.5 block text-sm font-bold tracking-wide text-slate-700 uppercase"
+              >
+                RUT del Negocio
+              </label>
+              <input
+                id="store-rut"
+                type="text"
+                maxLength={30}
+                value={rut}
+                onChange={(e) => setRut(e.target.value)}
+                placeholder="Ej. 76.543.210-K"
+                className="w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label className="mb-1.5 block text-sm font-bold tracking-wide text-slate-700 uppercase">
+                Ancho Impresora Térmica
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                {([58, 80] as const).map((w) => (
+                  <button
+                    key={w}
+                    type="button"
+                    onClick={() => setTicketWidthMm(w)}
+                    className={`h-12 cursor-pointer rounded-xl border-2 text-base font-extrabold transition-colors ${
+                      ticketWidthMm === w
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
+                    }`}
+                  >
+                    {w} mm
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="store-address"
+              className="mb-1.5 block text-sm font-bold tracking-wide text-slate-700 uppercase"
+            >
+              Dirección
+            </label>
+            <input
+              id="store-address"
+              type="text"
+              maxLength={200}
+              value={address}
+              onChange={(e) => setAddress(e.target.value)}
+              placeholder="Ej. Av. Los Leones 450, Providencia"
+              className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
+            />
+          </div>
+
+          {/* Identidad Visual: Logo del Local y Color de Marca */}
+          <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+            <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-slate-700">
+              <Palette className="h-4 w-4 text-emerald-600" />
+              Identidad Visual (Logo y Color Principal)
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-300 bg-white p-1.5 shadow-2xs">
+                {logoUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={logoUrl}
+                    alt="Logo del local"
+                    className="max-h-full max-w-full object-contain"
+                  />
+                ) : (
+                  <Store
+                    className="h-7 w-7"
+                    style={{ color: normalizeHexColor(primaryColor) }}
+                  />
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={logoInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  onChange={(e) => void handleLogoSelected(e)}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => logoInputRef.current?.click()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                >
+                  <ImagePlus className="h-4 w-4" />
+                  {logoUrl ? "Cambiar Logo" : "Subir Logo (PNG/JPG)"}
+                </button>
+                {logoUrl && (
+                  <button
+                    type="button"
+                    onClick={() => setLogoUrl(null)}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Quitar
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <span className="mb-1.5 block text-xs font-semibold text-slate-600">
+                Color principal (barra superior y pantalla de ingreso):
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {BRAND_COLOR_PRESETS.map((preset) => {
+                  const selected =
+                    normalizeHexColor(primaryColor) === preset.hex;
+                  return (
+                    <button
+                      key={preset.hex}
+                      type="button"
+                      onClick={() => setPrimaryColor(preset.hex)}
+                      title={preset.name}
+                      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-2 transition-transform ${
+                        selected
+                          ? "scale-110 border-slate-900 ring-2 ring-slate-400"
+                          : "border-white shadow-xs hover:scale-105"
+                      }`}
+                      style={{ backgroundColor: preset.hex }}
+                    />
+                  );
+                })}
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-700">
+                  <span>Personalizado</span>
+                  <input
+                    type="color"
+                    value={normalizeHexColor(primaryColor)}
+                    onChange={(e) => setPrimaryColor(e.target.value)}
+                    className="h-5 w-6 cursor-pointer border-0 bg-transparent p-0"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <label
+              htmlFor="store-footer"
+              className="mb-1.5 block text-sm font-bold tracking-wide text-slate-700 uppercase"
+            >
+              Mensaje al Pie del Ticket
+            </label>
+            <textarea
+              id="store-footer"
+              rows={3}
+              maxLength={260}
+              value={ticketFooter}
+              onChange={(e) => setTicketFooter(e.target.value)}
+              placeholder="Ej. ¡Gracias por preferir nuestro almacén! Horario: 08:30 a 21:30 hrs."
+              className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+            <button
+              type="button"
+              onClick={handleTestPrint}
+              className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-5 text-base font-bold text-slate-700 hover:bg-slate-50"
+            >
+              <Printer className="h-4 w-4" />
+              Imprimir Ticket de Prueba ({ticketWidthMm}mm)
+            </button>
+
+            <button
+              type="submit"
+              disabled={saving || !syncState.isOnline}
+              className="inline-flex h-12 cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-7 text-base font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+            >
+              <Save className="h-4 w-4" />
+              {saving ? "Guardando..." : "Guardar Cambios"}
+            </button>
+          </div>
+        </form>
+
+        {/* Vista previa en vivo del ticket térmico */}
+        <div className="flex flex-col items-center rounded-2xl border border-slate-200 bg-slate-100 p-5 lg:col-span-5">
+          <div className="mb-3 text-xs font-extrabold uppercase tracking-wider text-slate-500">
+            Vista Previa Ticket Térmico ({ticketWidthMm}mm)
+          </div>
+
+          <div
+            className={`rounded-lg border border-slate-300 bg-white p-4 font-mono text-slate-900 shadow-md ${
+              ticketWidthMm === 58 ? "w-[230px] text-[11px]" : "w-[300px] text-xs"
+            }`}
+          >
+            <div className="text-center">
+              {previewStore.logoUrl && (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img
+                  src={previewStore.logoUrl}
+                  alt="Logo en ticket"
+                  className="mx-auto mb-1.5 max-h-12 max-w-[120px] object-contain grayscale contrast-125"
+                />
+              )}
+              <div className="text-sm font-extrabold uppercase">
+                {previewStore.name}
+              </div>
+              {previewStore.rut && (
+                <div className="text-[11px] text-slate-700">
+                  RUT: {previewStore.rut}
+                </div>
+              )}
+              {previewStore.address && (
+                <div className="text-[11px] text-slate-700">
+                  {previewStore.address}
+                </div>
+              )}
+            </div>
+
+            <div className="my-2 border-t border-dashed border-slate-400" />
+
+            <div className="flex justify-between">
+              <span>Comprobante</span>
+              <span className="font-bold">#000123</span>
+            </div>
+            <div className="flex justify-between">
+              <span>Pago</span>
+              <span>Efectivo</span>
+            </div>
+
+            <div className="my-2 border-t border-dashed border-slate-400" />
+
+            <div className="space-y-1">
+              <div className="flex justify-between gap-2 font-bold">
+                <span>1x Coca-Cola 1.5L</span>
+                <span className="tabular-nums">{formatCLP(2190)}</span>
+              </div>
+              <div className="flex justify-between gap-2 font-bold">
+                <span>1x Pan Marraqueta</span>
+                <span className="tabular-nums">{formatCLP(1400)}</span>
+              </div>
+            </div>
+
+            <div className="my-2 border-t border-dashed border-slate-400" />
+
+            <div className="flex justify-between tabular-nums">
+              <span>Monto Neto</span>
+              <span>{formatCLP(3017)}</span>
+            </div>
+            <div className="flex justify-between tabular-nums">
+              <span>IVA (19%)</span>
+              <span>{formatCLP(573)}</span>
+            </div>
+            <div className="mt-1 flex justify-between text-sm font-black tabular-nums">
+              <span>TOTAL</span>
+              <span>{formatCLP(3590)}</span>
+            </div>
+
+            <div className="my-2 border-t border-dashed border-slate-400" />
+
+            <div className="my-2 border border-slate-900 p-1.5 text-center text-[10px] font-extrabold uppercase leading-snug">
+              Comprobante interno - No válido como boleta SII
+            </div>
+
+            <div className="mt-2 whitespace-pre-wrap text-center text-[11px] text-slate-700">
+              {previewStore.ticketFooter}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

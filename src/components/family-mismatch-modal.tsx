@@ -1,0 +1,323 @@
+"use client";
+
+import {
+  AlertTriangle,
+  ArrowUpCircle,
+  CheckCircle2,
+  Layers,
+  Loader2,
+  X,
+} from "lucide-react";
+import { useState } from "react";
+import { bulkUpdatePricesAction } from "@/actions/inventory";
+import { formatCLP } from "@/lib/currency";
+import type { FamilyPriceMismatch } from "@/lib/family-pricing";
+import type { LocalProduct } from "@/lib/offline/db";
+import { pullCatalogDelta } from "@/lib/offline/sync-engine";
+
+interface FamilyMismatchModalProps {
+  open: boolean;
+  mismatches: FamilyPriceMismatch<LocalProduct>[];
+  isOnline: boolean;
+  onClose: () => void;
+  onLeveled: (summaryText: string) => void;
+}
+
+function parseIntOnly(val: string): number {
+  const digits = val.replace(/[^\d]/g, "");
+  return digits ? Number.parseInt(digits, 10) : 0;
+}
+
+export function FamilyMismatchModal({
+  open,
+  mismatches,
+  isOnline,
+  onClose,
+  onLeveled,
+}: FamilyMismatchModalProps) {
+  const [manualPrices, setManualPrices] = useState<Record<string, string>>({});
+  const [busyFamilyKey, setBusyFamilyKey] = useState<string | null>(null);
+  const [busyAll, setBusyAll] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  if (!open) return null;
+
+  async function levelSingleFamily(
+    mismatch: FamilyPriceMismatch<LocalProduct>,
+    targetPrice: number
+  ) {
+    if (!isOnline) {
+      setError("Requiere conexión a internet para nivelar precios en Neon.");
+      return;
+    }
+    if (targetPrice <= 0) {
+      setError("Ingresa un precio manual válido mayor a $0.");
+      return;
+    }
+
+    setError(null);
+    setBusyFamilyKey(mismatch.familyKey);
+    try {
+      const res = await bulkUpdatePricesAction({
+        mode: "set_exact",
+        productIds: mismatch.items.map((p) => p.id),
+        exactPriceGross: targetPrice,
+      });
+
+      if (!res.ok) {
+        setError(res.error ?? "No se pudo nivelar la familia.");
+        return;
+      }
+
+      await pullCatalogDelta();
+      onLeveled(
+        `Familia "${mismatch.familyName}" nivelada a ${formatCLP(targetPrice)} (${mismatch.items.length} variantes).`
+      );
+    } finally {
+      setBusyFamilyKey(null);
+    }
+  }
+
+  async function levelAllFamiliesToHighest() {
+    if (!isOnline || mismatches.length === 0) return;
+
+    setError(null);
+    setBusyAll(true);
+    try {
+      let totalProductsUpdated = 0;
+      for (const mismatch of mismatches) {
+        const res = await bulkUpdatePricesAction({
+          mode: "set_exact",
+          productIds: mismatch.items.map((p) => p.id),
+          exactPriceGross: mismatch.maxPrice,
+        });
+        if (!res.ok) {
+          setError(
+            res.error ??
+              `Error nivelando la familia "${mismatch.familyName}".`
+          );
+          return;
+        }
+        totalProductsUpdated += res.data?.updatedCount ?? mismatch.items.length;
+      }
+
+      await pullCatalogDelta();
+      onLeveled(
+        `${mismatches.length} ${mismatches.length === 1 ? "familia nivelada" : "familias niveladas"} al precio más alto (${totalProductsUpdated} productos actualizados).`
+      );
+      onClose();
+    } finally {
+      setBusyAll(false);
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[65] flex items-center justify-center bg-slate-950/70 p-3 sm:p-4 backdrop-blur-[2px]">
+      <div className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl bg-white shadow-2xl">
+        {/* Cabecera */}
+        <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-4 text-white">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-amber-400 text-slate-950">
+              <AlertTriangle className="h-5 w-5" />
+            </div>
+            <div>
+              <h2 className="text-base font-black">
+                Precios Desfasados por Familia ({mismatches.length})
+              </h2>
+              <p className="text-xs text-slate-300">
+                Variantes de la misma marca y tamaño con precios distintos.
+                Nivela toda la familia con 1 clic.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="cursor-pointer rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+            aria-label="Cerrar"
+          >
+            <X className="h-5 w-5" />
+          </button>
+        </div>
+
+        {error && (
+          <div className="border-b border-red-200 bg-red-50 px-5 py-2.5 text-xs font-semibold text-red-800">
+            {error}
+          </div>
+        )}
+
+        {/* Acción rápida global si hay más de 1 familia desfasada */}
+        {mismatches.length > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-3">
+            <span className="text-xs font-bold text-amber-950">
+              ¿Quieres igualar todas las familias automáticamente al precio más
+              alto de cada una?
+            </span>
+            <button
+              type="button"
+              disabled={!isOnline || busyAll || busyFamilyKey !== null}
+              onClick={() => void levelAllFamiliesToHighest()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-black text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              {busyAll ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-400" />
+              )}
+              Nivelar TODAS al precio más alto ({mismatches.length})
+            </button>
+          </div>
+        )}
+
+        {/* Lista de familias desfasadas */}
+        <div className="flex-1 space-y-4 overflow-y-auto p-5">
+          {mismatches.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 py-10 text-center">
+              <CheckCircle2 className="h-12 w-12 text-emerald-600" />
+              <h3 className="text-base font-black text-slate-900">
+                ¡Todas tus familias están niveladas!
+              </h3>
+              <p className="text-sm text-slate-500">
+                No quedan variantes con precios desfasados dentro de una misma
+                familia.
+              </p>
+            </div>
+          ) : (
+            mismatches.map((mismatch) => {
+              const isBusy = busyFamilyKey === mismatch.familyKey || busyAll;
+              const manualValue =
+                manualPrices[mismatch.familyKey] ?? String(mismatch.maxPrice);
+
+              return (
+                <div
+                  key={mismatch.familyKey}
+                  className="rounded-2xl border-2 border-amber-200 bg-white p-4 shadow-2xs"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Layers className="h-4 w-4 text-amber-600" />
+                      <h3 className="text-sm font-black text-slate-900">
+                        {mismatch.familyName}
+                      </h3>
+                      <span className="rounded-full bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-900 tabular-nums">
+                        Diferencia: {formatCLP(mismatch.gap)} (
+                        {formatCLP(mismatch.minPrice)} –{" "}
+                        {formatCLP(mismatch.maxPrice)})
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* Variantes dentro de la familia */}
+                  <div className="mt-2.5 divide-y divide-slate-100 rounded-xl border border-slate-200 bg-slate-50/70">
+                    {mismatch.items.map((item) => {
+                      const isLower = item.salePriceGross < mismatch.maxPrice;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="font-bold text-slate-900">
+                              {item.name}
+                            </span>
+                            {item.barcode && (
+                              <span className="ml-2 font-mono text-[10px] text-slate-400">
+                                {item.barcode}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 tabular-nums">
+                            {isLower ? (
+                              <span className="rounded bg-rose-100 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                                -{formatCLP(mismatch.maxPrice - item.salePriceGross)}
+                              </span>
+                            ) : (
+                              <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-bold text-emerald-800">
+                                Más alto
+                              </span>
+                            )}
+                            <span className="text-sm font-black text-slate-950">
+                              {formatCLP(item.salePriceGross)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Acciones de nivelación */}
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
+                    <button
+                      type="button"
+                      disabled={!isOnline || isBusy}
+                      onClick={() =>
+                        void levelSingleFamily(mismatch, mismatch.maxPrice)
+                      }
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-black text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                    >
+                      {busyFamilyKey === mismatch.familyKey ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <ArrowUpCircle className="h-4 w-4" />
+                      )}
+                      Nivelar al más alto ({formatCLP(mismatch.maxPrice)})
+                    </button>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-xs font-semibold text-slate-500">
+                        O precio manual:
+                      </span>
+                      <div className="relative w-28">
+                        <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-xs font-bold text-slate-400">
+                          $
+                        </span>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          value={manualValue}
+                          onChange={(e) =>
+                            setManualPrices((prev) => ({
+                              ...prev,
+                              [mismatch.familyKey]: e.target.value.replace(
+                                /[^\d]/g,
+                                ""
+                              ),
+                            }))
+                          }
+                          className="h-8 w-full rounded-lg border border-slate-300 bg-white pr-2 pl-6 text-right text-xs font-black text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        disabled={!isOnline || isBusy}
+                        onClick={() =>
+                          void levelSingleFamily(
+                            mismatch,
+                            parseIntOnly(manualValue)
+                          )
+                        }
+                        className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-800 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        Aplicar
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        <div className="flex justify-end border-t border-slate-200 bg-slate-50 px-5 py-3">
+          <button
+            type="button"
+            onClick={onClose}
+            className="cursor-pointer rounded-xl bg-slate-900 px-5 py-2 text-xs font-extrabold text-white hover:bg-slate-800"
+          >
+            Cerrar
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

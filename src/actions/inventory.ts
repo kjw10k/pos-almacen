@@ -1,0 +1,724 @@
+"use server";
+
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { revalidatePath } from "next/cache";
+import { db } from "@/db";
+import { products, stockMovements } from "@/db/schema";
+import { getActiveStore } from "@/db/store";
+import { roundToTenCLP } from "@/lib/currency";
+import type { LocalProduct } from "@/lib/offline/db";
+import {
+  bulkRenameProductsSchema,
+  bulkUpdatePricesSchema,
+  createProductSchema,
+  importCatalogProductsSchema,
+  registerStockEntrySchema,
+  updateProductSchema,
+  type BulkRenameProductsInput,
+  type BulkUpdatePricesInput,
+  type CreateProductInput,
+  type ImportCatalogProductsInput,
+  type RegisterStockEntryInput,
+  type UpdateProductInput,
+} from "@/lib/validations";
+
+export interface ActionResult<T> {
+  ok: boolean;
+  data?: T;
+  error?: string;
+}
+
+export interface ProductMovementView {
+  id: number;
+  movementType: string;
+  quantityDelta: number;
+  stockAfter: number;
+  unitCostNet: number | null;
+  referenceType: string | null;
+  referenceId: number | null;
+  note: string | null;
+  createdAt: string;
+}
+
+function getPgErrorCode(err: unknown): string | undefined {
+  if (typeof err !== "object" || err === null) return undefined;
+  const e = err as { code?: string; cause?: { code?: string } };
+  return e.code ?? e.cause?.code;
+}
+
+function serializeProduct(row: {
+  id: number;
+  storeId: string;
+  barcode: string | null;
+  name: string;
+  familyGroup: string | null;
+  costNet: number;
+  salePriceGross: number;
+  pricingMode: string;
+  targetMarginPercent: number;
+  stock: number;
+  minStock: number;
+  isActive: boolean;
+  updatedAt: Date;
+}): LocalProduct {
+  return {
+    id: row.id,
+    storeId: row.storeId,
+    barcode: row.barcode,
+    name: row.name,
+    familyGroup: row.familyGroup,
+    costNet: row.costNet,
+    salePriceGross: row.salePriceGross,
+    pricingMode:
+      row.pricingMode === "fixed_suggested" ? "fixed_suggested" : "margin",
+    targetMarginPercent: row.targetMarginPercent,
+    stock: row.stock,
+    minStock: row.minStock,
+    isActive: row.isActive,
+    updatedAt: row.updatedAt.toISOString(),
+  };
+}
+
+/**
+ * Crea un producto en Neon Postgres y, si stock > 0, registra su movimiento 'initial'
+ * en una única transacción atómica ACID.
+ */
+export async function createProductAction(
+  input: CreateProductInput
+): Promise<ActionResult<LocalProduct>> {
+  const parsed = createProductSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: parsed.error.issues[0]?.message ?? "Datos de producto inválidos.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const data = parsed.data;
+
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(products)
+        .values({
+          storeId: store.id,
+          barcode: data.barcode,
+          name: data.name,
+          familyGroup: data.familyGroup,
+          costNet: data.costNet,
+          salePriceGross: data.salePriceGross,
+          pricingMode: data.pricingMode,
+          targetMarginPercent: data.targetMarginPercent,
+          stock: data.stock,
+          minStock: data.minStock,
+          isActive: true,
+        })
+        .returning();
+
+      if (inserted.stock > 0) {
+        await tx.insert(stockMovements).values({
+          storeId: store.id,
+          productId: inserted.id,
+          movementType: "initial",
+          quantityDelta: inserted.stock,
+          stockAfter: inserted.stock,
+          unitCostNet: inserted.costNet,
+          referenceType: "product_creation",
+          referenceId: inserted.id,
+          note: "Stock inicial al crear producto",
+        });
+      }
+
+      return inserted;
+    });
+
+    revalidatePath("/inventario");
+    return { ok: true, data: serializeProduct(created) };
+  } catch (err) {
+    if (getPgErrorCode(err) === "23505") {
+      return {
+        ok: false,
+        error: "Ya existe un producto con ese código de barras en tu almacén.",
+      };
+    }
+    console.error("[createProductAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible crear el producto. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+/**
+ * Actualiza el maestro de producto en Neon (sin sobrescribir stock directamente).
+ * Actualiza updated_at para propagarse vía delta sync a Dexie.js.
+ */
+export async function updateProductAction(
+  input: UpdateProductInput
+): Promise<ActionResult<LocalProduct>> {
+  const parsed = updateProductSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: parsed.error.issues[0]?.message ?? "Datos de actualización inválidos.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const data = parsed.data;
+
+    const [updated] = await db
+      .update(products)
+      .set({
+        barcode: data.barcode,
+        name: data.name,
+        familyGroup: data.familyGroup,
+        costNet: data.costNet,
+        salePriceGross: data.salePriceGross,
+        pricingMode: data.pricingMode,
+        targetMarginPercent: data.targetMarginPercent,
+        minStock: data.minStock,
+        ...(typeof data.isActive === "boolean"
+          ? { isActive: data.isActive }
+          : {}),
+        updatedAt: sql`now()`,
+      })
+      .where(and(eq(products.id, data.id), eq(products.storeId, store.id)))
+      .returning();
+
+    if (!updated) {
+      return { ok: false, error: "Producto no encontrado en tu almacén." };
+    }
+
+    revalidatePath("/inventario");
+    return { ok: true, data: serializeProduct(updated) };
+  } catch (err) {
+    if (getPgErrorCode(err) === "23505") {
+      return {
+        ok: false,
+        error: "Ese código de barras ya pertenece a otro producto.",
+      };
+    }
+    console.error("[updateProductAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible guardar los cambios. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+/**
+ * Ingresa mercadería (+N) o registra un ajuste/merma (-N) en una única
+ * transacción atómica SQL (UPDATE products + INSERT stock_movements) con
+ * protección estricta contra stock negativo (WHERE stock + delta >= 0 + CHECK).
+ */
+export async function registerStockEntryAction(
+  input: RegisterStockEntryInput
+): Promise<ActionResult<LocalProduct>> {
+  const parsed = registerStockEntrySchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: parsed.error.issues[0]?.message ?? "Movimiento de stock inválido.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const data = parsed.data;
+
+    const result = await db.transaction(async (tx) => {
+      const hasNewCost =
+        typeof data.unitCostNet === "number" && data.unitCostNet >= 0;
+
+      const updatedRows = await tx
+        .update(products)
+        .set({
+          stock: sql`${products.stock} + ${data.quantityDelta}`,
+          ...(hasNewCost ? { costNet: data.unitCostNet! } : {}),
+          updatedAt: sql`now()`,
+        })
+        .where(
+          and(
+            eq(products.id, data.productId),
+            eq(products.storeId, store.id),
+            sql`${products.stock} + ${data.quantityDelta} >= 0`
+          )
+        )
+        .returning();
+
+      const updated = updatedRows[0];
+      if (!updated) {
+        const [exists] = await tx
+          .select({ id: products.id, stock: products.stock, name: products.name })
+          .from(products)
+          .where(
+            and(
+              eq(products.id, data.productId),
+              eq(products.storeId, store.id)
+            )
+          )
+          .limit(1);
+
+        if (!exists) {
+          throw new Error("PRODUCT_NOT_FOUND");
+        }
+        throw new Error(`NEGATIVE_STOCK:${exists.stock}`);
+      }
+
+      await tx.insert(stockMovements).values({
+        storeId: store.id,
+        productId: updated.id,
+        movementType: data.movementType,
+        quantityDelta: data.quantityDelta,
+        stockAfter: updated.stock,
+        unitCostNet: hasNewCost ? data.unitCostNet! : updated.costNet,
+        referenceType: "manual",
+        note:
+          data.note ??
+          (data.quantityDelta > 0
+            ? "Entrada manual de mercadería"
+            : "Ajuste negativo / merma"),
+      });
+
+      return updated;
+    });
+
+    revalidatePath("/inventario");
+    return { ok: true, data: serializeProduct(result) };
+  } catch (err) {
+    if (err instanceof Error) {
+      if (err.message === "PRODUCT_NOT_FOUND") {
+        return { ok: false, error: "Producto no encontrado." };
+      }
+      if (err.message.startsWith("NEGATIVE_STOCK:")) {
+        const currentStock = err.message.split(":")[1];
+        return {
+          ok: false,
+          error: `Operación rechazada: el stock no puede quedar negativo (stock actual en Neon: ${currentStock}).`,
+        };
+      }
+    }
+    console.error("[registerStockEntryAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible registrar el movimiento de stock. Verifica tu conexión.",
+    };
+  }
+}
+
+/**
+ * Obtiene el historial reciente de Kardex para un producto desde Neon.
+ */
+export async function getProductMovementsAction(
+  productId: number
+): Promise<ActionResult<ProductMovementView[]>> {
+  if (!Number.isInteger(productId) || productId <= 0) {
+    return { ok: false, error: "ID de producto inválido." };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const rows = await db
+      .select({
+        id: stockMovements.id,
+        movementType: stockMovements.movementType,
+        quantityDelta: stockMovements.quantityDelta,
+        stockAfter: stockMovements.stockAfter,
+        unitCostNet: stockMovements.unitCostNet,
+        referenceType: stockMovements.referenceType,
+        referenceId: stockMovements.referenceId,
+        note: stockMovements.note,
+        createdAt: stockMovements.createdAt,
+      })
+      .from(stockMovements)
+      .where(
+        and(
+          eq(stockMovements.storeId, store.id),
+          eq(stockMovements.productId, productId)
+        )
+      )
+      .orderBy(desc(stockMovements.createdAt))
+      .limit(30);
+
+    return {
+      ok: true,
+      data: rows.map((r) => ({
+        ...r,
+        createdAt: r.createdAt.toISOString(),
+      })),
+    };
+  } catch (err) {
+    console.error("[getProductMovementsAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible cargar el historial de movimientos (Kardex).",
+    };
+  }
+}
+
+/**
+ * Actualiza precios de venta con IVA 19% en lote dentro de una única
+ * transacción atómica en Neon Postgres (ordenando product_id ASC).
+ * Soporta:
+ *  - set_exact: fija un precio exacto CLP para todos los seleccionados
+ *  - adjust_fixed: suma o resta un monto fijo CLP
+ *  - adjust_percent: aplica un porcentaje (+X% / -X%) redondeando a múltiplos de $10 CLP
+ */
+export async function bulkUpdatePricesAction(
+  input: BulkUpdatePricesInput
+): Promise<ActionResult<{ updatedCount: number }>> {
+  const parsed = bulkUpdatePricesSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Datos inválidos para el cambio de precio en lote.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const data = parsed.data;
+    const uniqueOrderedIds = Array.from(new Set(data.productIds)).sort(
+      (a, b) => a - b
+    );
+
+    const updatedCount = await db.transaction(async (tx) => {
+      const currentRows = await tx
+        .select({
+          id: products.id,
+          salePriceGross: products.salePriceGross,
+        })
+        .from(products)
+        .where(
+          and(
+            eq(products.storeId, store.id),
+            inArray(products.id, uniqueOrderedIds)
+          )
+        );
+
+      const currentMap = new Map(currentRows.map((r) => [r.id, r.salePriceGross]));
+      let count = 0;
+
+      for (const productId of uniqueOrderedIds) {
+        const currentPrice = currentMap.get(productId);
+        if (currentPrice === undefined) continue;
+
+        let nextPrice = currentPrice;
+        if (data.mode === "set_exact") {
+          nextPrice = Math.max(0, data.exactPriceGross);
+        } else if (data.mode === "adjust_fixed") {
+          nextPrice = Math.max(0, currentPrice + data.deltaAmount);
+        } else {
+          const raw = currentPrice * (1 + data.percentDelta / 100);
+          nextPrice = roundToTenCLP(raw);
+        }
+
+        await tx
+          .update(products)
+          .set({
+            salePriceGross: nextPrice,
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(products.id, productId), eq(products.storeId, store.id)));
+
+        count += 1;
+      }
+
+      return count;
+    });
+
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: { updatedCount } };
+  } catch (err) {
+    console.error("[bulkUpdatePricesAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible actualizar los precios en lote. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+/**
+ * Importa productos desde Excel/CSV (ej. exportación de eleventa) en una única
+ * transacción atómica en Neon Postgres, registrando movimientos Kardex cuando
+ * se ingresa stock inicial o se suma stock a existentes.
+ */
+export async function importCatalogProductsAction(
+  input: ImportCatalogProductsInput
+): Promise<
+  ActionResult<{
+    createdCount: number;
+    updatedCount: number;
+    skippedCount: number;
+  }>
+> {
+  const parsed = importCatalogProductsSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Los datos del archivo a importar son inválidos.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const { duplicatePolicy, rows } = parsed.data;
+
+    // Deduplicar filas dentro del mismo archivo por código de barras (última gana)
+    const seenBarcodesInFile = new Map<string, number>();
+    const dedupedRows: typeof rows = [];
+    for (const row of rows) {
+      if (row.barcode) {
+        const key = row.barcode.trim();
+        const prevIdx = seenBarcodesInFile.get(key);
+        if (prevIdx !== undefined) {
+          dedupedRows[prevIdx] = row;
+          continue;
+        }
+        seenBarcodesInFile.set(key, dedupedRows.length);
+      }
+      dedupedRows.push(row);
+    }
+
+    const result = await db.transaction(async (tx) => {
+      const existingProducts = await tx
+        .select({
+          id: products.id,
+          barcode: products.barcode,
+          stock: products.stock,
+        })
+        .from(products)
+        .where(eq(products.storeId, store.id));
+
+      const existingByBarcode = new Map<
+        string,
+        { id: number; stock: number; barcode: string | null }
+      >();
+      const existingById = new Map<
+        number,
+        { id: number; stock: number; barcode: string | null }
+      >();
+      for (const p of existingProducts) {
+        const entry = { id: p.id, stock: p.stock, barcode: p.barcode };
+        existingById.set(p.id, entry);
+        if (p.barcode) {
+          existingByBarcode.set(p.barcode.trim(), entry);
+        }
+      }
+
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+
+      // Separar actualizaciones existentes para ordenar por product_id ASC (previene deadlocks)
+      const updatesToApply: Array<{
+        productId: number;
+        existingBarcode: string | null;
+        row: (typeof dedupedRows)[number];
+      }> = [];
+
+      for (const row of dedupedRows) {
+        // Prioridad 1: producto cruzado por ID (pg_trgm / barcode en prepare-import)
+        const matchedById =
+          row.action === "update_existing" && row.matchedProductId
+            ? existingById.get(row.matchedProductId)
+            : undefined;
+        // Prioridad 2: código de barras exacto existente
+        const matchedByBarcode = row.barcode
+          ? existingByBarcode.get(row.barcode.trim())
+          : undefined;
+        const existing = matchedById ?? matchedByBarcode;
+
+        if (existing) {
+          if (duplicatePolicy === "skip") {
+            skippedCount += 1;
+            continue;
+          }
+          updatesToApply.push({
+            productId: existing.id,
+            existingBarcode: existing.barcode,
+            row,
+          });
+        } else {
+          const [inserted] = await tx
+            .insert(products)
+            .values({
+              storeId: store.id,
+              barcode: row.barcode,
+              name: row.name,
+              familyGroup: row.familyGroup,
+              costNet: row.costNet,
+              salePriceGross: row.salePriceGross,
+              pricingMode: row.pricingMode,
+              targetMarginPercent: row.targetMarginPercent,
+              stock: row.stock,
+              minStock: row.minStock,
+              isActive: true,
+            })
+            .returning({
+              id: products.id,
+              stock: products.stock,
+              costNet: products.costNet,
+              barcode: products.barcode,
+            });
+
+          const newEntry = {
+            id: inserted.id,
+            stock: inserted.stock,
+            barcode: inserted.barcode,
+          };
+          existingById.set(inserted.id, newEntry);
+          if (row.barcode) {
+            existingByBarcode.set(row.barcode.trim(), newEntry);
+          }
+
+          if (inserted.stock > 0) {
+            await tx.insert(stockMovements).values({
+              storeId: store.id,
+              productId: inserted.id,
+              movementType: "initial",
+              quantityDelta: inserted.stock,
+              stockAfter: inserted.stock,
+              unitCostNet: inserted.costNet,
+              referenceType: "excel_import",
+              referenceId: inserted.id,
+              note: "Importación inicial Excel / CSV",
+            });
+          }
+
+          createdCount += 1;
+        }
+      }
+
+      updatesToApply.sort((a, b) => a.productId - b.productId);
+
+      for (const { productId, existingBarcode, row } of updatesToApply) {
+        const addStock =
+          duplicatePolicy === "update_add_stock" && row.stock > 0
+            ? row.stock
+            : 0;
+        // Conservar el código de barras real existente; solo asignar si no tenía
+        const shouldAssignBarcode =
+          !existingBarcode &&
+          row.barcode !== null &&
+          !existingByBarcode.has(row.barcode.trim());
+
+        const [updated] = await tx
+          .update(products)
+          .set({
+            name: row.name,
+            ...(row.familyGroup !== null
+              ? { familyGroup: row.familyGroup }
+              : {}),
+            ...(shouldAssignBarcode ? { barcode: row.barcode } : {}),
+            costNet: row.costNet,
+            salePriceGross: row.salePriceGross,
+            isActive: true,
+            ...(addStock > 0
+              ? { stock: sql`${products.stock} + ${addStock}` }
+              : {}),
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(products.id, productId), eq(products.storeId, store.id)))
+          .returning({
+            id: products.id,
+            stock: products.stock,
+          });
+
+        if (updated && addStock > 0) {
+          await tx.insert(stockMovements).values({
+            storeId: store.id,
+            productId: updated.id,
+            movementType: "manual_entry",
+            quantityDelta: addStock,
+            stockAfter: updated.stock,
+            unitCostNet: row.costNet,
+            referenceType: "excel_import",
+            referenceId: updated.id,
+            note: "Stock sumado desde importación Excel / CSV (producto existente)",
+          });
+        }
+
+        updatedCount += 1;
+      }
+
+      return { createdCount, updatedCount, skippedCount };
+    });
+
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: result };
+  } catch (err) {
+    console.error("[importCatalogProductsAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible importar los productos en Neon. No se realizaron cambios parciales.",
+    };
+  }
+}
+
+/**
+ * Guarda en lote los nombres estandarizados aprobados por el usuario
+ * dentro de una única transacción atómica en Neon Postgres (ordenados por id ASC).
+ */
+export async function bulkRenameProductsAction(
+  input: BulkRenameProductsInput
+): Promise<ActionResult<{ updatedCount: number }>> {
+  const parsed = bulkRenameProductsSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Datos inválidos al guardar nombres estandarizados.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const ordered = [...parsed.data.updates].sort((a, b) => a.id - b.id);
+
+    const updatedCount = await db.transaction(async (tx) => {
+      let count = 0;
+      for (const item of ordered) {
+        const res = await tx
+          .update(products)
+          .set({
+            name: item.name,
+            ...(item.familyGroup !== undefined
+              ? { familyGroup: item.familyGroup }
+              : {}),
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(products.id, item.id), eq(products.storeId, store.id)))
+          .returning({ id: products.id });
+
+        if (res.length > 0) {
+          count += 1;
+        }
+      }
+      return count;
+    });
+
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: { updatedCount } };
+  } catch (err) {
+    console.error("[bulkRenameProductsAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible guardar los nombres estandarizados. Verifica tu conexión.",
+    };
+  }
+}
