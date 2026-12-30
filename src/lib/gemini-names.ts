@@ -2,28 +2,24 @@ import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { enforceStrictFamilyGroup } from "@/lib/family-pricing";
 
-// Según skill gemini-api-dev: gemini-helium es el modelo principal rápido actual
-// (reemplaza a los modelos legados gemini-2.5-* y al anterior gemini-4-hydrogen).
-export const GEMINI_NAMES_MODEL = "gemini-helium" as const;
+// Modelos de mayor cuota diaria para estandarización masiva (evitando tope de 20/día de gemini-helium)
+export const GEMINI_NAMES_MODEL = "gemini-3.5-flash-lite" as const;
 
 interface StandardizeAttempt {
   model:
-    | "gemini-helium"
     | "gemini-3.5-flash-lite"
     | "gemini-3.1-flash-lite"
     | "gemini-4-hydrogen";
-  thinkingLevel: "minimal" | null;
+  thinkingLevel: "minimal" | "low" | null;
   delayBeforeMs: number;
   maxMs: number;
 }
 
-// 1 intento inicial + 3 reintentos automáticos con pausas cortas (1.5s, 3s)
-// y fallback automático a modelos ligeros cuando el modelo principal sigue saturado en el 2° intento.
 const STANDARDIZE_RETRY_PLAN: readonly StandardizeAttempt[] = [
-  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 0, maxMs: 12_000 },
-  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 1_500, maxMs: 12_000 },
-  { model: "gemini-3.5-flash-lite", thinkingLevel: null, delayBeforeMs: 3_000, maxMs: 14_000 },
-  { model: "gemini-3.1-flash-lite", thinkingLevel: null, delayBeforeMs: 1_500, maxMs: 14_000 },
+  { model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", delayBeforeMs: 0, maxMs: 16_000 },
+  { model: "gemini-3.1-flash-lite", thinkingLevel: null, delayBeforeMs: 1_000, maxMs: 16_000 },
+  { model: "gemini-4-hydrogen", thinkingLevel: "low", delayBeforeMs: 1_500, maxMs: 16_000 },
+  { model: "gemini-3.5-flash-lite", thinkingLevel: "minimal", delayBeforeMs: 2_000, maxMs: 16_000 },
 ];
 
 const TOTAL_STANDARDIZE_BUDGET_MS = 55_000;

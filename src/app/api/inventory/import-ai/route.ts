@@ -20,7 +20,7 @@ const importAiRequestSchema = z.object({
       })
     )
     .min(1, "Envía al menos 1 producto.")
-    .max(100, "Máximo 100 productos por lote."),
+    .max(350, "Máximo 350 productos por lote."),
 });
 
 const importAiResponseSchema = z.object({
@@ -87,36 +87,40 @@ Reglas ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Línea + MISMO Tam
 - Si es perecible/granel sin marca o tamaño fijo (ej. Pan Marraqueta, Palta, Cilantro), familyGroup: null.`;
 
 interface FastAttempt {
-  mode: "generateContent_zero_thinking" | "interactions_minimal";
-  model: "gemini-3.1-flash-lite" | "gemini-3.5-flash-lite" | "gemini-helium";
+  mode:
+    | "generateContent_zero_thinking"
+    | "interactions_minimal"
+    | "interactions_low";
+  model: "gemini-3.5-flash-lite" | "gemini-3.1-flash-lite" | "gemini-4-hydrogen";
   delayBeforeMs: number;
   timeoutMs: number;
 }
 
+// Modelos de mayor cuota diaria (evitando modelos con tope bajo de 20/día como gemini-helium)
 const FAST_RETRY_PLAN: readonly FastAttempt[] = [
+  {
+    mode: "interactions_minimal",
+    model: "gemini-3.5-flash-lite",
+    delayBeforeMs: 0,
+    timeoutMs: 28_000,
+  },
   {
     mode: "generateContent_zero_thinking",
     model: "gemini-3.1-flash-lite",
-    delayBeforeMs: 0,
-    timeoutMs: 14_000,
+    delayBeforeMs: 400,
+    timeoutMs: 28_000,
+  },
+  {
+    mode: "interactions_low",
+    model: "gemini-4-hydrogen",
+    delayBeforeMs: 600,
+    timeoutMs: 28_000,
   },
   {
     mode: "interactions_minimal",
     model: "gemini-3.5-flash-lite",
-    delayBeforeMs: 800,
-    timeoutMs: 14_000,
-  },
-  {
-    mode: "generateContent_zero_thinking",
-    model: "gemini-3.1-flash-lite",
     delayBeforeMs: 1_500,
-    timeoutMs: 16_000,
-  },
-  {
-    mode: "interactions_minimal",
-    model: "gemini-helium",
-    delayBeforeMs: 1_500,
-    timeoutMs: 16_000,
+    timeoutMs: 28_000,
   },
 ];
 
@@ -183,7 +187,7 @@ export async function POST(request: NextRequest) {
     const compactPayload = JSON.stringify(inputItems);
 
     let rawJsonText = "";
-    let modelUsed = "gemini-3.1-flash-lite";
+    let modelUsed = "gemini-3.5-flash-lite";
     let lastErr: unknown = null;
 
     for (const attempt of FAST_RETRY_PLAN) {
@@ -213,13 +217,15 @@ export async function POST(request: NextRequest) {
           });
           rawJsonText = (response.text ?? "").trim();
         } else {
+          const thinkingLevel =
+            attempt.mode === "interactions_low" ? "low" : "minimal";
           const interaction = await client.interactions.create(
             {
               model: attempt.model,
               system_instruction: COMPACT_SYSTEM_INSTRUCTION,
               store: false,
               generation_config: {
-                thinking_level: "minimal",
+                thinking_level: thinkingLevel,
                 temperature: 0.1,
               },
               input: compactPayload,
@@ -251,10 +257,21 @@ export async function POST(request: NextRequest) {
     }
 
     if (!rawJsonText) {
+      const errMsg =
+        lastErr instanceof Error ? lastErr.message.toLowerCase() : "";
+      if (errMsg.includes("429") || errMsg.includes("resource_exhausted") || errMsg.includes("quota")) {
+        return NextResponse.json(
+          {
+            error:
+              "Se alcanzó el límite temporal de peticiones de Gemini (429). Usa el botón '⚡ Importar sin IA' para subir tu catálogo de inmediato o reintenta en 1 minuto.",
+          },
+          { status: 429 }
+        );
+      }
       throw (
         lastErr ??
         new Error(
-          "Los servidores de Gemini están temporalmente saturados. Intenta nuevamente."
+          "Los servidores de Gemini están temporalmente saturados. Puedes usar '⚡ Importar sin IA' para continuar de inmediato."
         )
       );
     }

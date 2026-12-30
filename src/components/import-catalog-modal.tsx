@@ -15,6 +15,7 @@ import {
   Sparkles,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import {
   useCallback,
@@ -107,8 +108,8 @@ interface FamilyPreviewItem {
 }
 
 const MAX_IMPORT_ROWS = 5000;
-const AI_BATCH_SIZE = 80;
-const AI_CONCURRENCY = 4;
+const AI_BATCH_SIZE = 300;
+const AI_CONCURRENCY = 2;
 const REVIEW_PAGE_STEP = 200;
 
 function tokenizeForIndex(value: string): string[] {
@@ -260,14 +261,15 @@ export function ImportCatalogModal({
   });
   const [costsIncludeIva, setCostsIncludeIva] = useState(false);
 
-  // Progreso obligatorio de IA en paralelo (4 workers x lotes de 80) + Cruce instantáneo en cliente
+  // Progreso de IA en paralelo (2 workers x lotes de 300 = ~6 peticiones para 1.660 filas)
   const [analysisProgress, setAnalysisProgress] = useState({
     done: 0,
     total: 0,
     batchesDone: 0,
     batchesTotal: 0,
-    modelUsed: "gemini-3.1-flash-lite",
+    modelUsed: "gemini-3.5-flash-lite",
   });
+  const [usedAiInReview, setUsedAiInReview] = useState(true);
 
   // Revisión (con paginación y filtro para 1.600-5.000 filas fluidas)
   const [rows, setRows] = useState<ParsedImportRow[]>([]);
@@ -321,8 +323,9 @@ export function ImportCatalogModal({
       total: 0,
       batchesDone: 0,
       batchesTotal: 0,
-      modelUsed: "gemini-3.1-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
     });
+    setUsedAiInReview(true);
     setRows([]);
     setReviewSearch("");
     setReviewVisibleLimit(REVIEW_PAGE_STEP);
@@ -404,18 +407,12 @@ export function ImportCatalogModal({
     if (file) void parseFile(file);
   }
 
-  /**
-   * PASO OBLIGATORIO antes de la vista previa:
-   * 1) Envía los nombres crudos en lotes a gemini-4-hydrogen (standardized_name + family_group)
-   * 2) Cruza cada fila contra Neon (código de barras o similitud pg_trgm + tokens)
-   */
-  async function handleMandatoryPrepareAndMatch() {
-    setError(null);
+  function extractAndCleanBaseRows() {
     if (!mapping.name) {
       setError(
         "Debes seleccionar la columna que corresponde al Nombre del producto."
       );
-      return;
+      return null;
     }
 
     const rawBaseRows: RawEleventaRow[] = [];
@@ -458,16 +455,230 @@ export function ImportCatalogModal({
     // Limpieza automática eleventa: descarta basura (150250, 150280, TRASLADO),
     // unifica duplicados dejando el precio mayor y clasifica perecibles por kilo / unidad.
     const cleanup = cleanAndDeduplicateEleventaRows(rawBaseRows);
-    const baseRows = cleanup.cleanedRows;
-
-    if (baseRows.length === 0) {
+    if (cleanup.cleanedRows.length === 0) {
       setError(
         cleanup.discardedJunkCount > 0
           ? `Se descartaron ${cleanup.discardedJunkCount} filas basura (ej. TRASLADO / 150250 / 150280) y no quedaron productos válidos.`
           : "No se encontraron productos con nombre válido en las filas."
       );
-      return;
+      return null;
     }
+
+    return cleanup;
+  }
+
+  function finalizeReviewFromBaseRows(
+    cleanup: ReturnType<typeof cleanAndDeduplicateEleventaRows>,
+    aiByIdx: Map<number, { cleanName: string; familyGroup: string | null }>,
+    usedAi: boolean
+  ) {
+    const baseRows = cleanup.cleanedRows;
+
+    // Cruce instantáneo en memoria contra el catálogo local de la tienda (O(1) barcode + índice de tokens)
+    const activeExisting = existingProducts.filter((p) => p.isActive);
+    const existingByBarcode = new Map<string, LocalProduct>();
+    const tokenIndex = new Map<string, LocalProduct[]>();
+
+    for (const prod of activeExisting) {
+      if (prod.barcode && prod.barcode.trim()) {
+        existingByBarcode.set(prod.barcode.trim(), prod);
+      }
+      const tokens = new Set(tokenizeForIndex(prod.name));
+      for (const tok of tokens) {
+        const list = tokenIndex.get(tok);
+        if (list) list.push(prod);
+        else tokenIndex.set(tok, [prod]);
+      }
+    }
+
+    const globalClaimedIds = new Set<number>();
+    let postAiMergedCount = 0;
+    const mergedByCanonical = new Map<string, ParsedImportRow>();
+    const orderedFinalKeys: string[] = [];
+
+    for (let i = 0; i < baseRows.length; i += 1) {
+      const base = baseRows[i];
+      const ai = aiByIdx.get(i);
+      const finalName = ai?.cleanName ?? base.originalName;
+      const familyGroup = ai?.familyGroup ?? "";
+      const postClass = base.classification.unlimitedStock
+        ? base.classification
+        : classifyEleventaProduct(finalName);
+      const unlimitedStock = postClass.unlimitedStock;
+      const isBulk = postClass.isBulk;
+
+      let matchedProduct: PreparedImportMatchResult["matchedProduct"] = null;
+      let matchReason: "barcode" | "name_similarity" | "none" = "none";
+      let matchConfidence = 0;
+
+      // 1° Prioridad: código de barras exacto
+      const cleanBarcode = base.barcode.trim();
+      if (cleanBarcode.length > 0) {
+        const exact = existingByBarcode.get(cleanBarcode);
+        if (exact && !globalClaimedIds.has(exact.id)) {
+          matchedProduct = {
+            id: exact.id,
+            name: exact.name,
+            barcode: exact.barcode,
+            familyGroup: exact.familyGroup ?? null,
+            costNet: exact.costNet,
+            salePriceGross: exact.salePriceGross,
+            stock: exact.stock,
+          };
+          matchReason = "barcode";
+          matchConfidence = 1;
+          globalClaimedIds.add(exact.id);
+        }
+      }
+
+      // 2° Prioridad: similitud difusa en memoria (trigramas + tokens + guardia de variante/tamaño)
+      if (!matchedProduct && activeExisting.length > 0) {
+        const queryTokens = new Set([
+          ...tokenizeForIndex(finalName),
+          ...tokenizeForIndex(base.originalName),
+        ]);
+        const candidates = new Map<number, LocalProduct>();
+        for (const tok of queryTokens) {
+          const hits = tokenIndex.get(tok);
+          if (!hits) continue;
+          for (const cand of hits) {
+            if (!globalClaimedIds.has(cand.id)) {
+              candidates.set(cand.id, cand);
+            }
+          }
+        }
+
+        let bestCand: LocalProduct | null = null;
+        let bestScore = 0;
+        for (const cand of candidates.values()) {
+          if (!areVariantsCompatible(finalName, cand.name)) continue;
+          const triScore = Math.max(
+            computeTrigramSimilarity(finalName, cand.name),
+            computeTrigramSimilarity(base.originalName, cand.name)
+          );
+          const tokScore = Math.max(
+            computeTokenSimilarity(finalName, cand.name),
+            computeTokenSimilarity(base.originalName, cand.name)
+          );
+          if (triScore >= 0.52 || tokScore >= 0.75) {
+            const combined = Math.max(triScore, triScore * 0.5 + tokScore * 0.5);
+            if (combined > bestScore) {
+              bestScore = combined;
+              bestCand = cand;
+            }
+          }
+        }
+
+        if (bestCand) {
+          matchedProduct = {
+            id: bestCand.id,
+            name: bestCand.name,
+            barcode: bestCand.barcode,
+            familyGroup: bestCand.familyGroup ?? null,
+            costNet: bestCand.costNet,
+            salePriceGross: bestCand.salePriceGross,
+            stock: bestCand.stock,
+          };
+          matchReason = "name_similarity";
+          matchConfidence = Math.round(bestScore * 100) / 100;
+          globalClaimedIds.add(bestCand.id);
+        }
+      }
+
+      const candidateRow: ParsedImportRow = {
+        rowId: base.rowId,
+        included: true,
+        barcode: cleanBarcode || matchedProduct?.barcode || "",
+        originalName: base.originalName,
+        finalName,
+        department: base.department ?? "",
+        familyGroup,
+        aiChanged: finalName.trim() !== base.originalName.trim(),
+        costNet: base.costNet,
+        salePriceGross: base.salePriceGross,
+        stock: unlimitedStock ? 0 : base.stock,
+        unlimitedStock,
+        isBulk,
+        ignorePriceAlert: false,
+        mergedFromNames: base.mergedFromNames,
+        action: matchedProduct ? "update_existing" : "create_new",
+        matchReason,
+        matchConfidence,
+        matchedProduct,
+      };
+
+      const postKey = buildEleventaDedupKey(finalName, candidateRow.barcode, {
+        unlimitedStock,
+        isBulk,
+        categoryLabel: unlimitedStock
+          ? isBulk
+            ? "granel_kilo"
+            : "perecible_unidad"
+          : "regular",
+      });
+
+      const existing = mergedByCanonical.get(postKey);
+      if (!existing) {
+        mergedByCanonical.set(postKey, candidateRow);
+        orderedFinalKeys.push(postKey);
+      } else {
+        postAiMergedCount += 1;
+        const keepHigherPrice = Math.max(
+          existing.salePriceGross,
+          candidateRow.salePriceGross
+        );
+        mergedByCanonical.set(postKey, {
+          ...existing,
+          salePriceGross: keepHigherPrice,
+          costNet: Math.max(existing.costNet, candidateRow.costNet),
+          stock: existing.unlimitedStock
+            ? 0
+            : Math.max(existing.stock, candidateRow.stock),
+          mergedFromNames: [
+            ...existing.mergedFromNames,
+            `${candidateRow.originalName} (${formatCLP(candidateRow.salePriceGross)})`,
+            ...candidateRow.mergedFromNames,
+          ],
+        });
+      }
+    }
+
+    const preparedRows = orderedFinalKeys.map((k) => mergedByCanonical.get(k)!);
+
+    setCleanupStats({
+      discardedJunkCount: cleanup.discardedJunkCount,
+      discardedJunkSamples: cleanup.discardedJunkSamples,
+      mergedDuplicatesCount: cleanup.mergedDuplicatesCount + postAiMergedCount,
+    });
+    setUsedAiInReview(usedAi);
+    setRows(preparedRows);
+    setReviewSearch("");
+    setReviewVisibleLimit(REVIEW_PAGE_STEP);
+    setLeveledNotice(null);
+    setStep("review");
+  }
+
+  /**
+   * Opción rápida de respaldo SIN IA: mantiene los nombres actuales del CSV,
+   * aplica limpieza eleventa (descarte basura, duplicados por precio mayor,
+   * clasificación perecibles) y cruza al instante contra tu catálogo local.
+   */
+  function handlePrepareWithoutAi() {
+    setError(null);
+    const cleanup = extractAndCleanBaseRows();
+    if (!cleanup) return;
+    finalizeReviewFromBaseRows(cleanup, new Map(), false);
+  }
+
+  /**
+   * Paso con IA en lotes de 300 productos (concurrencia de 2 workers en paralelo =
+   * solo ~6 peticiones para 1.660 filas) + cruce instantáneo en cliente.
+   */
+  async function handleMandatoryPrepareAndMatch() {
+    setError(null);
+    const cleanup = extractAndCleanBaseRows();
+    if (!cleanup) return;
+    const baseRows = cleanup.cleanedRows;
 
     const chunks: Array<{
       items: Array<{ idx: number; rawName: string }>;
@@ -488,7 +699,7 @@ export function ImportCatalogModal({
       total: baseRows.length,
       batchesDone: 0,
       batchesTotal: chunks.length,
-      modelUsed: "gemini-3.1-flash-lite",
+      modelUsed: "gemini-3.5-flash-lite",
     });
 
     try {
@@ -496,12 +707,12 @@ export function ImportCatalogModal({
         number,
         { cleanName: string; familyGroup: string | null }
       >();
-      let lastModelUsed = "gemini-3.1-flash-lite";
+      let lastModelUsed = "gemini-3.5-flash-lite";
       let nextChunkCursor = 0;
       let doneItemsCount = 0;
       let doneBatchesCount = 0;
 
-      // Pool de 4 workers en paralelo enviando lotes de 80 ítems con payload mínimo [{ idx, rawName }]
+      // Pool de 2 workers en paralelo enviando lotes de 300 ítems (solo ~6 peticiones para 1.660 filas)
       async function runBatchWorker() {
         while (true) {
           const chunkIndex = nextChunkCursor;
@@ -559,187 +770,7 @@ export function ImportCatalogModal({
         Array.from({ length: workerCount }, () => runBatchWorker())
       );
 
-      // Cruce instantáneo en memoria contra el catálogo local de la tienda (O(1) barcode + índice de tokens)
-      const activeExisting = existingProducts.filter((p) => p.isActive);
-      const existingByBarcode = new Map<string, LocalProduct>();
-      const tokenIndex = new Map<string, LocalProduct[]>();
-
-      for (const prod of activeExisting) {
-        if (prod.barcode && prod.barcode.trim()) {
-          existingByBarcode.set(prod.barcode.trim(), prod);
-        }
-        const tokens = new Set(tokenizeForIndex(prod.name));
-        for (const tok of tokens) {
-          const list = tokenIndex.get(tok);
-          if (list) list.push(prod);
-          else tokenIndex.set(tok, [prod]);
-        }
-      }
-
-      const globalClaimedIds = new Set<number>();
-      let postAiMergedCount = 0;
-      const mergedByCanonical = new Map<string, ParsedImportRow>();
-      const orderedFinalKeys: string[] = [];
-
-      for (let i = 0; i < baseRows.length; i += 1) {
-        const base = baseRows[i];
-        const ai = aiByIdx.get(i);
-        const finalName = ai?.cleanName ?? base.originalName;
-        const familyGroup = ai?.familyGroup ?? "";
-        const postClass = base.classification.unlimitedStock
-          ? base.classification
-          : classifyEleventaProduct(finalName);
-        const unlimitedStock = postClass.unlimitedStock;
-        const isBulk = postClass.isBulk;
-
-        let matchedProduct: PreparedImportMatchResult["matchedProduct"] = null;
-        let matchReason: "barcode" | "name_similarity" | "none" = "none";
-        let matchConfidence = 0;
-
-        // 1° Prioridad: código de barras exacto
-        const cleanBarcode = base.barcode.trim();
-        if (cleanBarcode.length > 0) {
-          const exact = existingByBarcode.get(cleanBarcode);
-          if (exact && !globalClaimedIds.has(exact.id)) {
-            matchedProduct = {
-              id: exact.id,
-              name: exact.name,
-              barcode: exact.barcode,
-              familyGroup: exact.familyGroup ?? null,
-              costNet: exact.costNet,
-              salePriceGross: exact.salePriceGross,
-              stock: exact.stock,
-            };
-            matchReason = "barcode";
-            matchConfidence = 1;
-            globalClaimedIds.add(exact.id);
-          }
-        }
-
-        // 2° Prioridad: similitud difusa en memoria (trigramas + tokens + guardia de variante/tamaño)
-        if (!matchedProduct && activeExisting.length > 0) {
-          const queryTokens = new Set([
-            ...tokenizeForIndex(finalName),
-            ...tokenizeForIndex(base.originalName),
-          ]);
-          const candidates = new Map<number, LocalProduct>();
-          for (const tok of queryTokens) {
-            const hits = tokenIndex.get(tok);
-            if (!hits) continue;
-            for (const cand of hits) {
-              if (!globalClaimedIds.has(cand.id)) {
-                candidates.set(cand.id, cand);
-              }
-            }
-          }
-
-          let bestCand: LocalProduct | null = null;
-          let bestScore = 0;
-          for (const cand of candidates.values()) {
-            if (!areVariantsCompatible(finalName, cand.name)) continue;
-            const triScore = Math.max(
-              computeTrigramSimilarity(finalName, cand.name),
-              computeTrigramSimilarity(base.originalName, cand.name)
-            );
-            const tokScore = Math.max(
-              computeTokenSimilarity(finalName, cand.name),
-              computeTokenSimilarity(base.originalName, cand.name)
-            );
-            if (triScore >= 0.52 || tokScore >= 0.75) {
-              const combined = Math.max(triScore, triScore * 0.5 + tokScore * 0.5);
-              if (combined > bestScore) {
-                bestScore = combined;
-                bestCand = cand;
-              }
-            }
-          }
-
-          if (bestCand) {
-            matchedProduct = {
-              id: bestCand.id,
-              name: bestCand.name,
-              barcode: bestCand.barcode,
-              familyGroup: bestCand.familyGroup ?? null,
-              costNet: bestCand.costNet,
-              salePriceGross: bestCand.salePriceGross,
-              stock: bestCand.stock,
-            };
-            matchReason = "name_similarity";
-            matchConfidence = Math.round(bestScore * 100) / 100;
-            globalClaimedIds.add(bestCand.id);
-          }
-        }
-
-        const candidateRow: ParsedImportRow = {
-          rowId: base.rowId,
-          included: true,
-          barcode: cleanBarcode || matchedProduct?.barcode || "",
-          originalName: base.originalName,
-          finalName,
-          department: base.department ?? "",
-          familyGroup,
-          aiChanged: finalName.trim() !== base.originalName.trim(),
-          costNet: base.costNet,
-          salePriceGross: base.salePriceGross,
-          stock: unlimitedStock ? 0 : base.stock,
-          unlimitedStock,
-          isBulk,
-          ignorePriceAlert: false,
-          mergedFromNames: base.mergedFromNames,
-          action: matchedProduct ? "update_existing" : "create_new",
-          matchReason,
-          matchConfidence,
-          matchedProduct,
-        };
-
-        const postKey = buildEleventaDedupKey(finalName, candidateRow.barcode, {
-          unlimitedStock,
-          isBulk,
-          categoryLabel: unlimitedStock
-            ? isBulk
-              ? "granel_kilo"
-              : "perecible_unidad"
-            : "regular",
-        });
-
-        const existing = mergedByCanonical.get(postKey);
-        if (!existing) {
-          mergedByCanonical.set(postKey, candidateRow);
-          orderedFinalKeys.push(postKey);
-        } else {
-          postAiMergedCount += 1;
-          const keepHigherPrice = Math.max(
-            existing.salePriceGross,
-            candidateRow.salePriceGross
-          );
-          mergedByCanonical.set(postKey, {
-            ...existing,
-            salePriceGross: keepHigherPrice,
-            costNet: Math.max(existing.costNet, candidateRow.costNet),
-            stock: existing.unlimitedStock
-              ? 0
-              : Math.max(existing.stock, candidateRow.stock),
-            mergedFromNames: [
-              ...existing.mergedFromNames,
-              `${candidateRow.originalName} (${formatCLP(candidateRow.salePriceGross)})`,
-              ...candidateRow.mergedFromNames,
-            ],
-          });
-        }
-      }
-
-      const preparedRows = orderedFinalKeys.map((k) => mergedByCanonical.get(k)!);
-
-      setCleanupStats({
-        discardedJunkCount: cleanup.discardedJunkCount,
-        discardedJunkSamples: cleanup.discardedJunkSamples,
-        mergedDuplicatesCount: cleanup.mergedDuplicatesCount + postAiMergedCount,
-      });
-      setRows(preparedRows);
-      setReviewSearch("");
-      setReviewVisibleLimit(REVIEW_PAGE_STEP);
-      setLeveledNotice(null);
-      setStep("review");
+      finalizeReviewFromBaseRows(cleanup, aiByIdx, true);
     } catch (err) {
       setError(
         err instanceof Error
@@ -1033,9 +1064,19 @@ export function ImportCatalogModal({
         </div>
 
         {error && (
-          <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-5 py-3 text-xs font-semibold text-red-800">
+          <div className="flex flex-wrap items-center gap-2 border-b border-red-200 bg-red-50 px-5 py-3 text-xs font-semibold text-red-800">
             <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
             <span className="flex-1">{error}</span>
+            {step === "map" && (
+              <button
+                type="button"
+                onClick={handlePrepareWithoutAi}
+                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-black text-white hover:bg-slate-800"
+              >
+                <Zap className="h-3.5 w-3.5 text-amber-400" />
+                Importar sin IA ahora
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setError(null)}
@@ -1242,7 +1283,7 @@ export function ImportCatalogModal({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3.5">
               <button
                 type="button"
                 onClick={onClose}
@@ -1250,15 +1291,27 @@ export function ImportCatalogModal({
               >
                 Cancelar
               </button>
-              <button
-                type="button"
-                onClick={() => void handleMandatoryPrepareAndMatch()}
-                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-indigo-700"
-              >
-                <Sparkles className="h-4 w-4" />
-                Analizar con Gemini 4 Hydrogen y Cruzar Catálogo
-                <ArrowRight className="h-4 w-4" />
-              </button>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handlePrepareWithoutAi}
+                  title="Sube tu catálogo de inmediato manteniendo los nombres actuales del archivo (con limpieza de basura, duplicados y perecibles)"
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-2.5 text-sm font-extrabold text-amber-950 hover:bg-amber-100"
+                >
+                  <Zap className="h-4 w-4 text-amber-600" />
+                  Importar sin IA (mantener nombres actuales)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleMandatoryPrepareAndMatch()}
+                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-indigo-700"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  Analizar con IA y Cruzar Catálogo
+                  <ArrowRight className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </>
         )}
@@ -1271,11 +1324,11 @@ export function ImportCatalogModal({
             </div>
             <div>
               <h3 className="text-lg font-black text-slate-900">
-                Procesando catálogo en paralelo con IA (4 lotes simultáneos)...
+                Procesando catálogo en lotes de 300 (2 en paralelo)...
               </h3>
               <p className="mt-1 max-w-md text-sm text-slate-600">
-                Lotes de 80 productos sin thinking (`thinkingBudget: 0`) +
-                cruce instantáneo en memoria contra tu catálogo actual.
+                Consumo ultra eficiente de peticiones IA + cruce instantáneo en
+                memoria contra tu catálogo actual.
               </p>
               <p className="mt-2 text-xs font-bold text-indigo-700 tabular-nums">
                 Procesados {analysisProgress.done.toLocaleString("es-CL")} de{" "}
@@ -1303,10 +1356,17 @@ export function ImportCatalogModal({
               {/* Resumen de estandarización y cruce */}
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-3 py-1 font-bold text-indigo-900">
-                    <Sparkles className="h-3.5 w-3.5" />
-                    Estandarizado con {analysisProgress.modelUsed}
-                  </span>
+                  {usedAiInReview ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-3 py-1 font-bold text-indigo-900">
+                      <Sparkles className="h-3.5 w-3.5" />
+                      Estandarizado con {analysisProgress.modelUsed}
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 font-bold text-amber-950">
+                      <Zap className="h-3.5 w-3.5 text-amber-700" />
+                      Importación rápida sin IA (nombres originales)
+                    </span>
+                  )}
                   <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-3 py-1 font-bold text-emerald-900">
                     <RefreshCw className="h-3.5 w-3.5" />
                     {summaryCounts.updates} actualizar existentes
