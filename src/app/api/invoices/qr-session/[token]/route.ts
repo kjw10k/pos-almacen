@@ -4,6 +4,7 @@ import { z } from "zod";
 import { db } from "@/db";
 import { invoiceUploadSessions } from "@/db/schema";
 import { isSupportedInvoiceMime } from "@/lib/gemini-invoice";
+import { sanitizeText } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 
@@ -12,7 +13,11 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB
 const tokenSchema = z.string().uuid();
 
 const uploadBodySchema = z.object({
-  fileName: z.string().trim().min(1).max(200).optional().default("factura.jpg"),
+  fileName: z
+    .string()
+    .optional()
+    .default("factura.jpg")
+    .transform((v) => sanitizeText(v, 200) || "factura.jpg"),
   mimeType: z.string().trim().min(1).max(100),
   base64Data: z.string().min(10),
 });

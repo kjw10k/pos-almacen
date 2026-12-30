@@ -9,6 +9,7 @@ import {
   areVariantsCompatible,
   computeTokenSimilarity,
 } from "@/lib/product-matching";
+import { sanitizeText, toSafeClientErrorMessage } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -17,9 +18,19 @@ const prepareImportSchema = z.object({
   items: z
     .array(
       z.object({
-        rowId: z.string().trim().min(1).max(80),
-        barcode: z.string().trim().max(80).optional().default(""),
-        rawName: z.string().trim().min(1).max(200),
+        rowId: z
+          .string()
+          .transform((v) => sanitizeText(v, 80))
+          .pipe(z.string().min(1).max(80)),
+        barcode: z
+          .string()
+          .optional()
+          .default("")
+          .transform((v) => sanitizeText(v, 80)),
+        rawName: z
+          .string()
+          .transform((v) => sanitizeText(v, 200))
+          .pipe(z.string().min(1).max(200)),
       })
     )
     .min(1, "Debes enviar al menos 1 fila.")
@@ -235,10 +246,10 @@ export async function POST(request: NextRequest) {
     console.error("[POST /api/products/prepare-import] Error:", err);
     return NextResponse.json(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : "No fue posible analizar y cruzar el archivo con Gemini 4 Hydrogen.",
+        error: toSafeClientErrorMessage(
+          err,
+          "No fue posible analizar y cruzar el archivo. Intenta nuevamente."
+        ),
       },
       { status: 500 }
     );

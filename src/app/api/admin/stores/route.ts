@@ -4,31 +4,30 @@ import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
 import { MASTER_ADMIN_COOKIE, verifyMasterAdminSession } from "@/lib/auth";
+import { sanitizeText } from "@/lib/sanitize";
+import { optionalChileanRutSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
 
 const createStoreSchema = z.object({
   name: z
     .string()
-    .trim()
-    .min(1, "El nombre de la tienda es obligatorio")
-    .max(120),
+    .transform((v) => sanitizeText(v, 120))
+    .pipe(z.string().min(1, "El nombre de la tienda es obligatorio").max(120)),
   accessCode: z
     .string()
-    .trim()
-    .min(3, "La clave de acceso debe tener al menos 3 caracteres")
-    .max(60)
-    .regex(
-      /^[a-zA-Z0-9._-]+$/,
-      "La clave solo puede usar letras, números, puntos, guiones o guion bajo (sin espacios)"
+    .transform((v) => sanitizeText(v, 60))
+    .pipe(
+      z
+        .string()
+        .min(3, "La clave de acceso debe tener al menos 3 caracteres")
+        .max(60)
+        .regex(
+          /^[a-zA-Z0-9._-]+$/,
+          "La clave solo puede usar letras, números, puntos, guiones o guion bajo (sin espacios)"
+        )
     ),
-  rut: z
-    .string()
-    .trim()
-    .max(30)
-    .optional()
-    .nullable()
-    .transform((v) => (v && v.length > 0 ? v : null)),
+  rut: optionalChileanRutSchema,
   primaryColor: z
     .string()
     .trim()

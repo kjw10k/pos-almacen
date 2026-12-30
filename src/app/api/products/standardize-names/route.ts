@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import { standardizeProductNamesWithGemini } from "@/lib/gemini-names";
+import { sanitizeText, toSafeClientErrorMessage } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
@@ -10,8 +11,14 @@ const requestSchema = z.object({
   items: z
     .array(
       z.object({
-        id: z.string().trim().min(1).max(80),
-        rawName: z.string().trim().min(1).max(200),
+        id: z
+          .string()
+          .transform((v) => sanitizeText(v, 80))
+          .pipe(z.string().min(1).max(80)),
+        rawName: z
+          .string()
+          .transform((v) => sanitizeText(v, 200))
+          .pipe(z.string().min(1).max(200)),
       })
     )
     .min(1, "Debes enviar al menos 1 producto para estandarizar.")
@@ -58,10 +65,10 @@ export async function POST(request: NextRequest) {
     console.error("[POST /api/products/standardize-names] Error:", err);
     return NextResponse.json(
       {
-        error:
-          err instanceof Error
-            ? err.message
-            : "No fue posible estandarizar los nombres con Gemini.",
+        error: toSafeClientErrorMessage(
+          err,
+          "No fue posible estandarizar los nombres con IA. Intenta nuevamente."
+        ),
       },
       { status: 500 }
     );

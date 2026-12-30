@@ -7,6 +7,7 @@ import {
   type PaymentMethod,
 } from "./currency";
 import type { LocalStoreInfo } from "./offline/db";
+import { validateSafeLogoDataUrl } from "./sanitize";
 
 export interface PrintableTicketItem {
   productNameSnapshot: string;
@@ -214,7 +215,7 @@ export function buildThermalTicketHtml(params: {
 <body>
   <div class="ticket">
     <div class="center">
-      ${store.logoUrl ? `<img src="${escapeHtml(store.logoUrl)}" alt="" class="store-logo" />` : ""}
+      ${store.logoUrl && validateSafeLogoDataUrl(store.logoUrl).ok ? `<img src="${escapeHtml(store.logoUrl)}" alt="" class="store-logo" />` : ""}
       <div class="store-name">${escapeHtml(store.name)}</div>
       ${store.rut ? `<div class="meta">RUT: ${escapeHtml(store.rut)}</div>` : ""}
       ${store.address ? `<div class="meta">${escapeHtml(store.address)}</div>` : ""}

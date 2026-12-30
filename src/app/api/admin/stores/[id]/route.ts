@@ -4,19 +4,28 @@ import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
 import { MASTER_ADMIN_COOKIE, verifyMasterAdminSession } from "@/lib/auth";
+import { sanitizeText } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
 
 const updateStoreSchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
+  name: z
+    .string()
+    .transform((v) => sanitizeText(v, 120))
+    .pipe(z.string().min(1, "El nombre de la tienda es obligatorio").max(120))
+    .optional(),
   accessCode: z
     .string()
-    .trim()
-    .min(3, "La clave debe tener al menos 3 caracteres")
-    .max(60)
-    .regex(
-      /^[a-zA-Z0-9._-]+$/,
-      "La clave solo puede usar letras, números, puntos, guiones o guion bajo"
+    .transform((v) => sanitizeText(v, 60))
+    .pipe(
+      z
+        .string()
+        .min(3, "La clave debe tener al menos 3 caracteres")
+        .max(60)
+        .regex(
+          /^[a-zA-Z0-9._-]+$/,
+          "La clave solo puede usar letras, números, puntos, guiones o guion bajo"
+        )
     )
     .optional(),
   isActive: z.boolean().optional(),

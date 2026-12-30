@@ -13,6 +13,7 @@ import type {
   ExtractedInvoiceItemDraft,
   ProductMatchCandidate,
 } from "@/lib/invoice-types";
+import { toSafeClientErrorMessage } from "@/lib/sanitize";
 import {
   normalizeSupplierRut,
   normalizeSupplierSku,
@@ -423,10 +424,10 @@ export async function POST(request: NextRequest) {
         { status: 504, headers: { "Cache-Control": "no-store" } }
       );
     }
-    const message =
-      err instanceof Error
-        ? err.message
-        : "No fue posible analizar la factura con Gemini.";
+    const message = toSafeClientErrorMessage(
+      err,
+      "No fue posible analizar la factura con IA. Intenta nuevamente."
+    );
     return NextResponse.json(
       { error: message },
       { status: 500, headers: { "Cache-Control": "no-store" } }
