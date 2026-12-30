@@ -30,6 +30,9 @@ export const stores = pgTable(
     ticketWidthMm: smallint("ticket_width_mm").notNull().default(80),
     taxRate: smallint("tax_rate").notNull().default(19),
     monthlyInvoiceLimit: integer("monthly_invoice_limit").notNull().default(200),
+    mpAccessToken: text("mp_access_token"),
+    mpTerminalId: text("mp_terminal_id"),
+    mpOperatingMode: text("mp_operating_mode"),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -57,6 +60,10 @@ export const stores = pgTable(
     check(
       "chk_stores_monthly_invoice_limit_non_neg",
       sql`${table.monthlyInvoiceLimit} >= 0`
+    ),
+    check(
+      "chk_stores_mp_operating_mode",
+      sql`${table.mpOperatingMode} IS NULL OR ${table.mpOperatingMode} IN ('PDV', 'STANDALONE')`
     ),
   ]
 );

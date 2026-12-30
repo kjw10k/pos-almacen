@@ -192,6 +192,12 @@ export interface LocalStoreInfo {
   ticketFooter: string | null;
   ticketWidthMm: 58 | 80;
   taxRate: number;
+  /** true si el almacén tiene guardado su Access Token de Mercado Pago en el servidor (nunca se envía el token al cliente) */
+  mpHasAccessToken?: boolean;
+  /** ID del terminal Mercado Pago Point configurado para esta tienda (ej. NEWLAND_N950__...) */
+  mpTerminalId?: string | null;
+  /** Modo operativo actual de la terminal Point ('PDV' | 'STANDALONE' | null) */
+  mpOperatingMode?: "PDV" | "STANDALONE" | null;
 }
 
 export interface StoreBrandingCache {

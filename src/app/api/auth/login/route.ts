@@ -149,6 +149,16 @@ export async function POST(request: NextRequest) {
           ticketFooter: matchedStore.ticketFooter,
           ticketWidthMm: matchedStore.ticketWidthMm === 58 ? 58 : 80,
           taxRate: matchedStore.taxRate,
+          mpHasAccessToken: Boolean(
+            matchedStore.mpAccessToken &&
+              matchedStore.mpAccessToken.trim().length > 0
+          ),
+          mpTerminalId: matchedStore.mpTerminalId ?? null,
+          mpOperatingMode:
+            matchedStore.mpOperatingMode === "PDV" ||
+            matchedStore.mpOperatingMode === "STANDALONE"
+              ? matchedStore.mpOperatingMode
+              : null,
         },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }

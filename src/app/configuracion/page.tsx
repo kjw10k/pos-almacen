@@ -19,6 +19,7 @@ import {
   getStoreSettingsAction,
   updateStoreSettingsAction,
 } from "@/actions/store";
+import { MercadoPagoSettingsCard } from "@/components/mercadopago-settings-card";
 import { formatCLP } from "@/lib/currency";
 import {
   getDataUrlBinaryBytes,
@@ -757,6 +758,15 @@ export default function ConfiguracionPage() {
           </div>
         </div>
       </div>
+
+      {/* Integración multi-tienda con Terminal Mercado Pago Point Smart (Modo PDV / Standalone) */}
+      <MercadoPagoSettingsCard
+        store={localStore ?? null}
+        isOnline={syncState.isOnline}
+        onUpdated={(nextStore) => {
+          void saveLocalStoreConfig(nextStore);
+        }}
+      />
     </div>
   );
 }

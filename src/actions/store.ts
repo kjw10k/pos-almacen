@@ -28,6 +28,9 @@ function serializeStore(row: {
   ticketFooter: string | null;
   ticketWidthMm: number;
   taxRate: number;
+  mpAccessToken: string | null;
+  mpTerminalId: string | null;
+  mpOperatingMode: string | null;
 }): LocalStoreInfo {
   return {
     id: row.id,
@@ -40,6 +43,12 @@ function serializeStore(row: {
     ticketFooter: row.ticketFooter,
     ticketWidthMm: row.ticketWidthMm === 58 ? 58 : 80,
     taxRate: row.taxRate,
+    mpHasAccessToken: Boolean(row.mpAccessToken && row.mpAccessToken.trim().length > 0),
+    mpTerminalId: row.mpTerminalId ?? null,
+    mpOperatingMode:
+      row.mpOperatingMode === "PDV" || row.mpOperatingMode === "STANDALONE"
+        ? row.mpOperatingMode
+        : null,
   };
 }
 

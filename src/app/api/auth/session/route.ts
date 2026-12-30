@@ -20,6 +20,15 @@ export async function GET() {
           ticketFooter: store.ticketFooter,
           ticketWidthMm: store.ticketWidthMm === 58 ? 58 : 80,
           taxRate: store.taxRate,
+          mpHasAccessToken: Boolean(
+            store.mpAccessToken && store.mpAccessToken.trim().length > 0
+          ),
+          mpTerminalId: store.mpTerminalId ?? null,
+          mpOperatingMode:
+            store.mpOperatingMode === "PDV" ||
+            store.mpOperatingMode === "STANDALONE"
+              ? store.mpOperatingMode
+              : null,
         },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }

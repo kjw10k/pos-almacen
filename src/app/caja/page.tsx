@@ -14,6 +14,7 @@ import {
   Scale,
   Search,
   ShoppingCart,
+  Smartphone,
   Trash2,
   UserPlus,
   Volume2,
@@ -29,6 +30,7 @@ import {
   type FormEvent,
 } from "react";
 import { BarcodeCameraScanner } from "@/components/barcode-camera-scanner";
+import { MercadoPagoPointModal } from "@/components/mercadopago-point-modal";
 import {
   breakdownGrossCLP,
   CARD_TYPE_LABELS,
@@ -46,8 +48,8 @@ import {
 } from "@/lib/logo-resize";
 import {
   checkoutSaleOffline,
+  getLocalStoreConfig,
   posDb,
-  SYNC_META_KEYS,
   upsertLocalCreditCustomer,
   type LocalCreditCustomer,
   type LocalProduct,
@@ -178,6 +180,7 @@ export default function CajaPage() {
     58 | 80 | null
   >(null);
   const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
+  const [mpPointModalOpen, setMpPointModalOpen] = useState(false);
   const [bulkModalProduct, setBulkModalProduct] = useState<LocalProduct | null>(
     null
   );
@@ -233,13 +236,8 @@ export default function CajaPage() {
   }, []);
 
   const activeStore = useLiveQuery(async () => {
-    const rec = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
-    if (!rec?.value) return DEFAULT_STORE_INFO;
-    try {
-      return JSON.parse(rec.value) as LocalStoreInfo;
-    } catch {
-      return DEFAULT_STORE_INFO;
-    }
+    const cfg = await getLocalStoreConfig();
+    return cfg ?? DEFAULT_STORE_INFO;
   }, []);
 
   const resolvedStore = activeStore ?? DEFAULT_STORE_INFO;
@@ -247,6 +245,16 @@ export default function CajaPage() {
   const brandContrast = getContrastTextForHex(brandColor);
   const effectiveTicketWidth: 58 | 80 =
     ticketWidthOverride ?? (resolvedStore.ticketWidthMm === 58 ? 58 : 80);
+
+  const hasConfiguredMpPoint = Boolean(
+    resolvedStore.mpTerminalId &&
+      resolvedStore.mpHasAccessToken !== false &&
+      resolvedStore.mpOperatingMode !== "STANDALONE"
+  );
+  const canUseMercadoPagoPoint =
+    hasConfiguredMpPoint &&
+    syncState.isOnline &&
+    (paymentMethod === "card" || paymentMethod === "mixed");
 
   function handlePrintCompletedSale() {
     if (!completedSale) return;
@@ -392,6 +400,9 @@ export default function CajaPage() {
     paymentMethod === "mixed" && totalGross > 0
       ? Math.max(0, totalGross - parsedMixedCash)
       : 0;
+
+  const mpChargeAmount =
+    paymentMethod === "mixed" ? mixedCardRemaining : totalGross;
 
   const isMixedCashValid =
     paymentMethod !== "mixed" ||
@@ -736,7 +747,8 @@ export default function CajaPage() {
     [addProductToCart]
   );
 
-  const handleConfirmSale = useCallback(async () => {
+  const handleConfirmSale = useCallback(
+    async (overrideCardType?: CardType | null) => {
     // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F12)
     if (submittingRef.current || isSubmitting || cart.length === 0) return;
 
@@ -816,6 +828,10 @@ export default function CajaPage() {
     setIsSubmitting(true);
     try {
       // Cobro atómico 100% Offline-First sobre Dexie.js (< 20 ms)
+      const effectiveCardType =
+        paymentMethod === "cash" || paymentMethod === "credit"
+          ? null
+          : overrideCardType ?? cardType;
       const savedSale = await checkoutSaleOffline({
         lines: cart.map((line) => ({
           productId: line.productId,
@@ -823,10 +839,7 @@ export default function CajaPage() {
           lineTotalGrossOverride: line.lineTotalGrossOverride,
         })),
         paymentMethod,
-        cardType:
-          paymentMethod === "cash" || paymentMethod === "credit"
-            ? null
-            : cardType,
+        cardType: effectiveCardType,
         cashReceived: paymentMethod === "cash" ? parsedCashReceived : null,
         mixedCashAmount: paymentMethod === "mixed" ? parsedMixedCash : null,
         creditCustomerId:
@@ -941,6 +954,10 @@ export default function CajaPage() {
         return;
       }
 
+      if (mpPointModalOpen) {
+        return;
+      }
+
       if (bulkModalProduct) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -970,6 +987,8 @@ export default function CajaPage() {
         ) {
           mixedCashInputRef.current?.focus();
           mixedCashInputRef.current?.select();
+        } else if (canUseMercadoPagoPoint && canConfirmSale) {
+          setMpPointModalOpen(true);
         } else {
           void handleConfirmSale();
         }
@@ -1015,13 +1034,18 @@ export default function CajaPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
     completedSale,
+    mpPointModalOpen,
     bulkModalProduct,
     cart,
     paymentMethod,
     parsedCashReceived,
+    parsedMixedCash,
     totalGross,
     searchQuery,
     lastTouchedProductId,
+    canUseMercadoPagoPoint,
+    canConfirmSale,
+    isSubmitting,
     handleConfirmSale,
     updateCartQuantity,
   ]);
@@ -1775,7 +1799,11 @@ export default function CajaPage() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && canConfirmSale) {
                         e.preventDefault();
-                        void handleConfirmSale();
+                        if (canUseMercadoPagoPoint) {
+                          setMpPointModalOpen(true);
+                        } else {
+                          void handleConfirmSale();
+                        }
                       }
                     }}
                     placeholder={
@@ -1884,7 +1912,11 @@ export default function CajaPage() {
                     onKeyDown={(e) => {
                       if (e.key === "Enter" && canConfirmSale) {
                         e.preventDefault();
-                        void handleConfirmSale();
+                        if (canUseMercadoPagoPoint) {
+                          setMpPointModalOpen(true);
+                        } else {
+                          void handleConfirmSale();
+                        }
                       }
                     }}
                     placeholder={totalGross > 0 ? String(totalGross) : "0"}
@@ -1939,25 +1971,55 @@ export default function CajaPage() {
         </div>
 
         {/* Botón principal de cobro, siempre visible */}
-        <div className="border-t-2 border-slate-200 bg-white p-4 sm:p-5">
-          <button
-            type="button"
-            disabled={!canConfirmSale}
-            onClick={() => void handleConfirmSale()}
-            className="flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-3 rounded-2xl bg-cta px-5 text-2xl font-black text-white shadow-md hover:bg-emerald-800 active:bg-emerald-900 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none"
-          >
-            <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
-            <span>
-              {isSubmitting
-                ? "Registrando cobro…"
-                : `Cobrar ${formatCLP(totalGross)}`}
-            </span>
-            {!isSubmitting && (
-              <kbd className="hidden rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
-                F12
-              </kbd>
-            )}
-          </button>
+        <div className="space-y-2 border-t-2 border-slate-200 bg-white p-4 sm:p-5">
+          {canUseMercadoPagoPoint ? (
+            <>
+              <button
+                type="button"
+                disabled={!canConfirmSale}
+                onClick={() => setMpPointModalOpen(true)}
+                className="flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl bg-sky-600 px-4 text-lg font-black text-white shadow-md hover:bg-sky-700 active:bg-sky-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none sm:text-xl"
+              >
+                <Smartphone className="h-6 w-6 shrink-0" aria-hidden="true" />
+                <span className="truncate">
+                  📲 Enviar cobro a Mercado Pago Point ({formatCLP(mpChargeAmount)})
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!canConfirmSale}
+                onClick={() => void handleConfirmSale()}
+                className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white px-4 text-sm font-extrabold text-slate-700 hover:border-slate-500 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                <span>
+                  {isSubmitting
+                    ? "Registrando cobro…"
+                    : "Registro manual (sin terminal)"}
+                </span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              disabled={!canConfirmSale}
+              onClick={() => void handleConfirmSale()}
+              className="flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-3 rounded-2xl bg-cta px-5 text-2xl font-black text-white shadow-md hover:bg-emerald-800 active:bg-emerald-900 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none"
+            >
+              <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
+              <span>
+                {isSubmitting
+                  ? "Registrando cobro…"
+                  : `Cobrar ${formatCLP(totalGross)}`}
+              </span>
+              {!isSubmitting && (
+                <kbd className="hidden rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
+                  F12
+                </kbd>
+              )}
+            </button>
+          )}
         </div>
       </aside>
 
@@ -2365,6 +2427,30 @@ export default function CajaPage() {
           </div>
         );
       })()}
+
+      {/* Modal de cobro presencial Mercado Pago Point Smart (Modo PDV) */}
+      <MercadoPagoPointModal
+        open={mpPointModalOpen && Boolean(resolvedStore.mpTerminalId)}
+        amountCLP={mpChargeAmount}
+        cardType={cardType}
+        terminalId={resolvedStore.mpTerminalId ?? ""}
+        isMixedPayment={paymentMethod === "mixed"}
+        mixedCashAmount={paymentMethod === "mixed" ? parsedMixedCash : 0}
+        storeName={resolvedStore.name}
+        onPaymentProcessed={(resolvedCardType) => {
+          setMpPointModalOpen(false);
+          if (soundOnRef.current) playScanTone("ok");
+          void handleConfirmSale(resolvedCardType);
+        }}
+        onFallbackManual={() => {
+          setMpPointModalOpen(false);
+          void handleConfirmSale();
+        }}
+        onClose={() => {
+          setMpPointModalOpen(false);
+          searchInputRef.current?.focus();
+        }}
+      />
 
       {/* Escáner de código de barras con cámara trasera (funciona 100% offline sobre Dexie.js) */}
       <BarcodeCameraScanner
