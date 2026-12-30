@@ -26,6 +26,8 @@ export interface PrintableTicketSale {
   cardType?: CardType | null;
   cashAmount?: number;
   cardAmount?: number;
+  creditAmount?: number;
+  creditCustomerName?: string | null;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -125,7 +127,19 @@ export function buildThermalTicketHtml(params: {
           <span>${escapeHtml(formatCLP(normPay.cardAmount))}</span>
         </div>
       `
-        : "";
+        : normPay.paymentMethod === "credit"
+          ? `
+        ${
+          sale.creditCustomerName
+            ? `<div class="kv"><span>Cliente</span><span class="bold">${escapeHtml(sale.creditCustomerName)}</span></div>`
+            : ""
+        }
+        <div class="kv bold">
+          <span>Cargo a Cuenta Fiada</span>
+          <span>${escapeHtml(formatCLP(normPay.creditAmount))}</span>
+        </div>
+      `
+          : "";
 
   const footerText = store.ticketFooter?.trim() || "¡Gracias por su compra!";
 

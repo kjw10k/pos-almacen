@@ -120,6 +120,7 @@ export default function InventarioPage() {
   );
   const [formBarcode, setFormBarcode] = useState("");
   const [formName, setFormName] = useState("");
+  const [formDepartment, setFormDepartment] = useState("");
   const [formFamilyGroup, setFormFamilyGroup] = useState("");
   const [formCostNet, setFormCostNet] = useState("");
   const [formSalePriceGross, setFormSalePriceGross] = useState("");
@@ -321,6 +322,7 @@ export default function InventarioPage() {
       return (
         normalizeText(p.name).includes(q) ||
         (p.barcode !== null && p.barcode.toLowerCase().includes(q)) ||
+        (p.department != null && normalizeText(p.department).includes(q)) ||
         (p.familyGroup != null && normalizeText(p.familyGroup).includes(q))
       );
     });
@@ -335,6 +337,7 @@ export default function InventarioPage() {
       return (
         normalizeText(p.name).includes(q) ||
         (p.barcode !== null && p.barcode.toLowerCase().includes(q)) ||
+        (p.department != null && normalizeText(p.department).includes(q)) ||
         (p.familyGroup != null && normalizeText(p.familyGroup).includes(q))
       );
     });
@@ -371,7 +374,29 @@ export default function InventarioPage() {
     [dirtyQuickPriceChanges]
   );
 
-  // Familias existentes para autocompletado + detector de precios desfasados por familia
+  // Departamentos y familias existentes para autocompletado + detector de precios desfasados por familia
+  const existingDepartments = useMemo(() => {
+    const defaults = [
+      "Abarrotes",
+      "Bebidas",
+      "Lácteos",
+      "Panadería",
+      "Frutas y Verduras",
+      "Fiambres y Quesos",
+      "Helados",
+      "Snacks y Confites",
+      "Aseo y Limpieza",
+      "Huevos",
+    ];
+    const set = new Set<string>(defaults);
+    for (const p of products ?? []) {
+      if (p.department && p.department.trim()) {
+        set.add(p.department.trim());
+      }
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b, "es-CL"));
+  }, [products]);
+
   const existingFamilies = useMemo(() => {
     const set = new Set<string>();
     for (const p of products ?? []) {
@@ -447,6 +472,7 @@ export default function InventarioPage() {
     setEditingProduct(null);
     setFormBarcode("");
     setFormName("");
+    setFormDepartment(filterMode === "perishables" ? "Frutas y Verduras" : "");
     setFormFamilyGroup("");
     setFormCostNet("");
     setFormSalePriceGross("");
@@ -467,6 +493,7 @@ export default function InventarioPage() {
     setEditingProduct(product);
     setFormBarcode(product.barcode ?? "");
     setFormName(product.name);
+    setFormDepartment(product.department ?? "");
     setFormFamilyGroup(product.familyGroup ?? "");
     setFormCostNet(String(product.costNet));
     setFormSalePriceGross(String(product.salePriceGross));
@@ -712,6 +739,7 @@ export default function InventarioPage() {
 
     const cleanName = formName.trim();
     const cleanBarcode = formBarcode.trim() || null;
+    const cleanDepartment = formDepartment.trim() || null;
     const cleanFamilyGroup = formFamilyGroup.trim() || null;
 
     if (!cleanName) {
@@ -773,6 +801,7 @@ export default function InventarioPage() {
               id: editingProduct.id,
               barcode: cleanBarcode,
               name: cleanName,
+              department: cleanDepartment,
               familyGroup: cleanFamilyGroup,
               costNet,
               salePriceGross,
@@ -804,6 +833,7 @@ export default function InventarioPage() {
           payload: {
             barcode: cleanBarcode,
             name: cleanName,
+            department: cleanDepartment,
             familyGroup: cleanFamilyGroup,
             costNet,
             salePriceGross,
@@ -827,6 +857,7 @@ export default function InventarioPage() {
             const res = await createProductAction({
               barcode: cleanBarcode,
               name: cleanName,
+              department: cleanDepartment,
               familyGroup: cleanFamilyGroup,
               costNet,
               salePriceGross,
@@ -1886,6 +1917,12 @@ export default function InventarioPage() {
                               Por Kilo (kg)
                             </span>
                           )}
+                          {product.department && (
+                            <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-900">
+                              <Tag className="h-2.5 w-2.5" />
+                              {product.department}
+                            </span>
+                          )}
                           {product.familyGroup && (
                             <span className="inline-flex items-center gap-1 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-900">
                               <Layers className="h-2.5 w-2.5" />
@@ -2145,25 +2182,46 @@ export default function InventarioPage() {
                 />
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Familia de Producto (opcional — agrupa variantes del mismo
-                  tamaño)
-                </label>
-                <input
-                  type="text"
-                  list="existing-families-datalist"
-                  maxLength={120}
-                  value={formFamilyGroup}
-                  onChange={(e) => setFormFamilyGroup(e.target.value)}
-                  placeholder="Ej. Coca-Cola 3 L, Agua Benedictino 500 ml"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-purple-600 focus:outline-none"
-                />
-                <datalist id="existing-families-datalist">
-                  {existingFamilies.map((fam) => (
-                    <option key={fam} value={fam} />
-                  ))}
-                </datalist>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Departamento / Categoría
+                  </label>
+                  <input
+                    type="text"
+                    list="existing-departments-datalist"
+                    maxLength={80}
+                    value={formDepartment}
+                    onChange={(e) => setFormDepartment(e.target.value)}
+                    placeholder="Ej. Bebidas, Abarrotes, Lácteos"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none"
+                  />
+                  <datalist id="existing-departments-datalist">
+                    {existingDepartments.map((dep) => (
+                      <option key={dep} value={dep} />
+                    ))}
+                  </datalist>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Familia de Producto (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    list="existing-families-datalist"
+                    maxLength={120}
+                    value={formFamilyGroup}
+                    onChange={(e) => setFormFamilyGroup(e.target.value)}
+                    placeholder="Ej. Coca-Cola 3 L"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-purple-600 focus:outline-none"
+                  />
+                  <datalist id="existing-families-datalist">
+                    {existingFamilies.map((fam) => (
+                      <option key={fam} value={fam} />
+                    ))}
+                  </datalist>
+                </div>
               </div>
 
               {/* Regla de Precio por Producto (pricing_mode + target_margin_percent) */}

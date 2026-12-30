@@ -64,6 +64,8 @@ interface CloudSale {
   cardType?: CardType | null;
   cashAmount?: number;
   cardAmount?: number;
+  creditAmount?: number;
+  creditCustomerId?: string | null;
   cashReceived: number | null;
   changeGiven: number | null;
   status: string;
@@ -82,6 +84,7 @@ interface UnifiedSale {
   cardType: CardType | null;
   cashAmount: number;
   cardAmount: number;
+  creditAmount: number;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -130,6 +133,21 @@ export default function VentasPage() {
   const [dateTo, setDateTo] = useState<string>(() => todayChile);
   const [dateRangeNotice, setDateRangeNotice] = useState<string | null>(null);
   const [cloudSales, setCloudSales] = useState<CloudSale[]>([]);
+  const [creditPaymentsSummary, setCreditPaymentsSummary] = useState<{
+    count: number;
+    cashTotal: number;
+    cardDebitTotal: number;
+    cardCreditTotal: number;
+    cardTotal: number;
+    total: number;
+  }>({
+    count: 0,
+    cashTotal: 0,
+    cardDebitTotal: 0,
+    cardCreditTotal: 0,
+    cardTotal: 0,
+    total: 0,
+  });
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [cloudFetchError, setCloudFetchError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
@@ -209,8 +227,21 @@ export default function VentasPage() {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const data = (await res.json()) as { sales: CloudSale[] };
+      const data = (await res.json()) as {
+        sales: CloudSale[];
+        creditPaymentsSummary?: {
+          count: number;
+          cashTotal: number;
+          cardDebitTotal: number;
+          cardCreditTotal: number;
+          cardTotal: number;
+          total: number;
+        };
+      };
       setCloudSales(data.sales);
+      if (data.creditPaymentsSummary) {
+        setCreditPaymentsSummary(data.creditPaymentsSummary);
+      }
     } catch {
       setCloudFetchError(
         "Sin conexión con Neon: mostrando las ventas registradas localmente en este PC."
@@ -244,6 +275,7 @@ export default function VentasPage() {
         cardType: norm.cardType,
         cashAmount: norm.cashAmount,
         cardAmount: norm.cardAmount,
+        creditAmount: norm.creditAmount,
         cashReceived: sale.cashReceived,
         changeGiven: sale.changeGiven,
         netAmount: sale.netAmount,
@@ -273,6 +305,7 @@ export default function VentasPage() {
           cardType: norm.cardType,
           cashAmount: norm.cashAmount,
           cardAmount: norm.cardAmount,
+          creditAmount: norm.creditAmount,
           cashReceived: local.cashReceived,
           changeGiven: local.changeGiven,
           netAmount: local.netAmount,
@@ -301,6 +334,7 @@ export default function VentasPage() {
     let totalCards = 0;
     let totalDebit = 0;
     let totalCredit = 0;
+    let totalFiadoSales = 0;
 
     for (const sale of unifiedSales) {
       totalGross += sale.totalAmount;
@@ -308,6 +342,7 @@ export default function VentasPage() {
       totalTax += sale.taxAmount;
       totalCashInDrawer += sale.cashAmount;
       totalCards += sale.cardAmount;
+      totalFiadoSales += sale.creditAmount;
       if (sale.cardAmount > 0) {
         if (sale.cardType === "credit") {
           totalCredit += sale.cardAmount;
@@ -323,6 +358,12 @@ export default function VentasPage() {
       }
     }
 
+    // Sumar abonos de Fiados cobrados en Efectivo o Tarjeta a la cuadratura de caja del período
+    totalCashInDrawer += creditPaymentsSummary.cashTotal;
+    totalCards += creditPaymentsSummary.cardTotal;
+    totalDebit += creditPaymentsSummary.cardDebitTotal;
+    totalCredit += creditPaymentsSummary.cardCreditTotal;
+
     return {
       count: unifiedSales.length,
       totalGross,
@@ -334,8 +375,9 @@ export default function VentasPage() {
       totalCards,
       totalDebit,
       totalCredit,
+      totalFiadoSales,
     };
-  }, [unifiedSales]);
+  }, [unifiedSales, creditPaymentsSummary]);
 
   async function handleRetryConflict(clientSaleId: string) {
     setRetryingId(clientSaleId);
@@ -499,6 +541,28 @@ export default function VentasPage() {
                 {formatCLP(summary.totalCashInDrawer)}
               </span>
             </div>
+            {(summary.totalFiadoSales > 0 || creditPaymentsSummary.total > 0) && (
+              <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 text-[11px]">
+                {summary.totalFiadoSales > 0 && (
+                  <div className="flex items-center justify-between text-amber-800">
+                    <span className="font-bold">📒 Ventas Fiadas</span>
+                    <span className="font-extrabold tabular-nums">
+                      {formatCLP(summary.totalFiadoSales)}
+                    </span>
+                  </div>
+                )}
+                {creditPaymentsSummary.total > 0 && (
+                  <div className="flex items-center justify-between text-emerald-800">
+                    <span className="font-semibold">
+                      Incluye {creditPaymentsSummary.count} abono(s) fiados
+                    </span>
+                    <span className="font-extrabold tabular-nums">
+                      +{formatCLP(creditPaymentsSummary.total)}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
             <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
               <span className="font-bold text-slate-700">
                 💳 Total Tarjetas

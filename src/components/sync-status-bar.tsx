@@ -3,6 +3,8 @@
 import { useLiveQuery } from "dexie-react-hooks";
 import {
   AlertTriangle,
+  BarChart3,
+  BookUser,
   CheckCircle2,
   Download,
   LogOut,
@@ -58,6 +60,8 @@ const NAV_ITEMS = [
   { href: "/caja", label: "Caja", icon: ShoppingCart },
   { href: "/inventario", label: "Inventario", icon: Package },
   { href: "/ventas", label: "Historial", icon: ReceiptText },
+  { href: "/estadisticas", label: "Estadísticas", icon: BarChart3 },
+  { href: "/fiados", label: "Fiados", icon: BookUser },
   { href: "/configuracion", label: "Configuración", icon: Settings },
 ] as const;
 

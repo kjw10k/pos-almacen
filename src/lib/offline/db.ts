@@ -13,6 +13,7 @@ export interface LocalProduct {
   isPendingSync?: boolean;
   barcode: string | null;
   name: string;
+  department?: string | null;
   familyGroup?: string | null;
   costNet: number;
   salePriceGross: number;
@@ -34,6 +35,7 @@ export type InventoryMutationType =
 export interface CreateProductMutationPayload {
   barcode: string | null;
   name: string;
+  department?: string | null;
   familyGroup: string | null;
   costNet: number;
   salePriceGross: number;
@@ -48,6 +50,7 @@ export interface CreateProductMutationPayload {
 export interface UpdateProductMutationPayload {
   barcode: string | null;
   name: string;
+  department?: string | null;
   familyGroup: string | null;
   costNet: number;
   salePriceGross: number;
@@ -101,10 +104,38 @@ export interface LocalSaleItem {
   productId: number;
   productNameSnapshot: string;
   barcodeSnapshot: string | null;
+  departmentSnapshot?: string | null;
   unitCostNetSnapshot: number;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
+}
+
+export interface LocalCreditCustomer {
+  id: string;
+  storeId: string;
+  name: string;
+  phone: string | null;
+  notes: string | null;
+  creditLimit: number;
+  currentBalance: number;
+  isActive: boolean;
+  createdAt: string;
+  updatedAt: string;
+  isPendingSync?: boolean;
+}
+
+export interface LocalCreditTransaction {
+  id: string;
+  storeId: string;
+  customerId: string;
+  type: "charge" | "payment";
+  amount: number;
+  paymentMethod: "cash" | "card" | null;
+  cardType?: CardType | null;
+  saleId: number | null;
+  note: string | null;
+  createdAt: string;
 }
 
 export interface SaleConflictItem {
@@ -130,6 +161,11 @@ export interface LocalSaleOutbox {
   cardType?: CardType | null;
   cashAmount?: number;
   cardAmount?: number;
+  creditAmount?: number;
+  creditCustomerId?: string | null;
+  creditCustomerNameSnapshot?: string | null;
+  creditCustomerPhoneSnapshot?: string | null;
+  creditCustomerNotesSnapshot?: string | null;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -213,6 +249,8 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
         posDb.queuedInvoices,
         posDb.syncMeta,
         posDb.storeConfig,
+        posDb.creditCustomers,
+        posDb.creditTransactions,
       ],
       async () => {
         await Promise.all([
@@ -222,6 +260,8 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
           posDb.queuedInvoices.clear(),
           posDb.syncMeta.clear(),
           posDb.storeConfig.clear(),
+          posDb.creditCustomers.clear(),
+          posDb.creditTransactions.clear(),
         ]);
       }
     );
@@ -275,6 +315,8 @@ class PosLocalDB extends Dexie {
   queuedInvoices!: EntityTable<LocalQueuedInvoice, "id">;
   syncMeta!: EntityTable<SyncMetaRecord, "key">;
   storeConfig!: EntityTable<LocalStoreInfo, "id">;
+  creditCustomers!: EntityTable<LocalCreditCustomer, "id">;
+  creditTransactions!: EntityTable<LocalCreditTransaction, "id">;
   public readonly boundStoreId: string | null;
 
   constructor(storeId: string | null) {
@@ -307,6 +349,18 @@ class PosLocalDB extends Dexie {
       queuedInvoices: "id, createdAt",
       syncMeta: "key",
       storeConfig: "id",
+    });
+
+    this.version(4).stores({
+      products: "id, barcode, name, department, isActive, updatedAt, clientProductId",
+      salesOutbox: "clientSaleId, syncStatus, soldAt",
+      inventoryOutbox:
+        "clientMutationId, syncStatus, createdAt, mutationType, productId, clientProductId",
+      queuedInvoices: "id, createdAt",
+      syncMeta: "key",
+      storeConfig: "id",
+      creditCustomers: "id, name, isActive, updatedAt",
+      creditTransactions: "id, customerId, type, createdAt",
     });
   }
 }
@@ -369,6 +423,7 @@ export interface OfflineCheckoutParams {
   cardType?: CardType | null;
   cashReceived: number | null;
   mixedCashAmount?: number | null;
+  creditCustomerId?: string | null;
 }
 
 /**
@@ -421,9 +476,13 @@ export async function checkoutSaleOffline(
 
   return posDb.transaction(
     "rw",
-    posDb.products,
-    posDb.salesOutbox,
-    posDb.syncMeta,
+    [
+      posDb.products,
+      posDb.salesOutbox,
+      posDb.syncMeta,
+      posDb.creditCustomers,
+      posDb.creditTransactions,
+    ],
     async () => {
       const storeMeta = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
       const activeStore: LocalStoreInfo | null = storeMeta
@@ -492,6 +551,7 @@ export async function checkoutSaleOffline(
           productId: product.id,
           productNameSnapshot: product.name,
           barcodeSnapshot: product.barcode,
+          departmentSnapshot: product.department ?? null,
           unitCostNetSnapshot: product.costNet,
           unitPriceGross: product.salePriceGross,
           quantity: qty,
@@ -520,6 +580,12 @@ export async function checkoutSaleOffline(
       let cardType: CardType | null = null;
       let cashAmount = 0;
       let cardAmount = 0;
+      let creditAmount = 0;
+      let creditCustomerId: string | null = null;
+      let creditCustomerNameSnapshot: string | null = null;
+      let creditCustomerPhoneSnapshot: string | null = null;
+      let creditCustomerNotesSnapshot: string | null = null;
+      let creditCustomerToUpdate: LocalCreditCustomer | null = null;
 
       if (params.paymentMethod === "cash") {
         if (
@@ -535,11 +601,34 @@ export async function checkoutSaleOffline(
         changeGiven = cashReceived - tax.totalAmount;
         cashAmount = tax.totalAmount;
         cardAmount = 0;
+        creditAmount = 0;
         cardType = null;
       } else if (params.paymentMethod === "card") {
         cardType = params.cardType === "credit" ? "credit" : "debit";
         cashAmount = 0;
         cardAmount = tax.totalAmount;
+        creditAmount = 0;
+      } else if (params.paymentMethod === "credit") {
+        if (!params.creditCustomerId) {
+          throw new Error("Selecciona o crea un cliente para cobrar como Fiado.");
+        }
+        const customer = await posDb.creditCustomers.get(params.creditCustomerId);
+        if (!customer || !customer.isActive) {
+          throw new Error("El cliente de fiado seleccionado no está disponible.");
+        }
+        creditCustomerId = customer.id;
+        creditCustomerNameSnapshot = customer.name;
+        creditCustomerPhoneSnapshot = customer.phone;
+        creditCustomerNotesSnapshot = customer.notes;
+        creditAmount = tax.totalAmount;
+        cashAmount = 0;
+        cardAmount = 0;
+        cardType = null;
+        creditCustomerToUpdate = {
+          ...customer,
+          currentBalance: customer.currentBalance + tax.totalAmount,
+          updatedAt: new Date().toISOString(),
+        };
       } else {
         // Pago Mixto: Efectivo + Tarjeta (Débito o Crédito)
         const mixedCash = params.mixedCashAmount ?? 0;
@@ -555,6 +644,7 @@ export async function checkoutSaleOffline(
         cardType = params.cardType === "credit" ? "credit" : "debit";
         cashAmount = mixedCash;
         cardAmount = tax.totalAmount - mixedCash;
+        creditAmount = 0;
       }
 
       // Descontar stock local (solo productos con stock controlado) y encolar venta de forma atómica en IndexedDB
@@ -562,11 +652,12 @@ export async function checkoutSaleOffline(
         await posDb.products.bulkPut(productsToUpdate);
       }
 
+      const nowIso = new Date().toISOString();
       const saleRecord: LocalSaleOutbox = {
         clientSaleId: crypto.randomUUID(),
         serverSaleId: null,
         storeId: inferredStoreId,
-        soldAt: new Date().toISOString(),
+        soldAt: nowIso,
         syncedAt: null,
         syncStatus: "pending",
         retryCount: 0,
@@ -576,6 +667,11 @@ export async function checkoutSaleOffline(
         cardType,
         cashAmount,
         cardAmount,
+        creditAmount,
+        creditCustomerId,
+        creditCustomerNameSnapshot,
+        creditCustomerPhoneSnapshot,
+        creditCustomerNotesSnapshot,
         cashReceived,
         changeGiven,
         netAmount: tax.netAmount,
@@ -586,6 +682,23 @@ export async function checkoutSaleOffline(
       };
 
       await posDb.salesOutbox.add(saleRecord);
+
+      if (creditCustomerToUpdate) {
+        await posDb.creditCustomers.put(creditCustomerToUpdate);
+        await posDb.creditTransactions.add({
+          id: `local-${saleRecord.clientSaleId}`,
+          storeId: inferredStoreId,
+          customerId: creditCustomerToUpdate.id,
+          type: "charge",
+          amount: tax.totalAmount,
+          paymentMethod: null,
+          cardType: null,
+          saleId: null,
+          note: `Compra fiada (${resolvedItems.length} ${resolvedItems.length === 1 ? "ítem" : "ítems"})`,
+          createdAt: nowIso,
+        });
+      }
+
       return saleRecord;
     }
   );
@@ -613,6 +726,7 @@ export async function createProductOffline(
 ): Promise<{ product: LocalProduct; mutation: LocalInventoryOutbox }> {
   const cleanName = input.name.trim();
   const cleanBarcode = input.barcode?.trim() || null;
+  const cleanDepartment = input.department?.trim() || null;
   const cleanFamily = input.familyGroup?.trim() || null;
 
   if (!cleanName) {
@@ -650,6 +764,7 @@ export async function createProductOffline(
       const normalizedPayload: CreateProductMutationPayload = {
         barcode: cleanBarcode,
         name: cleanName,
+        department: cleanDepartment,
         familyGroup: cleanFamily,
         costNet: Math.max(0, Math.round(input.costNet)),
         salePriceGross: Math.max(0, Math.round(input.salePriceGross)),
@@ -671,6 +786,7 @@ export async function createProductOffline(
         isPendingSync: true,
         barcode: normalizedPayload.barcode,
         name: normalizedPayload.name,
+        department: normalizedPayload.department ?? null,
         familyGroup: normalizedPayload.familyGroup,
         costNet: normalizedPayload.costNet,
         salePriceGross: normalizedPayload.salePriceGross,
@@ -717,6 +833,7 @@ export async function updateProductOffline(params: {
 }): Promise<{ product: LocalProduct; mutation: LocalInventoryOutbox }> {
   const cleanName = params.payload.name.trim();
   const cleanBarcode = params.payload.barcode?.trim() || null;
+  const cleanDepartment = params.payload.department?.trim() || null;
   const cleanFamily = params.payload.familyGroup?.trim() || null;
 
   if (!cleanName) {
@@ -752,6 +869,7 @@ export async function updateProductOffline(params: {
       const normalizedPayload: UpdateProductMutationPayload = {
         barcode: cleanBarcode,
         name: cleanName,
+        department: cleanDepartment,
         familyGroup: cleanFamily,
         costNet: Math.max(0, Math.round(params.payload.costNet)),
         salePriceGross: Math.max(0, Math.round(params.payload.salePriceGross)),
@@ -775,6 +893,7 @@ export async function updateProductOffline(params: {
         ...existing,
         barcode: normalizedPayload.barcode,
         name: normalizedPayload.name,
+        department: normalizedPayload.department ?? null,
         familyGroup: normalizedPayload.familyGroup,
         costNet: normalizedPayload.costNet,
         salePriceGross: normalizedPayload.salePriceGross,
@@ -916,4 +1035,40 @@ export async function enqueueOfflineInvoice(input: {
 
 export async function removeQueuedInvoice(id: string): Promise<void> {
   await posDb.queuedInvoices.delete(id);
+}
+
+/**
+ * Crea un cliente de fiado localmente en Dexie.js con UUID definitivo (funciona 100% offline).
+ * Si se usa en una venta fiada offline, el servidor lo creará automáticamente al sincronizar la venta.
+ */
+export async function upsertLocalCreditCustomer(input: {
+  id?: string;
+  name: string;
+  phone?: string | null;
+  notes?: string | null;
+  creditLimit?: number;
+  currentBalance?: number;
+  isPendingSync?: boolean;
+}): Promise<LocalCreditCustomer> {
+  const cleanName = input.name.trim();
+  if (!cleanName) {
+    throw new Error("El nombre del cliente es obligatorio.");
+  }
+  const storeId = await resolveLocalStoreId();
+  const nowIso = new Date().toISOString();
+  const record: LocalCreditCustomer = {
+    id: input.id ?? crypto.randomUUID(),
+    storeId,
+    name: cleanName,
+    phone: input.phone?.trim() || null,
+    notes: input.notes?.trim() || null,
+    creditLimit: Math.max(0, Math.round(input.creditLimit ?? 0)),
+    currentBalance: Math.max(0, Math.round(input.currentBalance ?? 0)),
+    isActive: true,
+    createdAt: nowIso,
+    updatedAt: nowIso,
+    isPendingSync: input.isPendingSync ?? false,
+  };
+  await posDb.creditCustomers.put(record);
+  return record;
 }

@@ -73,6 +73,7 @@ export const products = pgTable(
       .references(() => stores.id, { onDelete: "restrict" }),
     barcode: text("barcode"),
     name: text("name").notNull(),
+    department: text("department"),
     familyGroup: text("family_group"),
     costNet: integer("cost_net").notNull().default(0),
     salePriceGross: integer("sale_price_gross").notNull(),
@@ -97,6 +98,7 @@ export const products = pgTable(
     index("idx_products_store_active").on(table.storeId, table.isActive),
     index("idx_products_store_updated_at").on(table.storeId, table.updatedAt),
     index("idx_products_store_family").on(table.storeId, table.familyGroup),
+    index("idx_products_store_department").on(table.storeId, table.department),
     check(
       "chk_products_barcode_valid",
       sql`${table.barcode} IS NULL OR length(trim(${table.barcode})) > 0`
@@ -139,6 +141,11 @@ export const sales = pgTable(
     cardType: text("card_type"),
     cashAmount: integer("cash_amount").notNull().default(0),
     cardAmount: integer("card_amount").notNull().default(0),
+    creditAmount: integer("credit_amount").notNull().default(0),
+    creditCustomerId: uuid("credit_customer_id").references(
+      () => creditCustomers.id,
+      { onDelete: "set null" }
+    ),
     cashReceived: integer("cash_received"),
     changeGiven: integer("change_given"),
     status: text("status").notNull().default("completed"),
@@ -160,7 +167,7 @@ export const sales = pgTable(
     check("chk_sales_total_non_negative", sql`${table.totalAmount} >= 0`),
     check(
       "chk_sales_payment_method",
-      sql`${table.paymentMethod} IN ('cash', 'card', 'mixed')`
+      sql`${table.paymentMethod} IN ('cash', 'card', 'mixed', 'credit')`
     ),
     check(
       "chk_sales_card_type",
@@ -168,7 +175,7 @@ export const sales = pgTable(
     ),
     check(
       "chk_sales_amounts_balance",
-      sql`${table.cashAmount} >= 0 AND ${table.cardAmount} >= 0 AND ${table.cashAmount} + ${table.cardAmount} = ${table.totalAmount}`
+      sql`${table.cashAmount} >= 0 AND ${table.cardAmount} >= 0 AND ${table.creditAmount} >= 0 AND ${table.cashAmount} + ${table.cardAmount} + ${table.creditAmount} = ${table.totalAmount}`
     ),
     check(
       "chk_sales_status",
@@ -200,6 +207,7 @@ export const saleItems = pgTable(
       .references(() => products.id, { onDelete: "restrict" }),
     productNameSnapshot: text("product_name_snapshot").notNull(),
     barcodeSnapshot: text("barcode_snapshot"),
+    departmentSnapshot: text("department_snapshot"),
     unitCostNetSnapshot: integer("unit_cost_net_snapshot").notNull(),
     unitPriceGross: integer("unit_price_gross").notNull(),
     quantity: numeric("quantity", { precision: 10, scale: 3 }).notNull(),
@@ -506,6 +514,96 @@ export const invoiceAiScans = pgTable(
   ]
 );
 
+// 13. Clientes del Cuaderno Digital de Fiados
+export const creditCustomers = pgTable(
+  "credit_customers",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    name: text("name").notNull(),
+    phone: text("phone"),
+    notes: text("notes"),
+    creditLimit: integer("credit_limit").notNull().default(0),
+    currentBalance: integer("current_balance").notNull().default(0),
+    isActive: boolean("is_active").notNull().default(true),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_credit_customers_store_active").on(
+      table.storeId,
+      table.isActive
+    ),
+    index("idx_credit_customers_store_updated").on(
+      table.storeId,
+      table.updatedAt
+    ),
+    check(
+      "chk_credit_customers_name_not_empty",
+      sql`length(trim(${table.name})) > 0`
+    ),
+    check("chk_credit_customers_limit_non_neg", sql`${table.creditLimit} >= 0`),
+    check(
+      "chk_credit_customers_balance_non_neg",
+      sql`${table.currentBalance} >= 0`
+    ),
+  ]
+);
+
+// 14. Movimientos de Fiados (cargos por compras / deuda inicial y abonos / pagos)
+export const creditTransactions = pgTable(
+  "credit_transactions",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    customerId: uuid("customer_id")
+      .notNull()
+      .references(() => creditCustomers.id, { onDelete: "restrict" }),
+    type: text("type").notNull(),
+    amount: integer("amount").notNull(),
+    paymentMethod: text("payment_method"),
+    cardType: text("card_type"),
+    saleId: bigint("sale_id", { mode: "number" }).references(() => sales.id, {
+      onDelete: "set null",
+    }),
+    note: text("note"),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_credit_tx_store_customer_created").on(
+      table.storeId,
+      table.customerId,
+      table.createdAt
+    ),
+    index("idx_credit_tx_store_created").on(table.storeId, table.createdAt),
+    check(
+      "chk_credit_tx_type",
+      sql`${table.type} IN ('charge', 'payment')`
+    ),
+    check("chk_credit_tx_amount_pos", sql`${table.amount} > 0`),
+    check(
+      "chk_credit_tx_payment_method",
+      sql`${table.paymentMethod} IS NULL OR ${table.paymentMethod} IN ('cash', 'card')`
+    ),
+    check(
+      "chk_credit_tx_card_type",
+      sql`${table.cardType} IS NULL OR ${table.cardType} IN ('debit', 'credit')`
+    ),
+  ]
+);
+
 export type StoreRow = typeof stores.$inferSelect;
 export type ProductRow = typeof products.$inferSelect;
 export type SaleRow = typeof sales.$inferSelect;
@@ -519,3 +617,5 @@ export type InventorySyncMutationRow =
   typeof inventorySyncMutations.$inferSelect;
 export type AuthRateLimitRow = typeof authRateLimits.$inferSelect;
 export type InvoiceAiScanRow = typeof invoiceAiScans.$inferSelect;
+export type CreditCustomerRow = typeof creditCustomers.$inferSelect;
+export type CreditTransactionRow = typeof creditTransactions.$inferSelect;

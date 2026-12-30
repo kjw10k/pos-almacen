@@ -1,7 +1,14 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { products, saleItems, sales, stockMovements } from "@/db/schema";
+import {
+  creditCustomers,
+  creditTransactions,
+  products,
+  saleItems,
+  sales,
+  stockMovements,
+} from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import type { SaleConflictItem } from "@/lib/offline/db";
 import { syncSalePayloadSchema } from "@/lib/validations";
@@ -108,6 +115,7 @@ export async function POST(request: NextRequest) {
         .select({
           id: products.id,
           name: products.name,
+          department: products.department,
           stock: products.stock,
           unlimitedStock: products.unlimitedStock,
           isBulk: products.isBulk,
@@ -218,6 +226,40 @@ export async function POST(request: NextRequest) {
         throw new InsufficientStockConflictError(conflicts);
       }
 
+      // 3b. Si es venta Fiada, asegurar existencia del cliente (soporta creación 100% offline por UUID)
+      let resolvedCreditCustomerId: string | null = null;
+      if (payload.paymentMethod === "credit" && payload.creditCustomerId) {
+        const [existingCustomer] = await tx
+          .select({ id: creditCustomers.id })
+          .from(creditCustomers)
+          .where(
+            and(
+              eq(creditCustomers.id, payload.creditCustomerId),
+              eq(creditCustomers.storeId, store.id)
+            )
+          )
+          .limit(1);
+
+        if (existingCustomer) {
+          resolvedCreditCustomerId = existingCustomer.id;
+        } else {
+          const [createdCustomer] = await tx
+            .insert(creditCustomers)
+            .values({
+              id: payload.creditCustomerId,
+              storeId: store.id,
+              name: payload.creditCustomerNameSnapshot || "Cliente Fiado",
+              phone: payload.creditCustomerPhoneSnapshot ?? null,
+              notes: payload.creditCustomerNotesSnapshot ?? null,
+              creditLimit: 0,
+              currentBalance: 0,
+              isActive: true,
+            })
+            .returning({ id: creditCustomers.id });
+          resolvedCreditCustomerId = createdCustomer.id;
+        }
+      }
+
       // 4. Insertar cabecera de venta
       const [insertedSale] = await tx
         .insert(sales)
@@ -232,6 +274,8 @@ export async function POST(request: NextRequest) {
           cardType: payload.cardType,
           cashAmount: payload.cashAmount,
           cardAmount: payload.cardAmount,
+          creditAmount: payload.creditAmount,
+          creditCustomerId: resolvedCreditCustomerId,
           cashReceived: payload.cashReceived,
           changeGiven: payload.changeGiven,
           status: "completed",
@@ -243,19 +287,55 @@ export async function POST(request: NextRequest) {
           syncedAt: sales.syncedAt,
         });
 
-      // 5. Insertar detalle histórico de venta (sale_items)
+      // 5. Insertar detalle histórico de venta (sale_items) incluyendo costo neto y departamento histórico
       await tx.insert(saleItems).values(
         payload.items.map((item) => ({
           saleId: insertedSale.id,
           productId: item.productId,
           productNameSnapshot: item.productNameSnapshot,
           barcodeSnapshot: item.barcodeSnapshot,
+          departmentSnapshot:
+            item.departmentSnapshot ??
+            targetMap.get(item.productId)?.department ??
+            null,
           unitCostNetSnapshot: item.unitCostNetSnapshot,
           unitPriceGross: item.unitPriceGross,
           quantity: item.quantity.toFixed(3),
           lineTotalGross: item.lineTotalGross,
         }))
       );
+
+      // 5b. Si es venta Fiada, sumar la deuda al cliente y registrar movimiento 'charge' en credit_transactions
+      if (
+        payload.paymentMethod === "credit" &&
+        resolvedCreditCustomerId &&
+        payload.creditAmount > 0
+      ) {
+        await tx
+          .update(creditCustomers)
+          .set({
+            currentBalance: sql`${creditCustomers.currentBalance} + ${payload.creditAmount}`,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              eq(creditCustomers.id, resolvedCreditCustomerId),
+              eq(creditCustomers.storeId, store.id)
+            )
+          );
+
+        await tx.insert(creditTransactions).values({
+          storeId: store.id,
+          customerId: resolvedCreditCustomerId,
+          type: "charge",
+          amount: payload.creditAmount,
+          paymentMethod: null,
+          cardType: null,
+          saleId: insertedSale.id,
+          note: `Compra fiada POS #${insertedSale.id}`,
+          createdAt: new Date(payload.soldAt),
+        });
+      }
 
       // 6. Registrar movimientos inmutables en Kardex (solo para productos con stock controlado)
       if (trackedStockMovements.length > 0) {

@@ -58,7 +58,7 @@ export const safeLogoUrlSchema = z
     }
   });
 
-export const paymentMethodSchema = z.enum(["cash", "card", "mixed"]);
+export const paymentMethodSchema = z.enum(["cash", "card", "mixed", "credit"]);
 export const cardTypeSchema = z.enum(["debit", "credit"]);
 
 export const syncSaleItemSchema = z
@@ -69,6 +69,7 @@ export const syncSaleItemSchema = z
       "El nombre del producto es obligatorio"
     ),
     barcodeSnapshot: optionalSanitizedText(80),
+    departmentSnapshot: optionalSanitizedText(80),
     unitCostNetSnapshot: z.number().int().min(0),
     unitPriceGross: z.number().int().positive("Precio unitario debe ser positivo"),
     quantity: z
@@ -102,6 +103,11 @@ export const syncSalePayloadSchema = z
     cardType: cardTypeSchema.nullable().default(null),
     cashAmount: z.number().int().min(0),
     cardAmount: z.number().int().min(0),
+    creditAmount: z.number().int().min(0).default(0),
+    creditCustomerId: z.string().uuid().nullable().optional().default(null),
+    creditCustomerNameSnapshot: optionalSanitizedText(120),
+    creditCustomerPhoneSnapshot: optionalSanitizedText(40),
+    creditCustomerNotesSnapshot: optionalSanitizedText(240),
     cashReceived: z.number().int().min(0).nullable(),
     changeGiven: z.number().int().min(0).nullable(),
     netAmount: z.number().int().min(0),
@@ -143,10 +149,10 @@ export const syncSalePayloadSchema = z
       });
     }
 
-    if (data.cashAmount + data.cardAmount !== data.totalAmount) {
+    if (data.cashAmount + data.cardAmount + data.creditAmount !== data.totalAmount) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "cashAmount + cardAmount debe cuadrar exactamente con totalAmount",
+        message: "cashAmount + cardAmount + creditAmount debe cuadrar exactamente con totalAmount",
         path: ["cashAmount"],
       });
     }
@@ -159,7 +165,11 @@ export const syncSalePayloadSchema = z
           path: ["cardType"],
         });
       }
-      if (data.cashAmount !== data.totalAmount || data.cardAmount !== 0) {
+      if (
+        data.cashAmount !== data.totalAmount ||
+        data.cardAmount !== 0 ||
+        data.creditAmount !== 0
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: "Ventas en efectivo deben asignar el 100% a cashAmount",
@@ -187,7 +197,11 @@ export const syncSalePayloadSchema = z
           path: ["cardType"],
         });
       }
-      if (data.cardAmount !== data.totalAmount || data.cashAmount !== 0) {
+      if (
+        data.cardAmount !== data.totalAmount ||
+        data.cashAmount !== 0 ||
+        data.creditAmount !== 0
+      ) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: "Ventas con tarjeta deben asignar el 100% a cardAmount",
@@ -201,6 +215,36 @@ export const syncSalePayloadSchema = z
           path: ["cashReceived"],
         });
       }
+    } else if (data.paymentMethod === "credit") {
+      if (!data.creditCustomerId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Selecciona un cliente para registrar la venta como Fiado",
+          path: ["creditCustomerId"],
+        });
+      }
+      if (
+        data.creditAmount !== data.totalAmount ||
+        data.cashAmount !== 0 ||
+        data.cardAmount !== 0
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas fiadas deben asignar el 100% a creditAmount",
+          path: ["creditAmount"],
+        });
+      }
+      if (
+        data.cardType !== null ||
+        data.cashReceived !== null ||
+        data.changeGiven !== null
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas fiadas no registran tarjeta ni vuelto",
+          path: ["creditCustomerId"],
+        });
+      }
     } else {
       // paymentMethod === "mixed"
       if (data.cardType === null) {
@@ -210,7 +254,7 @@ export const syncSalePayloadSchema = z
           path: ["cardType"],
         });
       }
-      if (data.cashAmount <= 0 || data.cashAmount >= data.totalAmount) {
+      if (data.cashAmount <= 0 || data.cashAmount >= data.totalAmount || data.creditAmount !== 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message:
@@ -245,6 +289,12 @@ const optionalBarcodeSchema = z
 
 export const pricingModeSchema = z.enum(["margin", "fixed_suggested"]);
 
+const optionalDepartmentSchema = z
+  .string()
+  .optional()
+  .nullable()
+  .transform((v) => sanitizeOptionalText(v, 80));
+
 const optionalFamilyGroupSchema = z
   .string()
   .optional()
@@ -254,6 +304,7 @@ const optionalFamilyGroupSchema = z
 export const createProductSchema = z.object({
   barcode: optionalBarcodeSchema,
   name: requiredSanitizedText(160, "Nombre obligatorio"),
+  department: optionalDepartmentSchema,
   familyGroup: optionalFamilyGroupSchema,
   costNet: z.number().int("Costo inválido").min(0, "Costo inválido"),
   salePriceGross: z
@@ -282,6 +333,7 @@ export const updateProductSchema = z.object({
   id: z.number().int().positive(),
   barcode: optionalBarcodeSchema,
   name: requiredSanitizedText(160, "Nombre obligatorio"),
+  department: optionalDepartmentSchema,
   familyGroup: optionalFamilyGroupSchema,
   costNet: z.number().int("Costo inválido").min(0, "Costo inválido"),
   salePriceGross: z
@@ -429,6 +481,7 @@ export const importCatalogProductRowSchema = z.object({
   matchedProductId: z.number().int().positive().nullable().optional(),
   barcode: optionalBarcodeSchema,
   name: requiredSanitizedText(160, "El nombre del producto es obligatorio"),
+  department: optionalDepartmentSchema,
   familyGroup: optionalFamilyGroupSchema,
   costNet: z.number().int().min(0),
   salePriceGross: z.number().int().min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
@@ -492,6 +545,7 @@ export const syncInventoryMutationSchema = z.discriminatedUnion("mutationType", 
     payload: z.object({
       barcode: optionalBarcodeSchema,
       name: requiredSanitizedText(160, "El nombre del producto es obligatorio"),
+      department: optionalDepartmentSchema,
       familyGroup: optionalFamilyGroupSchema,
       costNet: z.number().int().min(0),
       salePriceGross: z.number().int().min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
@@ -562,4 +616,61 @@ export const bulkUpdateQuickPricesSchema = z.object({
 
 export type BulkUpdateQuickPricesInput = z.infer<
   typeof bulkUpdateQuickPricesSchema
+>;
+
+export const createCreditCustomerSchema = z.object({
+  id: z.string().uuid().optional(),
+  name: requiredSanitizedText(120, "El nombre del cliente es obligatorio"),
+  phone: optionalSanitizedText(40),
+  notes: optionalSanitizedText(260),
+  creditLimit: z.number().int("Tope inválido").min(0).default(0),
+  initialBalance: z.number().int("Deuda inicial inválida").min(0).default(0),
+});
+
+export type CreateCreditCustomerInput = z.infer<
+  typeof createCreditCustomerSchema
+>;
+
+export const updateCreditCustomerSchema = z.object({
+  id: z.string().uuid(),
+  name: requiredSanitizedText(120, "El nombre del cliente es obligatorio"),
+  phone: optionalSanitizedText(40),
+  notes: optionalSanitizedText(260),
+  creditLimit: z.number().int("Tope inválido").min(0).default(0),
+  isActive: z.boolean().optional(),
+});
+
+export type UpdateCreditCustomerInput = z.infer<
+  typeof updateCreditCustomerSchema
+>;
+
+export const registerCreditPaymentSchema = z.object({
+  customerId: z.string().uuid(),
+  amount: z.number().int("Monto inválido").positive("El abono debe ser mayor a $0"),
+  paymentMethod: z.enum(["cash", "card"]),
+  cardType: cardTypeSchema.nullable().optional().default(null),
+  note: optionalSanitizedText(240),
+});
+
+export type RegisterCreditPaymentInput = z.infer<
+  typeof registerCreditPaymentSchema
+>;
+
+export const importCreditCustomersSchema = z.object({
+  rows: z
+    .array(
+      z.object({
+        name: requiredSanitizedText(120, "Nombre del cliente obligatorio"),
+        initialBalance: z.number().int().min(0),
+        phone: optionalSanitizedText(40),
+        notes: optionalSanitizedText(260),
+        creditLimit: z.number().int().min(0).default(0),
+      })
+    )
+    .min(1, "Ingresa al menos 1 cliente para importar.")
+    .max(500, "Máximo 500 clientes por importación."),
+});
+
+export type ImportCreditCustomersInput = z.infer<
+  typeof importCreditCustomersSchema
 >;

@@ -17,6 +17,7 @@ export interface RawEleventaRow {
   rowId: string;
   barcode: string;
   originalName: string;
+  department?: string;
   costNet: number;
   salePriceGross: number;
   stock: number;
@@ -444,6 +445,7 @@ export function cleanAndDeduplicateEleventaRows(
       ...existing,
       barcode: winnerBarcode,
       originalName: winnerName,
+      department: existing.department?.trim() || row.department?.trim() || "",
       costNet: higherCost,
       salePriceGross: higherPrice,
       stock: winnerClassification.unlimitedStock

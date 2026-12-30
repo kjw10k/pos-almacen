@@ -60,6 +60,7 @@ type DuplicatePolicy = "update_add_stock" | "update_info" | "skip";
 interface ColumnMapping {
   barcode: string;
   name: string;
+  department: string;
   costNet: string;
   salePriceGross: string;
   stock: string;
@@ -71,6 +72,7 @@ interface ParsedImportRow {
   barcode: string;
   originalName: string;
   finalName: string;
+  department: string;
   familyGroup: string;
   aiChanged: boolean;
   costNet: number;
@@ -171,6 +173,15 @@ function autoDetectMapping(headers: string[]): ColumnMapping {
       "name",
       "description",
     ]),
+    department: findCol([
+      "departamento",
+      "depto",
+      "categoria",
+      "rubro",
+      "seccion",
+      "department",
+      "category",
+    ]),
     costNet: findCol([
       "costo neto",
       "precio costo",
@@ -218,6 +229,7 @@ export function ImportCatalogModal({
   const [mapping, setMapping] = useState<ColumnMapping>({
     barcode: "",
     name: "",
+    department: "",
     costNet: "",
     salePriceGross: "",
     stock: "",
@@ -270,6 +282,7 @@ export function ImportCatalogModal({
     setMapping({
       barcode: "",
       name: "",
+      department: "",
       costNet: "",
       salePriceGross: "",
       stock: "",
@@ -379,6 +392,9 @@ export function ImportCatalogModal({
       const rawBarcode = mapping.barcode
         ? String(rec[mapping.barcode] ?? "").trim()
         : "";
+      const rawDepartment = mapping.department
+        ? String(rec[mapping.department] ?? "").trim().slice(0, 80)
+        : "";
       const rawCost = mapping.costNet
         ? parseSpreadsheetInteger(rec[mapping.costNet])
         : 0;
@@ -396,6 +412,7 @@ export function ImportCatalogModal({
         rowId: `imp-${i}-${crypto.randomUUID().slice(0, 6)}`,
         barcode: rawBarcode,
         originalName: rawName.slice(0, 160),
+        department: rawDepartment,
         costNet,
         salePriceGross,
         stock,
@@ -506,6 +523,7 @@ export function ImportCatalogModal({
           barcode: base.barcode || matchedProduct?.barcode || "",
           originalName: base.originalName,
           finalName,
+          department: base.department ?? "",
           familyGroup,
           aiChanged: finalName.trim() !== base.originalName.trim(),
           costNet: base.costNet,
@@ -725,6 +743,7 @@ export function ImportCatalogModal({
               : null,
           barcode: r.barcode.trim() || null,
           name: r.finalName.trim() || r.originalName.trim(),
+          department: r.department.trim() || null,
           familyGroup: r.familyGroup.trim() || null,
           costNet: r.costNet,
           salePriceGross: r.salePriceGross,
@@ -891,6 +910,10 @@ export function ImportCatalogModal({
                     {
                       key: "name",
                       label: "Nombre / Descripción *",
+                    },
+                    {
+                      key: "department",
+                      label: "Departamento / Categoría (eleventa)",
                     },
                     {
                       key: "costNet",
@@ -1313,6 +1336,7 @@ export function ImportCatalogModal({
                     </th>
                     <th className="px-3 py-2.5">Acción / Cruce Neon</th>
                     <th className="px-3 py-2.5">Nombre Estandarizado (IA)</th>
+                    <th className="px-3 py-2.5">Departamento</th>
                     <th className="px-3 py-2.5">Modo / Perecible</th>
                     <th className="px-3 py-2.5">Familia (family_group)</th>
                     <th className="px-3 py-2.5 text-right">Costo Neto</th>
@@ -1441,6 +1465,24 @@ export function ImportCatalogModal({
                             🔁 Unificado con: {row.mergedFromNames.join(" · ")}
                           </div>
                         )}
+                      </td>
+
+                      <td className="min-w-[140px] px-3 py-2.5">
+                        <input
+                          type="text"
+                          value={row.department}
+                          placeholder="Sin depto."
+                          onChange={(e) =>
+                            setRows((prev) =>
+                              prev.map((r) =>
+                                r.rowId === row.rowId
+                                  ? { ...r, department: e.target.value }
+                                  : r
+                              )
+                            )
+                          }
+                          className="w-full rounded-lg border border-sky-200 bg-sky-50/40 px-2 py-1.5 text-xs font-bold text-sky-950 focus:border-sky-500 focus:bg-white focus:outline-none"
+                        />
                       </td>
 
                       <td className="min-w-[165px] px-3 py-2.5">

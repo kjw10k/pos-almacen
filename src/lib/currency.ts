@@ -3,7 +3,7 @@ export const IVA_PERCENT = 19 as const;
 
 export const CHILEAN_BILLS = [1000, 2000, 5000, 10000, 20000] as const;
 
-export type PaymentMethod = "cash" | "card" | "mixed";
+export type PaymentMethod = "cash" | "card" | "mixed" | "credit";
 export type CardType = "debit" | "credit";
 export type PricingMode = "margin" | "fixed_suggested";
 
@@ -49,6 +49,7 @@ export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   cash: "Efectivo",
   card: "Tarjeta",
   mixed: "Pago Mixto",
+  credit: "Fiado",
 };
 
 export const CARD_TYPE_LABELS: Record<CardType, string> = {
@@ -65,20 +66,32 @@ export function normalizePaymentFields(sale: {
   cardType?: CardType | null;
   cashAmount?: number | null;
   cardAmount?: number | null;
+  creditAmount?: number | null;
   totalAmount: number;
 }): {
   paymentMethod: PaymentMethod;
   cardType: CardType | null;
   cashAmount: number;
   cardAmount: number;
+  creditAmount: number;
 } {
   const total = Math.max(0, Math.round(sale.totalAmount));
+  if (sale.paymentMethod === "credit") {
+    return {
+      paymentMethod: "credit",
+      cardType: null,
+      cashAmount: 0,
+      cardAmount: 0,
+      creditAmount: total,
+    };
+  }
   if (sale.paymentMethod === "cash") {
     return {
       paymentMethod: "cash",
       cardType: null,
       cashAmount: total,
       cardAmount: 0,
+      creditAmount: 0,
     };
   }
   if (sale.paymentMethod === "mixed") {
@@ -92,18 +105,18 @@ export function normalizePaymentFields(sale: {
       cardType: sale.cardType === "credit" ? "credit" : "debit",
       cashAmount: cash,
       cardAmount: card,
+      creditAmount: 0,
     };
   }
   // 'card' o legados ('debit', 'credit', 'transfer')
   const inferredCardType: CardType =
-    sale.cardType === "credit" || sale.paymentMethod === "credit"
-      ? "credit"
-      : "debit";
+    sale.cardType === "credit" ? "credit" : "debit";
   return {
     paymentMethod: "card",
     cardType: inferredCardType,
     cashAmount: 0,
     cardAmount: total,
+    creditAmount: 0,
   };
 }
 
@@ -111,13 +124,13 @@ export function formatPaymentMethodDetail(
   paymentMethod: string,
   cardType?: CardType | null
 ): string {
+  if (paymentMethod === "credit") return "Fiado (Cuenta Cliente)";
   if (paymentMethod === "cash") return "Efectivo";
   if (paymentMethod === "mixed") {
     const ct = cardType === "credit" ? "Crédito" : "Débito";
     return `Mixto (Efectivo + ${ct})`;
   }
-  const ct =
-    cardType === "credit" || paymentMethod === "credit" ? "Crédito" : "Débito";
+  const ct = cardType === "credit" ? "Crédito" : "Débito";
   return `Tarjeta (${ct})`;
 }
 

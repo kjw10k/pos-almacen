@@ -1,7 +1,7 @@
 import { and, asc, eq, gte, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { products } from "@/db/schema";
+import { creditCustomers, products } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 
 export const dynamic = "force-dynamic";
@@ -32,27 +32,46 @@ export async function GET(request: NextRequest) {
       ? and(eq(products.storeId, store.id), gte(products.updatedAt, sinceDate))
       : eq(products.storeId, store.id);
 
-    const rows = await db
-      .select({
-        id: products.id,
-        storeId: products.storeId,
-        barcode: products.barcode,
-        name: products.name,
-        familyGroup: products.familyGroup,
-        costNet: products.costNet,
-        salePriceGross: products.salePriceGross,
-        pricingMode: products.pricingMode,
-        targetMarginPercent: products.targetMarginPercent,
-        stock: products.stock,
-        minStock: products.minStock,
-        unlimitedStock: products.unlimitedStock,
-        isBulk: products.isBulk,
-        isActive: products.isActive,
-        updatedAt: products.updatedAt,
-      })
-      .from(products)
-      .where(whereClause)
-      .orderBy(asc(products.name));
+    const [rows, customerRows] = await Promise.all([
+      db
+        .select({
+          id: products.id,
+          storeId: products.storeId,
+          barcode: products.barcode,
+          name: products.name,
+          department: products.department,
+          familyGroup: products.familyGroup,
+          costNet: products.costNet,
+          salePriceGross: products.salePriceGross,
+          pricingMode: products.pricingMode,
+          targetMarginPercent: products.targetMarginPercent,
+          stock: products.stock,
+          minStock: products.minStock,
+          unlimitedStock: products.unlimitedStock,
+          isBulk: products.isBulk,
+          isActive: products.isActive,
+          updatedAt: products.updatedAt,
+        })
+        .from(products)
+        .where(whereClause)
+        .orderBy(asc(products.name)),
+      db
+        .select({
+          id: creditCustomers.id,
+          storeId: creditCustomers.storeId,
+          name: creditCustomers.name,
+          phone: creditCustomers.phone,
+          notes: creditCustomers.notes,
+          creditLimit: creditCustomers.creditLimit,
+          currentBalance: creditCustomers.currentBalance,
+          isActive: creditCustomers.isActive,
+          createdAt: creditCustomers.createdAt,
+          updatedAt: creditCustomers.updatedAt,
+        })
+        .from(creditCustomers)
+        .where(eq(creditCustomers.storeId, store.id))
+        .orderBy(asc(creditCustomers.name)),
+    ]);
 
     return NextResponse.json(
       {
@@ -75,6 +94,11 @@ export async function GET(request: NextRequest) {
               ? ("fixed_suggested" as const)
               : ("margin" as const),
           updatedAt: row.updatedAt.toISOString(),
+        })),
+        creditCustomers: customerRows.map((c) => ({
+          ...c,
+          createdAt: c.createdAt.toISOString(),
+          updatedAt: c.updatedAt.toISOString(),
         })),
         serverTimestamp,
         fullSync: sinceDate === null,

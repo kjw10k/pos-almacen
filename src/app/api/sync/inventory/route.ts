@@ -33,6 +33,7 @@ function serializeProduct(row: {
   storeId: string;
   barcode: string | null;
   name: string;
+  department: string | null;
   familyGroup: string | null;
   costNet: number;
   salePriceGross: number;
@@ -50,6 +51,7 @@ function serializeProduct(row: {
     storeId: row.storeId,
     barcode: row.barcode,
     name: row.name,
+    department: row.department,
     familyGroup: row.familyGroup,
     costNet: row.costNet,
     salePriceGross: row.salePriceGross,
@@ -183,6 +185,7 @@ export async function POST(request: NextRequest) {
             storeId: store.id,
             barcode: data.barcode,
             name: data.name,
+            department: data.department,
             familyGroup: data.familyGroup,
             costNet: data.costNet,
             salePriceGross: data.salePriceGross,
@@ -236,6 +239,7 @@ export async function POST(request: NextRequest) {
           .set({
             barcode: data.barcode,
             name: data.name,
+            department: data.department,
             familyGroup: data.familyGroup,
             costNet: data.costNet,
             salePriceGross: data.salePriceGross,

@@ -1,7 +1,7 @@
 import { and, desc, eq, gte, inArray, lt } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { saleItems, sales } from "@/db/schema";
+import { creditTransactions, saleItems, sales } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 
 export const dynamic = "force-dynamic";
@@ -54,6 +54,10 @@ export async function GET(request: NextRequest) {
     const toParam = request.nextUrl.searchParams.get("to");
 
     const conditions = [eq(sales.storeId, store.id)];
+    const creditPayConditions = [
+      eq(creditTransactions.storeId, store.id),
+      eq(creditTransactions.type, "payment"),
+    ];
 
     if (fromParam || toParam) {
       let safeFrom =
@@ -78,6 +82,8 @@ export async function GET(request: NextRequest) {
       if (startBounds && endBounds) {
         conditions.push(gte(sales.soldAt, startBounds.start));
         conditions.push(lt(sales.soldAt, endBounds.end));
+        creditPayConditions.push(gte(creditTransactions.createdAt, startBounds.start));
+        creditPayConditions.push(lt(creditTransactions.createdAt, endBounds.end));
       }
     } else if (dateParam && dateParam !== "all") {
       const clampedDate = dateParam > todayChile ? todayChile : dateParam;
@@ -85,32 +91,63 @@ export async function GET(request: NextRequest) {
       if (bounds) {
         conditions.push(gte(sales.soldAt, bounds.start));
         conditions.push(lt(sales.soldAt, bounds.end));
+        creditPayConditions.push(gte(creditTransactions.createdAt, bounds.start));
+        creditPayConditions.push(lt(creditTransactions.createdAt, bounds.end));
       }
     }
 
-    const salesRows = await db
-      .select({
-        id: sales.id,
-        storeId: sales.storeId,
-        clientSaleId: sales.clientSaleId,
-        netAmount: sales.netAmount,
-        taxAmount: sales.taxAmount,
-        totalAmount: sales.totalAmount,
-        taxRate: sales.taxRate,
-        paymentMethod: sales.paymentMethod,
-        cardType: sales.cardType,
-        cashAmount: sales.cashAmount,
-        cardAmount: sales.cardAmount,
-        cashReceived: sales.cashReceived,
-        changeGiven: sales.changeGiven,
-        status: sales.status,
-        soldAt: sales.soldAt,
-        syncedAt: sales.syncedAt,
-      })
-      .from(sales)
-      .where(and(...conditions))
-      .orderBy(desc(sales.soldAt))
-      .limit(200);
+    const [salesRows, creditPaymentRows] = await Promise.all([
+      db
+        .select({
+          id: sales.id,
+          storeId: sales.storeId,
+          clientSaleId: sales.clientSaleId,
+          netAmount: sales.netAmount,
+          taxAmount: sales.taxAmount,
+          totalAmount: sales.totalAmount,
+          taxRate: sales.taxRate,
+          paymentMethod: sales.paymentMethod,
+          cardType: sales.cardType,
+          cashAmount: sales.cashAmount,
+          cardAmount: sales.cardAmount,
+          creditAmount: sales.creditAmount,
+          creditCustomerId: sales.creditCustomerId,
+          cashReceived: sales.cashReceived,
+          changeGiven: sales.changeGiven,
+          status: sales.status,
+          soldAt: sales.soldAt,
+          syncedAt: sales.syncedAt,
+        })
+        .from(sales)
+        .where(and(...conditions))
+        .orderBy(desc(sales.soldAt))
+        .limit(200),
+      db
+        .select({
+          id: creditTransactions.id,
+          amount: creditTransactions.amount,
+          paymentMethod: creditTransactions.paymentMethod,
+          cardType: creditTransactions.cardType,
+          createdAt: creditTransactions.createdAt,
+        })
+        .from(creditTransactions)
+        .where(and(...creditPayConditions)),
+    ]);
+
+    let creditPaymentsCash = 0;
+    let creditPaymentsCardDebit = 0;
+    let creditPaymentsCardCredit = 0;
+    for (const p of creditPaymentRows) {
+      if (p.paymentMethod === "cash") {
+        creditPaymentsCash += p.amount;
+      } else if (p.paymentMethod === "card") {
+        if (p.cardType === "credit") {
+          creditPaymentsCardCredit += p.amount;
+        } else {
+          creditPaymentsCardDebit += p.amount;
+        }
+      }
+    }
 
     const saleIds = salesRows.map((s) => s.id);
     const itemsRows =
@@ -152,6 +189,17 @@ export async function GET(request: NextRequest) {
           syncedAt: sale.syncedAt.toISOString(),
           items: itemsBySaleId.get(sale.id) ?? [],
         })),
+        creditPaymentsSummary: {
+          count: creditPaymentRows.length,
+          cashTotal: creditPaymentsCash,
+          cardDebitTotal: creditPaymentsCardDebit,
+          cardCreditTotal: creditPaymentsCardCredit,
+          cardTotal: creditPaymentsCardDebit + creditPaymentsCardCredit,
+          total:
+            creditPaymentsCash +
+            creditPaymentsCardDebit +
+            creditPaymentsCardCredit,
+        },
       },
       {
         status: 200,

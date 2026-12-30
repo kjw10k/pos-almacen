@@ -5,6 +5,7 @@ import {
   ArrowLeftRight,
   Banknote,
   Barcode,
+  BookUser,
   CheckCircle2,
   CreditCard,
   Minus,
@@ -14,6 +15,7 @@ import {
   Search,
   ShoppingCart,
   Trash2,
+  UserPlus,
   Volume2,
   VolumeX,
   X,
@@ -46,6 +48,8 @@ import {
   checkoutSaleOffline,
   posDb,
   SYNC_META_KEYS,
+  upsertLocalCreditCustomer,
+  type LocalCreditCustomer,
   type LocalProduct,
   type LocalSaleOutbox,
   type LocalStoreInfo,
@@ -105,7 +109,8 @@ const PAYMENT_OPTIONS: Array<{
 }> = [
   { id: "cash", label: "Efectivo", icon: Banknote },
   { id: "card", label: "Tarjeta", icon: CreditCard },
-  { id: "mixed", label: "Pago Mixto", icon: ArrowLeftRight },
+  { id: "mixed", label: "Mixto", icon: ArrowLeftRight },
+  { id: "credit", label: "Fiado", icon: BookUser },
 ];
 
 const SOUND_STORAGE_KEY = "pos_scan_sound";
@@ -153,6 +158,14 @@ export default function CajaPage() {
   const [cardType, setCardType] = useState<CardType>("debit");
   const [cashReceivedInput, setCashReceivedInput] = useState<string>("");
   const [mixedCashInput, setMixedCashInput] = useState<string>("");
+  const [creditCustomerSearch, setCreditCustomerSearch] = useState("");
+  const [selectedCreditCustomerId, setSelectedCreditCustomerId] = useState<
+    string | null
+  >(null);
+  const [quickCustomerOpen, setQuickCustomerOpen] = useState(false);
+  const [quickCustomerName, setQuickCustomerName] = useState("");
+  const [quickCustomerPhone, setQuickCustomerPhone] = useState("");
+  const [creatingQuickCustomer, setCreatingQuickCustomer] = useState(false);
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -252,6 +265,8 @@ export default function CajaPage() {
         cardType: norm.cardType,
         cashAmount: norm.cashAmount,
         cardAmount: norm.cardAmount,
+        creditAmount: norm.creditAmount,
+        creditCustomerName: completedSale.creditCustomerNameSnapshot ?? null,
         cashReceived: completedSale.cashReceived,
         changeGiven: completedSale.changeGiven,
         netAmount: completedSale.netAmount,
@@ -269,6 +284,35 @@ export default function CajaPage() {
       .filter((p) => p.isActive)
       .sort((a, b) => a.name.localeCompare(b.name, "es-CL"));
   }, []);
+
+  const localCreditCustomers = useLiveQuery(async () => {
+    const all = await posDb.creditCustomers.toArray();
+    return all
+      .filter((c) => c.isActive)
+      .sort((a, b) => a.name.localeCompare(b.name, "es-CL"));
+  }, []);
+
+  const selectedCreditCustomer: LocalCreditCustomer | null = useMemo(() => {
+    if (!selectedCreditCustomerId) return null;
+    return (
+      (localCreditCustomers ?? []).find(
+        (c) => c.id === selectedCreditCustomerId
+      ) ?? null
+    );
+  }, [localCreditCustomers, selectedCreditCustomerId]);
+
+  const filteredCreditCustomers = useMemo(() => {
+    const list = localCreditCustomers ?? [];
+    const q = normalizeSearch(creditCustomerSearch);
+    if (!q) return list.slice(0, 6);
+    return list
+      .filter(
+        (c) =>
+          normalizeSearch(c.name).includes(q) ||
+          (c.phone !== null && c.phone.toLowerCase().includes(q))
+      )
+      .slice(0, 8);
+  }, [localCreditCustomers, creditCustomerSearch]);
 
   const productsById = useMemo(() => {
     const map = new Map<number, LocalProduct>();
@@ -391,7 +435,8 @@ export default function CajaPage() {
     !isSubmitting &&
     (paymentMethod === "card" ||
       (paymentMethod === "cash" && parsedCashReceived >= totalGross) ||
-      (paymentMethod === "mixed" && isMixedCashValid));
+      (paymentMethod === "mixed" && isMixedCashValid) ||
+      (paymentMethod === "credit" && selectedCreditCustomer !== null));
 
   const flashFeedback = useCallback(
     (type: "success" | "error", text: string) => {
@@ -759,6 +804,14 @@ export default function CajaPage() {
       return;
     }
 
+    if (paymentMethod === "credit" && !selectedCreditCustomer) {
+      flashFeedback(
+        "error",
+        "Selecciona o crea un cliente para cobrar como Fiado."
+      );
+      return;
+    }
+
     submittingRef.current = true;
     setIsSubmitting(true);
     try {
@@ -770,15 +823,23 @@ export default function CajaPage() {
           lineTotalGrossOverride: line.lineTotalGrossOverride,
         })),
         paymentMethod,
-        cardType: paymentMethod === "cash" ? null : cardType,
+        cardType:
+          paymentMethod === "cash" || paymentMethod === "credit"
+            ? null
+            : cardType,
         cashReceived: paymentMethod === "cash" ? parsedCashReceived : null,
         mixedCashAmount: paymentMethod === "mixed" ? parsedMixedCash : null,
+        creditCustomerId:
+          paymentMethod === "credit" ? selectedCreditCustomer?.id ?? null : null,
       });
 
       setCompletedSale(savedSale);
       setCart([]);
       setCashReceivedInput("");
       setMixedCashInput("");
+      setSelectedCreditCustomerId(null);
+      setCreditCustomerSearch("");
+      setQuickCustomerOpen(false);
       setPaymentMethod("cash");
       setCardType("debit");
       setSearchQuery("");
@@ -802,10 +863,72 @@ export default function CajaPage() {
     cardType,
     parsedCashReceived,
     parsedMixedCash,
+    selectedCreditCustomer,
     totalGross,
     productsById,
     flashFeedback,
   ]);
+
+  async function handleCreateQuickCreditCustomer() {
+    const cleanName = quickCustomerName.trim();
+    if (!cleanName) {
+      flashFeedback("error", "Ingresa el nombre del cliente de fiado.");
+      return;
+    }
+
+    setCreatingQuickCustomer(true);
+    try {
+      const clientId = crypto.randomUUID();
+      let createdCustomer: LocalCreditCustomer | null = null;
+
+      if (syncState.isOnline) {
+        try {
+          const res = await fetch("/api/credit-customers", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: clientId,
+              name: cleanName,
+              phone: quickCustomerPhone.trim() || null,
+              notes: null,
+              creditLimit: 0,
+              initialBalance: 0,
+            }),
+          });
+          if (res.ok) {
+            const data = (await res.json()) as {
+              customer: LocalCreditCustomer;
+            };
+            createdCustomer = data.customer;
+            await posDb.creditCustomers.put({
+              ...data.customer,
+              isPendingSync: false,
+            });
+          }
+        } catch {
+          // Si cayó red, crear offline con UUID definitivo
+        }
+      }
+
+      if (!createdCustomer) {
+        createdCustomer = await upsertLocalCreditCustomer({
+          id: clientId,
+          name: cleanName,
+          phone: quickCustomerPhone.trim() || null,
+          isPendingSync: true,
+        });
+      }
+
+      setSelectedCreditCustomerId(createdCustomer.id);
+      setCreditCustomerSearch("");
+      setQuickCustomerName("");
+      setQuickCustomerPhone("");
+      setQuickCustomerOpen(false);
+      flashFeedback("success", `Cliente "${createdCustomer.name}" listo para fiar.`);
+    } finally {
+      setCreatingQuickCustomer(false);
+    }
+  }
 
   // Atajos de teclado de caja rápida: F2, F12, +, -, Escape
   useEffect(() => {
@@ -1409,7 +1532,7 @@ export default function CajaPage() {
           </div>
 
           {/* Medio de pago */}
-          <div role="group" aria-label="Medio de pago" className="grid grid-cols-3 gap-2.5">
+          <div role="group" aria-label="Medio de pago" className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {PAYMENT_OPTIONS.map(({ id, label, icon: Icon }) => {
               const selected = paymentMethod === id;
               return (
@@ -1421,6 +1544,9 @@ export default function CajaPage() {
                     setPaymentMethod(id);
                     if (id !== "cash") setCashReceivedInput("");
                     if (id !== "mixed") setMixedCashInput("");
+                    if (id !== "credit") {
+                      setQuickCustomerOpen(false);
+                    }
                     if (id === "card" || id === "mixed") {
                       setCardType((prev) => prev || "debit");
                     }
@@ -1428,18 +1554,164 @@ export default function CajaPage() {
                       setTimeout(() => mixedCashInputRef.current?.focus(), 20);
                     }
                   }}
-                  className={`flex h-20 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border-2 px-2 text-base font-extrabold transition-colors ${
+                  className={`flex h-[4.5rem] cursor-pointer flex-col items-center justify-center gap-1 rounded-2xl border-2 px-1.5 text-sm font-extrabold transition-colors ${
                     selected
-                      ? "border-royal bg-royal text-white shadow-sm"
+                      ? id === "credit"
+                        ? "border-amber-600 bg-amber-600 text-white shadow-sm"
+                        : "border-royal bg-royal text-white shadow-sm"
                       : "border-slate-300 bg-white text-ink hover:border-royal hover:bg-blue-50 active:bg-blue-100"
                   }`}
                 >
-                  <Icon className="h-6 w-6" aria-hidden="true" />
+                  <Icon className="h-5 w-5" aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
           </div>
+
+          {/* Fiado: selector o alta rápida de cliente */}
+          {paymentMethod === "credit" && (
+            <div className="space-y-3 rounded-2xl border-2 border-amber-300 bg-amber-50/70 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-sm font-black text-amber-950">
+                  📒 Cuenta de Fiado
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQuickCustomerOpen((v) => !v)}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-black text-white hover:bg-amber-700"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  {quickCustomerOpen ? "Cancelar" : "+ Cliente rápido"}
+                </button>
+              </div>
+
+              {quickCustomerOpen ? (
+                <div className="space-y-2 rounded-xl border border-amber-300 bg-white p-3">
+                  <input
+                    type="text"
+                    value={quickCustomerName}
+                    onChange={(e) => setQuickCustomerName(e.target.value)}
+                    placeholder="Nombre completo del cliente *"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-bold text-slate-900 focus:border-amber-600 focus:outline-none"
+                  />
+                  <input
+                    type="text"
+                    value={quickCustomerPhone}
+                    onChange={(e) => setQuickCustomerPhone(e.target.value)}
+                    placeholder="Teléfono / WhatsApp (opcional)"
+                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-amber-600 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    disabled={creatingQuickCustomer || !quickCustomerName.trim()}
+                    onClick={() => void handleCreateQuickCreditCustomer()}
+                    className="w-full cursor-pointer rounded-lg bg-slate-900 py-2 text-xs font-black text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {creatingQuickCustomer
+                      ? "Creando cliente..."
+                      : "Guardar y Seleccionar"}
+                  </button>
+                </div>
+              ) : selectedCreditCustomer ? (
+                <div className="space-y-2 rounded-xl border-2 border-amber-500 bg-white p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="text-base font-black text-slate-950">
+                        {selectedCreditCustomer.name}
+                      </div>
+                      {selectedCreditCustomer.phone && (
+                        <div className="text-xs font-medium text-slate-500">
+                          Tel: {selectedCreditCustomer.phone}
+                        </div>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedCreditCustomerId(null)}
+                      className="cursor-pointer rounded-lg border border-slate-200 px-2 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100"
+                    >
+                      Cambiar
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2 rounded-lg bg-amber-50 p-2.5 text-xs tabular-nums">
+                    <div>
+                      <div className="text-amber-900/70 font-semibold">
+                        Deuda actual
+                      </div>
+                      <div className="text-base font-black text-slate-900">
+                        {formatCLP(selectedCreditCustomer.currentBalance)}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-amber-900/70 font-semibold">
+                        Nuevo saldo
+                      </div>
+                      <div className="text-base font-black text-amber-800">
+                        {formatCLP(
+                          selectedCreditCustomer.currentBalance + totalGross
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {selectedCreditCustomer.creditLimit > 0 &&
+                    selectedCreditCustomer.currentBalance + totalGross >
+                      selectedCreditCustomer.creditLimit && (
+                      <div className="rounded-lg bg-red-50 px-2.5 py-1.5 text-xs font-bold text-red-800">
+                        ⚠️ Supera su tope sugerido (
+                        {formatCLP(selectedCreditCustomer.creditLimit)}). Puedes
+                        confirmar igualmente si lo autorizas.
+                      </div>
+                    )}
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  <input
+                    type="text"
+                    value={creditCustomerSearch}
+                    onChange={(e) => setCreditCustomerSearch(e.target.value)}
+                    placeholder="Buscar cliente por nombre o teléfono..."
+                    className="w-full rounded-xl border-2 border-amber-300 bg-white px-3 py-2 text-sm font-bold text-slate-900 focus:border-amber-600 focus:outline-none"
+                  />
+                  {filteredCreditCustomers.length === 0 ? (
+                    <div className="rounded-xl border border-dashed border-amber-300 bg-white p-3 text-center text-xs font-semibold text-slate-500">
+                      No se encontraron clientes. Crea uno rápido con el botón{" "}
+                      <strong>+ Cliente rápido</strong>.
+                    </div>
+                  ) : (
+                    <ul className="max-h-40 space-y-1 overflow-y-auto">
+                      {filteredCreditCustomers.map((c) => (
+                        <li key={c.id}>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedCreditCustomerId(c.id)}
+                            className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-left text-xs hover:border-amber-500 hover:bg-amber-50"
+                          >
+                            <span className="truncate font-extrabold text-slate-900">
+                              {c.name}
+                            </span>
+                            <span
+                              className={`shrink-0 rounded-full px-2 py-0.5 font-black tabular-nums ${
+                                c.currentBalance > 0
+                                  ? "bg-amber-100 text-amber-900"
+                                  : "bg-emerald-100 text-emerald-800"
+                              }`}
+                            >
+                              {c.currentBalance > 0
+                                ? `Debe ${formatCLP(c.currentBalance)}`
+                                : "Al día"}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Tarjeta: Débito / Crédito */}
           {paymentMethod === "card" && (
@@ -1712,6 +1984,20 @@ export default function CajaPage() {
                   : "Guardada offline en este PC (se subirá al volver la red)"}
               </p>
             </div>
+
+            {completedSale.paymentMethod === "credit" && (
+              <div className="mt-4 rounded-2xl border-2 border-amber-400 bg-amber-50 p-4 text-center">
+                <div className="text-xs font-extrabold uppercase tracking-wider text-amber-900">
+                  📒 Cargado a Cuenta Fiada
+                </div>
+                <div className="mt-1 text-xl font-black text-slate-950">
+                  {completedSale.creditCustomerNameSnapshot ?? "Cliente Fiado"}
+                </div>
+                <div className="mt-1 text-3xl font-black text-amber-800 tabular-nums">
+                  +{formatCLP(completedSale.totalAmount)}
+                </div>
+              </div>
+            )}
 
             {completedSale.paymentMethod === "mixed" && (
               <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-2xl border-2 border-sky-300 bg-sky-50 p-3.5 text-center">

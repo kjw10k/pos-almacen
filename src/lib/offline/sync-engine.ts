@@ -7,6 +7,7 @@ import {
   saveLastStoreBranding,
   setActiveLocalStoreId,
   SYNC_META_KEYS,
+  type LocalCreditCustomer,
   type LocalInventoryOutbox,
   type LocalProduct,
   type LocalSaleOutbox,
@@ -58,6 +59,7 @@ interface SyncInventoryApiSuccess {
 interface CatalogDeltaResponse {
   store: LocalStoreInfo;
   products: LocalProduct[];
+  creditCustomers?: LocalCreditCustomer[];
   serverTimestamp: string;
   fullSync: boolean;
 }
@@ -246,6 +248,7 @@ async function remapTempProductIdInDexie(params: {
                 id: serverProductId,
                 name: localProd.name,
                 barcode: localProd.barcode,
+                department: localProd.department ?? null,
                 familyGroup: localProd.familyGroup,
                 costNet: localProd.costNet,
                 salePriceGross: localProd.salePriceGross,
@@ -493,6 +496,11 @@ async function pushPendingSalesFIFO(): Promise<{
           cardType: normPay.cardType,
           cashAmount: normPay.cashAmount,
           cardAmount: normPay.cardAmount,
+          creditAmount: normPay.creditAmount,
+          creditCustomerId: sale.creditCustomerId ?? null,
+          creditCustomerNameSnapshot: sale.creditCustomerNameSnapshot ?? null,
+          creditCustomerPhoneSnapshot: sale.creditCustomerPhoneSnapshot ?? null,
+          creditCustomerNotesSnapshot: sale.creditCustomerNotesSnapshot ?? null,
           cashReceived:
             normPay.paymentMethod === "cash" ? sale.cashReceived : null,
           changeGiven:
@@ -600,6 +608,7 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     localProductsSample.length > 0 &&
     (localProductsSample[0].pricingMode === undefined ||
       localProductsSample[0].familyGroup === undefined ||
+      localProductsSample[0].department === undefined ||
       localProductsSample[0].unlimitedStock === undefined ||
       localProductsSample[0].isBulk === undefined);
   const since =
@@ -653,9 +662,16 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     posDb.products,
     posDb.syncMeta,
     posDb.storeConfig,
+    posDb.creditCustomers,
     async () => {
       if (payload.products.length > 0) {
         await posDb.products.bulkPut(payload.products);
+      }
+
+      if (payload.creditCustomers && payload.creditCustomers.length > 0) {
+        await posDb.creditCustomers.bulkPut(
+          payload.creditCustomers.map((c) => ({ ...c, isPendingSync: false }))
+        );
       }
 
       await posDb.storeConfig.put(payload.store);

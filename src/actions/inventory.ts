@@ -62,6 +62,7 @@ function serializeProduct(row: {
   storeId: string;
   barcode: string | null;
   name: string;
+  department: string | null;
   familyGroup: string | null;
   costNet: number;
   salePriceGross: number;
@@ -79,6 +80,7 @@ function serializeProduct(row: {
     storeId: row.storeId,
     barcode: row.barcode,
     name: row.name,
+    department: row.department,
     familyGroup: row.familyGroup,
     costNet: row.costNet,
     salePriceGross: row.salePriceGross,
@@ -120,6 +122,7 @@ export async function createProductAction(
           storeId: store.id,
           barcode: data.barcode,
           name: data.name,
+          department: data.department,
           familyGroup: data.familyGroup,
           costNet: data.costNet,
           salePriceGross: data.salePriceGross,
@@ -215,6 +218,7 @@ export async function updateProductAction(
       .set({
         barcode: data.barcode,
         name: data.name,
+        department: data.department,
         familyGroup: data.familyGroup,
         costNet: data.costNet,
         salePriceGross: data.salePriceGross,
@@ -622,6 +626,7 @@ export async function importCatalogProductsAction(
               storeId: store.id,
               barcode: row.barcode,
               name: row.name,
+              department: row.department,
               familyGroup: row.familyGroup,
               costNet: row.costNet,
               salePriceGross: row.salePriceGross,
@@ -687,6 +692,9 @@ export async function importCatalogProductsAction(
           .update(products)
           .set({
             name: row.name,
+            ...(row.department !== null
+              ? { department: row.department }
+              : {}),
             ...(row.familyGroup !== null
               ? { familyGroup: row.familyGroup }
               : {}),
