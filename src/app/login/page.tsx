@@ -129,7 +129,7 @@ export default function LoginPage() {
                 autoComplete="current-password"
                 value={accessCode}
                 onChange={(e) => setAccessCode(e.target.value)}
-                placeholder="Ingresa tu clave (ej. veguitas2026)"
+                placeholder="Ingresa tu clave de acceso"
                 className="w-full rounded-xl border-2 border-slate-300 bg-slate-50 py-3 pr-4 pl-10 text-base font-bold text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-slate-900 focus:bg-white focus:outline-none"
               />
             </div>
