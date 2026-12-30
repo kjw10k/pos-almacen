@@ -645,7 +645,7 @@ export default function InventarioPage() {
     const cleanFamilyGroup = formFamilyGroup.trim() || null;
 
     if (!cleanName) {
-      setFormError("El nombre del producto es obligatorio.");
+      setFormError("Nombre obligatorio");
       return;
     }
 
@@ -657,9 +657,7 @@ export default function InventarioPage() {
           p.id !== (editingProduct?.id ?? null)
       );
       if (conflictProd) {
-        setFormError(
-          `El código de barras ${cleanBarcode} ya está asignado a "${conflictProd.name}".`
-        );
+        setFormError(`Código ya usado por "${conflictProd.name}"`);
         return;
       }
     }
@@ -670,27 +668,23 @@ export default function InventarioPage() {
     const rawMarginPercent = parseIntField(formTargetMarginPercent);
 
     if (costNet < 0) {
-      setFormError("El costo neto no puede ser negativo.");
+      setFormError("Costo inválido");
       return;
     }
     if (salePriceGross < 1) {
-      setFormError(
-        "El precio de venta con IVA debe ser mayor o igual a $1 CLP."
-      );
+      setFormError("Precio mínimo: $1");
       return;
     }
     if (rawMarginPercent < 0 || rawMarginPercent > 500) {
-      setFormError(
-        "El porcentaje de recargo debe estar entre 0% y 500%."
-      );
+      setFormError("Recargo entre 0% y 500%");
       return;
     }
     if (minStock < 0) {
-      setFormError("El stock mínimo no puede ser negativo.");
+      setFormError("Stock mínimo inválido");
       return;
     }
     if (!editingProduct && parseIntField(formStock) < 0) {
-      setFormError("El stock inicial no puede ser negativo.");
+      setFormError("Stock inicial inválido");
       return;
     }
 

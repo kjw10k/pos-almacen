@@ -98,14 +98,14 @@ export interface ChileanRutValidationResult {
 export function validateChileanRut(rawInput: string): ChileanRutValidationResult {
   const sanitized = sanitizeText(rawInput, 30).toUpperCase();
   if (!sanitized) {
-    return { valid: false, formatted: null, error: "RUT vacío." };
+    return { valid: false, formatted: null, error: "RUT inválido" };
   }
 
   if (!/^[0-9.\-K]+$/.test(sanitized)) {
     return {
       valid: false,
       formatted: null,
-      error: "El RUT solo puede contener números y la letra K al final.",
+      error: "RUT inválido",
     };
   }
 
@@ -114,8 +114,7 @@ export function validateChileanRut(rawInput: string): ChileanRutValidationResult
     return {
       valid: false,
       formatted: null,
-      error:
-        "Formato de RUT chileno inválido. Debe tener entre 8 y 9 caracteres (ej. 76.543.210-K).",
+      error: "RUT inválido",
     };
   }
 
@@ -131,7 +130,7 @@ export function validateChileanRut(rawInput: string): ChileanRutValidationResult
     return {
       valid: false,
       formatted: null,
-      error: "El cuerpo del RUT debe estar entre 1.000.000 y 99.999.999.",
+      error: "RUT inválido",
     };
   }
 
@@ -140,8 +139,7 @@ export function validateChileanRut(rawInput: string): ChileanRutValidationResult
     return {
       valid: false,
       formatted: null,
-      error:
-        "RUT inválido o de prueba (no se permiten dígitos repetidos como 11.111.111-1).",
+      error: "RUT inválido",
     };
   }
 
@@ -160,8 +158,7 @@ export function validateChileanRut(rawInput: string): ChileanRutValidationResult
     return {
       valid: false,
       formatted: null,
-      error:
-        "Dígito verificador de RUT chileno incorrecto. Revisa el número ingresado.",
+      error: "RUT inválido",
     };
   }
 

@@ -13,7 +13,7 @@ import {
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   getStoreSettingsAction,
   updateStoreSettingsAction,
@@ -60,6 +60,7 @@ export default function ConfiguracionPage() {
 
   const hydratedFromDexieRef = useRef(false);
   const userEditedRef = useRef(false);
+  const [rutError, setRutError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{
     type: "success" | "error";
@@ -78,6 +79,7 @@ export default function ConfiguracionPage() {
   function applyStoreToForm(store: LocalStoreInfo) {
     setName(store.name);
     setRut(store.rut ? formatChileanRutLive(store.rut) : "");
+    setRutError(null);
     setAddress(store.address ?? "");
     setLogoUrl(store.logoUrl ?? null);
     setPrimaryColor(normalizeHexColor(store.primaryColor));
@@ -115,11 +117,15 @@ export default function ConfiguracionPage() {
     };
   }, [syncState.isOnline]);
 
-  const rutValidation = useMemo(() => {
+  function validateRutOnBlur() {
     const trimmed = rut.trim();
-    if (!trimmed) return null;
-    return validateChileanRut(trimmed);
-  }, [rut]);
+    if (!trimmed) {
+      setRutError(null);
+      return;
+    }
+    const check = validateChileanRut(trimmed);
+    setRutError(check.valid ? null : "RUT inválido");
+  }
 
   async function handleLogoSelected(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -148,23 +154,28 @@ export default function ConfiguracionPage() {
     if (!syncState.isOnline) {
       setMessage({
         type: "error",
-        text: "Necesitas conexión a internet para guardar la configuración en Neon.",
+        text: "Sin internet para guardar cambios.",
       });
+      return;
+    }
+
+    if (!name.trim()) {
+      setMessage({ type: "error", text: "Nombre del almacén obligatorio" });
       return;
     }
 
     if (rut.trim().length > 0) {
       const check = validateChileanRut(rut);
       if (!check.valid) {
+        setRutError("RUT inválido");
         setMessage({
           type: "error",
-          text:
-            check.error ??
-            "RUT chileno inválido. Verifica el número y dígito verificador.",
+          text: "RUT inválido",
         });
         return;
       }
     }
+    setRutError(null);
 
     setSaving(true);
     try {
@@ -340,33 +351,21 @@ export default function ConfiguracionPage() {
                 onChange={(e) => {
                   userEditedRef.current = true;
                   setRut(formatChileanRutLive(e.target.value));
+                  if (rutError) setRutError(null);
+                  if (message?.type === "error") setMessage(null);
                 }}
+                onBlur={validateRutOnBlur}
                 placeholder="Ej. 76.543.210-K"
                 className={`w-full rounded-xl border px-4 py-3 font-mono text-base text-slate-900 focus:outline-none ${
-                  rutValidation && !rutValidation.valid
+                  rutError
                     ? "border-red-400 bg-red-50/40 focus:border-red-600"
-                    : rutValidation?.valid
-                      ? "border-emerald-500 focus:border-emerald-600"
-                      : "border-slate-300 focus:border-emerald-600"
+                    : "border-slate-300 focus:border-emerald-600"
                 }`}
               />
-              {rutValidation && (
-                <p
-                  className={`mt-1 flex items-center gap-1 text-xs font-bold ${
-                    rutValidation.valid ? "text-emerald-700" : "text-red-700"
-                  }`}
-                >
-                  {rutValidation.valid ? (
-                    <>
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                      <span>RUT chileno válido</span>
-                    </>
-                  ) : (
-                    <>
-                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                      <span>{rutValidation.error}</span>
-                    </>
-                  )}
+              {rutError && (
+                <p className="mt-1 flex items-center gap-1 text-xs font-bold text-red-700">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>{rutError}</span>
                 </p>
               )}
             </div>

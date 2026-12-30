@@ -32,9 +32,7 @@ export const optionalChileanRutSchema = z
     if (!result.valid) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message:
-          result.error ??
-          "RUT chileno inválido. Verifica formato y dígito verificador (ej. 76.543.210-K).",
+        message: "RUT inválido",
       });
     }
   })
@@ -171,25 +169,25 @@ const optionalFamilyGroupSchema = z
 
 export const createProductSchema = z.object({
   barcode: optionalBarcodeSchema,
-  name: requiredSanitizedText(160, "El nombre del producto es obligatorio"),
+  name: requiredSanitizedText(160, "Nombre obligatorio"),
   familyGroup: optionalFamilyGroupSchema,
-  costNet: z.number().int("Costo neto debe ser entero CLP").min(0, "Costo no puede ser negativo"),
+  costNet: z.number().int("Costo inválido").min(0, "Costo inválido"),
   salePriceGross: z
     .number()
-    .int("Precio venta debe ser entero CLP")
-    .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
+    .int("Precio inválido")
+    .min(1, "Precio mínimo: $1"),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z
     .number()
-    .int("Margen objetivo debe ser entero")
-    .min(0, "Margen no puede ser negativo")
-    .max(500, "Margen no puede superar 500%")
+    .int("Recargo inválido")
+    .min(0, "Recargo entre 0% y 500%")
+    .max(500, "Recargo entre 0% y 500%")
     .default(30),
-  stock: z.number().int("Stock debe ser entero").min(0, "Stock inicial no puede ser negativo"),
+  stock: z.number().int("Stock inválido").min(0, "Stock inválido"),
   minStock: z
     .number()
-    .int("Stock mínimo debe ser entero")
-    .min(0, "Stock mínimo no puede ser negativo"),
+    .int("Stock mínimo inválido")
+    .min(0, "Stock mínimo inválido"),
 });
 
 export type CreateProductInput = z.infer<typeof createProductSchema>;
@@ -197,24 +195,24 @@ export type CreateProductInput = z.infer<typeof createProductSchema>;
 export const updateProductSchema = z.object({
   id: z.number().int().positive(),
   barcode: optionalBarcodeSchema,
-  name: requiredSanitizedText(160, "El nombre del producto es obligatorio"),
+  name: requiredSanitizedText(160, "Nombre obligatorio"),
   familyGroup: optionalFamilyGroupSchema,
-  costNet: z.number().int("Costo neto debe ser entero CLP").min(0, "Costo no puede ser negativo"),
+  costNet: z.number().int("Costo inválido").min(0, "Costo inválido"),
   salePriceGross: z
     .number()
-    .int("Precio venta debe ser entero CLP")
-    .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
+    .int("Precio inválido")
+    .min(1, "Precio mínimo: $1"),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z
     .number()
-    .int("Margen objetivo debe ser entero")
-    .min(0, "Margen no puede ser negativo")
-    .max(500, "Margen no puede superar 500%")
+    .int("Recargo inválido")
+    .min(0, "Recargo entre 0% y 500%")
+    .max(500, "Recargo entre 0% y 500%")
     .default(30),
   minStock: z
     .number()
-    .int("Stock mínimo debe ser entero")
-    .min(0, "Stock mínimo no puede ser negativo"),
+    .int("Stock mínimo inválido")
+    .min(0, "Stock mínimo inválido"),
   isActive: z.boolean().optional(),
 });
 
@@ -270,14 +268,14 @@ export const registerStockEntrySchema = z.object({
 export type RegisterStockEntryInput = z.infer<typeof registerStockEntrySchema>;
 
 export const updateStoreSettingsSchema = z.object({
-  name: requiredSanitizedText(120, "El nombre del almacén es obligatorio"),
+  name: requiredSanitizedText(120, "Nombre del almacén obligatorio"),
   rut: optionalChileanRutSchema,
   address: optionalSanitizedText(200),
   logoUrl: safeLogoUrlSchema,
   primaryColor: z
     .string()
     .trim()
-    .regex(/^#[0-9a-fA-F]{6}$/, "Color principal debe ser hexadecimal (#RRGGBB)")
+    .regex(/^#[0-9a-fA-F]{6}$/, "Color inválido")
     .default("#10b981"),
   ticketFooter: optionalSanitizedText(260),
   ticketWidthMm: z.union([z.literal(58), z.literal(80)]),
