@@ -2,6 +2,7 @@
 
 import { useLiveQuery } from "dexie-react-hooks";
 import {
+  AlertTriangle,
   CheckCircle2,
   ImagePlus,
   Palette,
@@ -12,7 +13,7 @@ import {
   Trash2,
   WifiOff,
 } from "lucide-react";
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
 import {
   getStoreSettingsAction,
   updateStoreSettingsAction,
@@ -24,9 +25,9 @@ import {
   resizeStoreLogoFile,
 } from "@/lib/logo-resize";
 import {
-  posDb,
+  getLocalStoreConfig,
   saveLastStoreBranding,
-  SYNC_META_KEYS,
+  saveLocalStoreConfig,
   type LocalStoreInfo,
 } from "@/lib/offline/db";
 import {
@@ -36,13 +37,17 @@ import {
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
 import {
+  formatChileanRutLive,
+  validateChileanRut,
+} from "@/lib/sanitize";
+import {
   DEFAULT_STORE_INFO,
   printThermalTicket,
 } from "@/lib/thermal-ticket";
 
 export default function ConfiguracionPage() {
   const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
-  const [name, setName] = useState(DEFAULT_STORE_INFO.name);
+  const [name, setName] = useState("");
   const [rut, setRut] = useState("");
   const [address, setAddress] = useState("");
   const [logoUrl, setLogoUrl] = useState<string | null>(null);
@@ -53,7 +58,8 @@ export default function ConfiguracionPage() {
   const [ticketWidthMm, setTicketWidthMm] = useState<58 | 80>(80);
   const logoInputRef = useRef<HTMLInputElement>(null);
 
-  const [initialized, setInitialized] = useState(false);
+  const hydratedFromDexieRef = useRef(false);
+  const userEditedRef = useRef(false);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{
     type: "success" | "error";
@@ -64,54 +70,56 @@ export default function ConfiguracionPage() {
     return subscribeSyncEngine(setSyncState);
   }, []);
 
-  // Leer configuración local desde Dexie.js (disponible incluso offline)
+  // Lectura instantánea desde la tabla local `storeConfig` en Dexie.js (sin esperar Neon)
   const localStore = useLiveQuery(async () => {
-    const rec = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
-    if (!rec?.value) return null;
-    try {
-      return JSON.parse(rec.value) as LocalStoreInfo;
-    } catch {
-      return null;
-    }
+    return getLocalStoreConfig();
   }, []);
 
-  // Hidratar formulario desde Neon si online, o desde Dexie si offline
+  function applyStoreToForm(store: LocalStoreInfo) {
+    setName(store.name);
+    setRut(store.rut ? formatChileanRutLive(store.rut) : "");
+    setAddress(store.address ?? "");
+    setLogoUrl(store.logoUrl ?? null);
+    setPrimaryColor(normalizeHexColor(store.primaryColor));
+    setTicketFooter(store.ticketFooter ?? "¡Gracias por su compra!");
+    setTicketWidthMm(store.ticketWidthMm === 58 ? 58 : 80);
+  }
+
+  // 1° Hidratación instantánea desde Dexie.js (cero parpadeos al abrir o recargar)
   useEffect(() => {
-    if (initialized) return;
-
-    let active = true;
-    async function load() {
-      if (syncState.isOnline) {
-        const res = await getStoreSettingsAction();
-        if (active && res.ok && res.data) {
-          setName(res.data.name);
-          setRut(res.data.rut ?? "");
-          setAddress(res.data.address ?? "");
-          setLogoUrl(res.data.logoUrl ?? null);
-          setPrimaryColor(normalizeHexColor(res.data.primaryColor));
-          setTicketFooter(res.data.ticketFooter ?? "¡Gracias por su compra!");
-          setTicketWidthMm(res.data.ticketWidthMm === 58 ? 58 : 80);
-          setInitialized(true);
-          return;
-        }
-      }
-      if (active && localStore) {
-        setName(localStore.name);
-        setRut(localStore.rut ?? "");
-        setAddress(localStore.address ?? "");
-        setLogoUrl(localStore.logoUrl ?? null);
-        setPrimaryColor(normalizeHexColor(localStore.primaryColor));
-        setTicketFooter(localStore.ticketFooter ?? "¡Gracias por su compra!");
-        setTicketWidthMm(localStore.ticketWidthMm === 58 ? 58 : 80);
-        setInitialized(true);
-      }
+    if (localStore && !hydratedFromDexieRef.current && !userEditedRef.current) {
+      applyStoreToForm(localStore);
+      hydratedFromDexieRef.current = true;
     }
+  }, [localStore]);
 
-    void load();
+  // 2° Sincronización silenciosa en segundo plano con Neon (actualiza Dexie `storeConfig`
+  // y refresca el formulario solo si el usuario aún no editó ningún campo)
+  useEffect(() => {
+    if (!syncState.isOnline) return;
+    let active = true;
+
+    (async () => {
+      const res = await getStoreSettingsAction();
+      if (!active || !res.ok || !res.data) return;
+
+      await saveLocalStoreConfig(res.data);
+      if (!userEditedRef.current) {
+        applyStoreToForm(res.data);
+        hydratedFromDexieRef.current = true;
+      }
+    })();
+
     return () => {
       active = false;
     };
-  }, [initialized, syncState.isOnline, localStore]);
+  }, [syncState.isOnline]);
+
+  const rutValidation = useMemo(() => {
+    const trimmed = rut.trim();
+    if (!trimmed) return null;
+    return validateChileanRut(trimmed);
+  }, [rut]);
 
   async function handleLogoSelected(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -120,6 +128,7 @@ export default function ConfiguracionPage() {
     setMessage(null);
     try {
       const resized = await resizeStoreLogoFile(file);
+      userEditedRef.current = true;
       setLogoUrl(resized);
     } catch (err) {
       setMessage({
@@ -144,6 +153,19 @@ export default function ConfiguracionPage() {
       return;
     }
 
+    if (rut.trim().length > 0) {
+      const check = validateChileanRut(rut);
+      if (!check.valid) {
+        setMessage({
+          type: "error",
+          text:
+            check.error ??
+            "RUT chileno inválido. Verifica el número y dígito verificador.",
+        });
+        return;
+      }
+    }
+
     setSaving(true);
     try {
       const cleanColor = normalizeHexColor(primaryColor);
@@ -165,16 +187,15 @@ export default function ConfiguracionPage() {
         return;
       }
 
-      // Actualizar Dexie.js y branding del login inmediatamente
-      await posDb.syncMeta.put({
-        key: SYNC_META_KEYS.ACTIVE_STORE,
-        value: JSON.stringify(res.data),
-      });
+      // Persistir inmediatamente en la tabla local `storeConfig` de Dexie.js
+      await saveLocalStoreConfig(res.data);
       saveLastStoreBranding({
         name: res.data.name,
         logoUrl: res.data.logoUrl ?? null,
         primaryColor: normalizeHexColor(res.data.primaryColor),
       });
+      userEditedRef.current = false;
+      applyStoreToForm(res.data);
       void pullCatalogDelta();
 
       setMessage({
@@ -293,7 +314,10 @@ export default function ConfiguracionPage() {
               required
               maxLength={120}
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setName(e.target.value);
+              }}
               placeholder="Ej. Almacén Don Pedro"
               className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
@@ -310,12 +334,41 @@ export default function ConfiguracionPage() {
               <input
                 id="store-rut"
                 type="text"
-                maxLength={30}
+                inputMode="text"
+                maxLength={12}
                 value={rut}
-                onChange={(e) => setRut(e.target.value)}
+                onChange={(e) => {
+                  userEditedRef.current = true;
+                  setRut(formatChileanRutLive(e.target.value));
+                }}
                 placeholder="Ej. 76.543.210-K"
-                className="w-full rounded-xl border border-slate-300 px-4 py-3 font-mono text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
+                className={`w-full rounded-xl border px-4 py-3 font-mono text-base text-slate-900 focus:outline-none ${
+                  rutValidation && !rutValidation.valid
+                    ? "border-red-400 bg-red-50/40 focus:border-red-600"
+                    : rutValidation?.valid
+                      ? "border-emerald-500 focus:border-emerald-600"
+                      : "border-slate-300 focus:border-emerald-600"
+                }`}
               />
+              {rutValidation && (
+                <p
+                  className={`mt-1 flex items-center gap-1 text-xs font-bold ${
+                    rutValidation.valid ? "text-emerald-700" : "text-red-700"
+                  }`}
+                >
+                  {rutValidation.valid ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                      <span>RUT chileno válido</span>
+                    </>
+                  ) : (
+                    <>
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>{rutValidation.error}</span>
+                    </>
+                  )}
+                </p>
+              )}
             </div>
 
             <div>
@@ -327,7 +380,10 @@ export default function ConfiguracionPage() {
                   <button
                     key={w}
                     type="button"
-                    onClick={() => setTicketWidthMm(w)}
+                    onClick={() => {
+                      userEditedRef.current = true;
+                      setTicketWidthMm(w);
+                    }}
                     className={`h-12 cursor-pointer rounded-xl border-2 text-base font-extrabold transition-colors ${
                       ticketWidthMm === w
                         ? "border-slate-900 bg-slate-900 text-white"
@@ -353,7 +409,10 @@ export default function ConfiguracionPage() {
               type="text"
               maxLength={200}
               value={address}
-              onChange={(e) => setAddress(e.target.value)}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setAddress(e.target.value);
+              }}
               placeholder="Ej. Av. Los Leones 450, Providencia"
               className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
@@ -402,7 +461,10 @@ export default function ConfiguracionPage() {
                 {logoUrl && (
                   <button
                     type="button"
-                    onClick={() => setLogoUrl(null)}
+                    onClick={() => {
+                      userEditedRef.current = true;
+                      setLogoUrl(null);
+                    }}
                     className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -424,7 +486,10 @@ export default function ConfiguracionPage() {
                     <button
                       key={preset.hex}
                       type="button"
-                      onClick={() => setPrimaryColor(preset.hex)}
+                      onClick={() => {
+                        userEditedRef.current = true;
+                        setPrimaryColor(preset.hex);
+                      }}
                       title={preset.name}
                       className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border-2 transition-transform ${
                         selected
@@ -440,7 +505,10 @@ export default function ConfiguracionPage() {
                   <input
                     type="color"
                     value={normalizeHexColor(primaryColor)}
-                    onChange={(e) => setPrimaryColor(e.target.value)}
+                    onChange={(e) => {
+                      userEditedRef.current = true;
+                      setPrimaryColor(e.target.value);
+                    }}
                     className="h-5 w-6 cursor-pointer border-0 bg-transparent p-0"
                   />
                 </label>
@@ -460,7 +528,10 @@ export default function ConfiguracionPage() {
               rows={3}
               maxLength={260}
               value={ticketFooter}
-              onChange={(e) => setTicketFooter(e.target.value)}
+              onChange={(e) => {
+                userEditedRef.current = true;
+                setTicketFooter(e.target.value);
+              }}
               placeholder="Ej. ¡Gracias por preferir nuestro almacén! Horario: 08:30 a 21:30 hrs."
               className="w-full rounded-xl border border-slate-300 px-4 py-3 text-base text-slate-900 focus:border-emerald-600 focus:outline-none"
             />

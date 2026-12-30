@@ -637,22 +637,29 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     primaryColor: payload.store.primaryColor || "#10b981",
   });
 
-  await posDb.transaction("rw", posDb.products, posDb.syncMeta, async () => {
-    if (payload.products.length > 0) {
-      await posDb.products.bulkPut(payload.products);
-    }
+  await posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.syncMeta,
+    posDb.storeConfig,
+    async () => {
+      if (payload.products.length > 0) {
+        await posDb.products.bulkPut(payload.products);
+      }
 
-    await posDb.syncMeta.bulkPut([
-      {
-        key: SYNC_META_KEYS.LAST_CATALOG_SYNC_AT,
-        value: payload.serverTimestamp,
-      },
-      {
-        key: SYNC_META_KEYS.ACTIVE_STORE,
-        value: JSON.stringify(payload.store),
-      },
-    ]);
-  });
+      await posDb.storeConfig.put(payload.store);
+      await posDb.syncMeta.bulkPut([
+        {
+          key: SYNC_META_KEYS.LAST_CATALOG_SYNC_AT,
+          value: payload.serverTimestamp,
+        },
+        {
+          key: SYNC_META_KEYS.ACTIVE_STORE,
+          value: JSON.stringify(payload.store),
+        },
+      ]);
+    }
+  );
 
   emitState({
     hasInitialCatalog: true,

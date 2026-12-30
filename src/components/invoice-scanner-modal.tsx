@@ -74,6 +74,7 @@ import {
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
 import { shouldShowPackUnpackAlert } from "@/lib/pack-heuristics";
+import { formatChileanRutLive } from "@/lib/sanitize";
 
 interface InvoiceScannerModalProps {
   open: boolean;
@@ -416,7 +417,9 @@ export function InvoiceScannerModal({
         }
 
         setSupplierName(data.supplierName || "Proveedor");
-        setSupplierRut(data.supplierRut ?? "");
+        setSupplierRut(
+          data.supplierRut ? formatChileanRutLive(data.supplierRut) : ""
+        );
         setFolioNumber(data.folioNumber ?? "");
         setInvoiceDate(data.invoiceDate ?? "");
         setModelUsed(data.modelUsed);
@@ -1594,9 +1597,12 @@ export function InvoiceScannerModal({
                   </label>
                   <input
                     type="text"
+                    maxLength={12}
                     value={supplierRut}
-                    onChange={(e) => setSupplierRut(e.target.value)}
-                    placeholder="Ej. 76.123.456-7"
+                    onChange={(e) =>
+                      setSupplierRut(formatChileanRutLive(e.target.value))
+                    }
+                    placeholder="Ej. 76.543.210-K"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900 focus:border-emerald-600 focus:outline-none"
                   />
                 </div>

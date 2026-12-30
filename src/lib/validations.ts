@@ -2,9 +2,9 @@ import { z } from "zod";
 import { breakdownGrossCLP } from "./currency";
 import {
   formatChileanRut,
-  isValidChileanRut,
   sanitizeOptionalText,
   sanitizeText,
+  validateChileanRut,
   validateSafeLogoDataUrl,
 } from "./sanitize";
 
@@ -26,9 +26,17 @@ export const optionalChileanRutSchema = z
   .optional()
   .nullable()
   .transform((v) => sanitizeOptionalText(v, 30))
-  .refine((v) => v === null || isValidChileanRut(v), {
-    message:
-      "RUT chileno inválido. Verifica formato y dígito verificador (ej. 76.123.456-7).",
+  .superRefine((v, ctx) => {
+    if (v === null) return;
+    const result = validateChileanRut(v);
+    if (!result.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message:
+          result.error ??
+          "RUT chileno inválido. Verifica formato y dígito verificador (ej. 76.543.210-K).",
+      });
+    }
   })
   .transform((v) => (v ? formatChileanRut(v) : null));
 

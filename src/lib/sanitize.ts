@@ -49,21 +49,101 @@ export function sanitizeOptionalText(
 }
 
 /**
- * Valida formato y dígito verificador (Módulo 11) de un RUT chileno.
- * Acepta con o sin puntos y guion (ej: "76.123.456-7", "76123456-7", "12345678K").
+ * Limpia un string de RUT dejando únicamente dígitos (0-9) y la letra K solo
+ * como último carácter, con máximo 9 caracteres limpios (8 cuerpo + 1 DV).
  */
-export function isValidChileanRut(rawInput: string): boolean {
-  const sanitized = sanitizeText(rawInput, 30).toUpperCase();
-  if (!sanitized) return false;
+export function cleanChileanRutInput(rawInput: string): string {
+  if (typeof rawInput !== "string") return "";
+  const rawAlnum = rawInput.toUpperCase().replace(/[^0-9K]/g, "");
+  if (!rawAlnum) return "";
 
-  // Solo permitir dígitos, puntos, guion y K
-  if (!/^[0-9.\-K]+$/.test(sanitized)) return false;
+  const endsWithK = rawAlnum.endsWith("K");
+  const digitsOnly = rawAlnum.replace(/K/g, "");
+  if (digitsOnly.length === 0) return "";
+
+  return endsWithK
+    ? `${digitsOnly.slice(0, 8)}K`
+    : digitsOnly.slice(0, 9);
+}
+
+/**
+ * Formatea automáticamente en tiempo real mientras el usuario escribe o pega un RUT:
+ * - Solo acepta dígitos (0-9) y K como último carácter (máximo 9 caracteres limpios)
+ * - Agrega puntos de miles y guion antes del último dígito según el largo
+ *   (ej. 76543210k -> 76.543.210-K, 12345678 -> 1.234.567-8)
+ */
+export function formatChileanRutLive(rawInput: string): string {
+  const clean = cleanChileanRutInput(rawInput);
+  if (clean.length <= 1) return clean;
+
+  const body = clean.slice(0, -1);
+  const dv = clean.slice(-1);
+  const withDots = body.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+  return `${withDots}-${dv}`;
+}
+
+export interface ChileanRutValidationResult {
+  valid: boolean;
+  formatted: string | null;
+  error?: string;
+}
+
+/**
+ * Valida estrictamente un RUT chileno:
+ * - Normaliza puntos/guiones/espacios
+ * - Exige cuerpo numérico entre 1.000.000 y 99.999.999
+ * - Rechaza explícitamente RUTs con dígitos repetidos (1.111.111-1, 11.111.111-1, 2.222.222-2, etc.)
+ * - Verifica dígito verificador Módulo 11
+ */
+export function validateChileanRut(rawInput: string): ChileanRutValidationResult {
+  const sanitized = sanitizeText(rawInput, 30).toUpperCase();
+  if (!sanitized) {
+    return { valid: false, formatted: null, error: "RUT vacío." };
+  }
+
+  if (!/^[0-9.\-K]+$/.test(sanitized)) {
+    return {
+      valid: false,
+      formatted: null,
+      error: "El RUT solo puede contener números y la letra K al final.",
+    };
+  }
 
   const compact = sanitized.replace(/[.\-]/g, "");
-  if (!/^\d{7,8}[0-9K]$/.test(compact)) return false;
+  if (!/^\d{7,8}[0-9K]$/.test(compact)) {
+    return {
+      valid: false,
+      formatted: null,
+      error:
+        "Formato de RUT chileno inválido. Debe tener entre 8 y 9 caracteres (ej. 76.543.210-K).",
+    };
+  }
 
   const body = compact.slice(0, -1);
   const dv = compact.slice(-1);
+  const bodyNumber = Number.parseInt(body, 10);
+
+  if (
+    !Number.isFinite(bodyNumber) ||
+    bodyNumber < 1_000_000 ||
+    bodyNumber > 99_999_999
+  ) {
+    return {
+      valid: false,
+      formatted: null,
+      error: "El cuerpo del RUT debe estar entre 1.000.000 y 99.999.999.",
+    };
+  }
+
+  // Rechazar RUTs irreales o de prueba con todos los dígitos iguales (ej. 1.111.111-1, 11.111.111-1, 2.222.222-2)
+  if (new Set(body.split("")).size === 1 || new Set(compact.split("")).size === 1) {
+    return {
+      valid: false,
+      formatted: null,
+      error:
+        "RUT inválido o de prueba (no se permiten dígitos repetidos como 11.111.111-1).",
+    };
+  }
 
   let sum = 0;
   let multiplier = 2;
@@ -76,22 +156,33 @@ export function isValidChileanRut(rawInput: string): boolean {
   const expectedDv =
     remainder === 11 ? "0" : remainder === 10 ? "K" : String(remainder);
 
-  return dv === expectedDv;
+  if (dv !== expectedDv) {
+    return {
+      valid: false,
+      formatted: null,
+      error:
+        "Dígito verificador de RUT chileno incorrecto. Revisa el número ingresado.",
+    };
+  }
+
+  return {
+    valid: true,
+    formatted: formatChileanRutLive(compact),
+  };
+}
+
+/**
+ * Valida formato, rango, no-repetición y dígito verificador (Módulo 11) de un RUT chileno.
+ */
+export function isValidChileanRut(rawInput: string): boolean {
+  return validateChileanRut(rawInput).valid;
 }
 
 /**
  * Normaliza un RUT chileno válido al formato estándar "XX.XXX.XXX-D".
  */
 export function formatChileanRut(rawInput: string): string {
-  const compact = sanitizeText(rawInput, 30)
-    .toUpperCase()
-    .replace(/[.\-]/g, "");
-  if (compact.length < 2) return compact;
-
-  const body = compact.slice(0, -1);
-  const dv = compact.slice(-1);
-  const withDots = body.replace(/\B(?=(\d{3})+(?!\d))/g, ".");
-  return `${withDots}-${dv}`;
+  return formatChileanRutLive(rawInput);
 }
 
 const SAFE_LOGO_DATA_URL_REGEX =

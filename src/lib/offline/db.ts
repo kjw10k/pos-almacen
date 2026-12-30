@@ -202,6 +202,7 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
         posDb.inventoryOutbox,
         posDb.queuedInvoices,
         posDb.syncMeta,
+        posDb.storeConfig,
       ],
       async () => {
         await Promise.all([
@@ -210,6 +211,7 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
           posDb.inventoryOutbox.clear(),
           posDb.queuedInvoices.clear(),
           posDb.syncMeta.clear(),
+          posDb.storeConfig.clear(),
         ]);
       }
     );
@@ -262,6 +264,7 @@ class PosLocalDB extends Dexie {
   inventoryOutbox!: EntityTable<LocalInventoryOutbox, "clientMutationId">;
   queuedInvoices!: EntityTable<LocalQueuedInvoice, "id">;
   syncMeta!: EntityTable<SyncMetaRecord, "key">;
+  storeConfig!: EntityTable<LocalStoreInfo, "id">;
   public readonly boundStoreId: string | null;
 
   constructor(storeId: string | null) {
@@ -285,10 +288,58 @@ class PosLocalDB extends Dexie {
       queuedInvoices: "id, createdAt",
       syncMeta: "key",
     });
+
+    this.version(3).stores({
+      products: "id, barcode, name, isActive, updatedAt, clientProductId",
+      salesOutbox: "clientSaleId, syncStatus, soldAt",
+      inventoryOutbox:
+        "clientMutationId, syncStatus, createdAt, mutationType, productId, clientProductId",
+      queuedInvoices: "id, createdAt",
+      syncMeta: "key",
+      storeConfig: "id",
+    });
   }
 }
 
 export const posDb = new PosLocalDB(getActiveLocalStoreId());
+
+/**
+ * Persiste la configuración completa de la tienda en Dexie.js (`storeConfig` y `syncMeta`)
+ * para lectura instantánea sin parpadeos en /configuracion, /caja, /ventas y barra superior.
+ */
+export async function saveLocalStoreConfig(
+  store: LocalStoreInfo
+): Promise<void> {
+  await posDb.transaction(
+    "rw",
+    posDb.storeConfig,
+    posDb.syncMeta,
+    async () => {
+      await posDb.storeConfig.put(store);
+      await posDb.syncMeta.put({
+        key: SYNC_META_KEYS.ACTIVE_STORE,
+        value: JSON.stringify(store),
+      });
+    }
+  );
+}
+
+/**
+ * Obtiene la configuración local de la tienda priorizando la tabla dedicada `storeConfig`
+ * (con fallback automático a `syncMeta` para sesiones previas a v3).
+ */
+export async function getLocalStoreConfig(): Promise<LocalStoreInfo | null> {
+  const fromTable = await posDb.storeConfig.toCollection().first();
+  if (fromTable) return fromTable;
+
+  const rec = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
+  if (!rec?.value) return null;
+  try {
+    return JSON.parse(rec.value) as LocalStoreInfo;
+  } catch {
+    return null;
+  }
+}
 
 export const SYNC_META_KEYS = {
   LAST_CATALOG_SYNC_AT: "lastCatalogSyncAt",

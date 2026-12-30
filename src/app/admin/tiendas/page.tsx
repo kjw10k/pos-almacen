@@ -25,6 +25,7 @@ import {
   getContrastTextForHex,
   normalizeHexColor,
 } from "@/lib/logo-resize";
+import { formatChileanRutLive } from "@/lib/sanitize";
 
 interface AdminStoreRow {
   id: string;
@@ -769,10 +770,13 @@ export default function MasterAdminStoresPage() {
                   </label>
                   <input
                     type="text"
+                    maxLength={12}
                     value={newRut}
-                    onChange={(e) => setNewRut(e.target.value)}
-                    placeholder="Ej: 76.123.456-7"
-                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                    onChange={(e) =>
+                      setNewRut(formatChileanRutLive(e.target.value))
+                    }
+                    placeholder="Ej: 76.543.210-K"
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
                   />
                 </div>
                 <div>
