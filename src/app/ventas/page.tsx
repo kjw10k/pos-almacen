@@ -15,9 +15,12 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  CARD_TYPE_LABELS,
   formatCLP,
   formatDateTimeCL,
-  PAYMENT_METHOD_LABELS,
+  formatPaymentMethodDetail,
+  normalizePaymentFields,
+  type CardType,
   type PaymentMethod,
 } from "@/lib/currency";
 import {
@@ -58,6 +61,9 @@ interface CloudSale {
   totalAmount: number;
   taxRate: number;
   paymentMethod: PaymentMethod;
+  cardType?: CardType | null;
+  cashAmount?: number;
+  cardAmount?: number;
   cashReceived: number | null;
   changeGiven: number | null;
   status: string;
@@ -73,6 +79,9 @@ interface UnifiedSale {
   soldAt: string;
   syncedAt: string | null;
   paymentMethod: PaymentMethod;
+  cardType: CardType | null;
+  cashAmount: number;
+  cardAmount: number;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -224,13 +233,17 @@ export default function VentasPage() {
 
     // 1° Agregar ventas confirmadas en Neon
     for (const sale of cloudSales) {
+      const norm = normalizePaymentFields(sale);
       byClientSaleId.set(sale.clientSaleId, {
         clientSaleId: sale.clientSaleId,
         serverSaleId: sale.id,
         syncStatus: "synced",
         soldAt: sale.soldAt,
         syncedAt: sale.syncedAt,
-        paymentMethod: sale.paymentMethod,
+        paymentMethod: norm.paymentMethod,
+        cardType: norm.cardType,
+        cashAmount: norm.cashAmount,
+        cardAmount: norm.cardAmount,
         cashReceived: sale.cashReceived,
         changeGiven: sale.changeGiven,
         netAmount: sale.netAmount,
@@ -249,13 +262,17 @@ export default function VentasPage() {
         continue;
       }
       if (!byClientSaleId.has(local.clientSaleId)) {
+        const norm = normalizePaymentFields(local);
         byClientSaleId.set(local.clientSaleId, {
           clientSaleId: local.clientSaleId,
           serverSaleId: local.serverSaleId,
           syncStatus: local.syncStatus,
           soldAt: local.soldAt,
           syncedAt: local.syncedAt,
-          paymentMethod: local.paymentMethod,
+          paymentMethod: norm.paymentMethod,
+          cardType: norm.cardType,
+          cashAmount: norm.cashAmount,
+          cardAmount: norm.cardAmount,
           cashReceived: local.cashReceived,
           changeGiven: local.changeGiven,
           netAmount: local.netAmount,
@@ -273,25 +290,31 @@ export default function VentasPage() {
     );
   }, [cloudSales, localOutbox, dateFrom, dateTo]);
 
-  // Resumen financiero y tributario del día
+  // Resumen financiero, tributario y cuadratura exacta de caja (Efectivo + Tarjetas Débito/Crédito)
   const summary = useMemo(() => {
     let totalGross = 0;
     let totalNet = 0;
     let totalTax = 0;
     let pendingCount = 0;
     let conflictCount = 0;
-    const byPayment: Record<PaymentMethod, number> = {
-      cash: 0,
-      debit: 0,
-      credit: 0,
-      transfer: 0,
-    };
+    let totalCashInDrawer = 0;
+    let totalCards = 0;
+    let totalDebit = 0;
+    let totalCredit = 0;
 
     for (const sale of unifiedSales) {
       totalGross += sale.totalAmount;
       totalNet += sale.netAmount;
       totalTax += sale.taxAmount;
-      byPayment[sale.paymentMethod] += sale.totalAmount;
+      totalCashInDrawer += sale.cashAmount;
+      totalCards += sale.cardAmount;
+      if (sale.cardAmount > 0) {
+        if (sale.cardType === "credit") {
+          totalCredit += sale.cardAmount;
+        } else {
+          totalDebit += sale.cardAmount;
+        }
+      }
       if (sale.syncStatus === "pending" || sale.syncStatus === "syncing") {
         pendingCount += 1;
       }
@@ -307,7 +330,10 @@ export default function VentasPage() {
       totalTax,
       pendingCount,
       conflictCount,
-      byPayment,
+      totalCashInDrawer,
+      totalCards,
+      totalDebit,
+      totalCredit,
     };
   }, [unifiedSales]);
 
@@ -462,21 +488,29 @@ export default function VentasPage() {
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="text-sm font-bold uppercase tracking-wide text-slate-600">
-            Por Medio de Pago
+            Cuadratura de Caja
           </div>
-          <div className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-1 text-xs">
-            {(
-              Object.entries(summary.byPayment) as Array<[PaymentMethod, number]>
-            ).map(([method, total]) => (
-              <div key={method} className="flex justify-between">
-                <span className="text-slate-500">
-                  {PAYMENT_METHOD_LABELS[method]}:
-                </span>
-                <span className="font-bold text-slate-900 tabular-nums">
-                  {formatCLP(total)}
-                </span>
-              </div>
-            ))}
+          <div className="mt-2 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-bold text-slate-700">
+                💵 Efectivo en Caja
+              </span>
+              <span className="text-sm font-black text-emerald-700 tabular-nums">
+                {formatCLP(summary.totalCashInDrawer)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
+              <span className="font-bold text-slate-700">
+                💳 Total Tarjetas
+              </span>
+              <span className="text-sm font-black text-slate-900 tabular-nums">
+                {formatCLP(summary.totalCards)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between pl-4 text-[11px] text-slate-500">
+              <span>Débito: {formatCLP(summary.totalDebit)}</span>
+              <span>Crédito: {formatCLP(summary.totalCredit)}</span>
+            </div>
           </div>
         </div>
       </div>
@@ -535,13 +569,23 @@ export default function VentasPage() {
                       <div>
                         <div className="text-base font-bold text-slate-900">
                           {formatDateTimeCL(sale.soldAt)} •{" "}
-                          {PAYMENT_METHOD_LABELS[sale.paymentMethod]}
+                          {formatPaymentMethodDetail(
+                            sale.paymentMethod,
+                            sale.cardType
+                          )}
                         </div>
                         <div className="text-sm text-slate-600">
                           {totalUnits}{" "}
                           {totalUnits === 1 ? "unidad" : "unidades"} • Neto{" "}
                           {formatCLP(sale.netAmount)} + IVA{" "}
                           {formatCLP(sale.taxAmount)}
+                          {sale.paymentMethod === "mixed" && (
+                            <span className="ml-1.5 font-semibold text-sky-800">
+                              • Efectivo {formatCLP(sale.cashAmount)} +{" "}
+                              {CARD_TYPE_LABELS[sale.cardType ?? "debit"]}{" "}
+                              {formatCLP(sale.cardAmount)}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
@@ -669,6 +713,9 @@ export default function VentasPage() {
                                   : `#${sale.clientSaleId.slice(0, 8).toUpperCase()}`,
                                 soldAt: sale.soldAt,
                                 paymentMethod: sale.paymentMethod,
+                                cardType: sale.cardType,
+                                cashAmount: sale.cashAmount,
+                                cardAmount: sale.cardAmount,
                                 cashReceived: sale.cashReceived,
                                 changeGiven: sale.changeGiven,
                                 netAmount: sale.netAmount,

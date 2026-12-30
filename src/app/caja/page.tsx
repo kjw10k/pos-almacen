@@ -2,18 +2,17 @@
 
 import { useLiveQuery } from "dexie-react-hooks";
 import {
+  ArrowLeftRight,
   Banknote,
   Barcode,
   CheckCircle2,
   CreditCard,
-  Landmark,
   Minus,
   Plus,
   Printer,
   Search,
   ShoppingCart,
   Trash2,
-  Wallet,
   X,
 } from "lucide-react";
 import {
@@ -27,10 +26,13 @@ import {
 import { BarcodeCameraScanner } from "@/components/barcode-camera-scanner";
 import {
   breakdownGrossCLP,
+  CARD_TYPE_LABELS,
   CHILEAN_BILLS,
   formatCLP,
+  formatPaymentMethodDetail,
   formatTimeCL,
-  PAYMENT_METHOD_LABELS,
+  normalizePaymentFields,
+  type CardType,
   type PaymentMethod,
 } from "@/lib/currency";
 import {
@@ -71,12 +73,12 @@ function normalizeSearch(value: string): string {
 const PAYMENT_OPTIONS: Array<{
   id: PaymentMethod;
   label: string;
+  emoji: string;
   icon: typeof Banknote;
 }> = [
-  { id: "cash", label: "Efectivo", icon: Banknote },
-  { id: "debit", label: "Débito", icon: CreditCard },
-  { id: "credit", label: "Crédito", icon: Wallet },
-  { id: "transfer", label: "Transfer.", icon: Landmark },
+  { id: "cash", label: "Efectivo", emoji: "💵", icon: Banknote },
+  { id: "card", label: "Tarjeta", emoji: "💳", icon: CreditCard },
+  { id: "mixed", label: "Pago Mixto", emoji: "🔀", icon: ArrowLeftRight },
 ];
 
 export default function CajaPage() {
@@ -86,7 +88,9 @@ export default function CajaPage() {
     number | null
   >(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>("cash");
+  const [cardType, setCardType] = useState<CardType>("debit");
   const [cashReceivedInput, setCashReceivedInput] = useState<string>("");
+  const [mixedCashInput, setMixedCashInput] = useState<string>("");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -103,6 +107,7 @@ export default function CajaPage() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
+  const mixedCashInputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
 
   useEffect(() => {
@@ -129,13 +134,17 @@ export default function CajaPage() {
       ? `#${completedSale.serverSaleId}`
       : `#${completedSale.clientSaleId.slice(0, 8).toUpperCase()}`;
 
+    const norm = normalizePaymentFields(completedSale);
     printThermalTicket({
       store: resolvedStore,
       widthMm: effectiveTicketWidth,
       sale: {
         ticketNumber,
         soldAt: completedSale.soldAt,
-        paymentMethod: completedSale.paymentMethod,
+        paymentMethod: norm.paymentMethod,
+        cardType: norm.cardType,
+        cashAmount: norm.cashAmount,
+        cardAmount: norm.cardAmount,
         cashReceived: completedSale.cashReceived,
         changeGiven: completedSale.changeGiven,
         netAmount: completedSale.netAmount,
@@ -201,6 +210,21 @@ export default function CajaPage() {
     return Number.parseInt(cleaned, 10);
   }, [cashReceivedInput]);
 
+  const parsedMixedCash = useMemo(() => {
+    const cleaned = mixedCashInput.replace(/[^\d]/g, "");
+    if (!cleaned) return 0;
+    return Number.parseInt(cleaned, 10);
+  }, [mixedCashInput]);
+
+  const mixedCardRemaining =
+    paymentMethod === "mixed" && totalGross > 0
+      ? Math.max(0, totalGross - parsedMixedCash)
+      : 0;
+
+  const isMixedCashValid =
+    paymentMethod !== "mixed" ||
+    (totalGross > 1 && parsedMixedCash > 0 && parsedMixedCash < totalGross);
+
   const changeAmount =
     paymentMethod === "cash" && parsedCashReceived >= totalGross && totalGross > 0
       ? parsedCashReceived - totalGross
@@ -231,7 +255,9 @@ export default function CajaPage() {
     totalGross > 0 &&
     !hasInvalidCartLine &&
     !isSubmitting &&
-    (paymentMethod !== "cash" || parsedCashReceived >= totalGross);
+    (paymentMethod === "card" ||
+      (paymentMethod === "cash" && parsedCashReceived >= totalGross) ||
+      (paymentMethod === "mixed" && isMixedCashValid));
 
   const flashFeedback = useCallback(
     (type: "success" | "error", text: string) => {
@@ -427,6 +453,18 @@ export default function CajaPage() {
       return;
     }
 
+    if (
+      paymentMethod === "mixed" &&
+      (parsedMixedCash <= 0 || parsedMixedCash >= totalGross)
+    ) {
+      flashFeedback(
+        "error",
+        "En Pago Mixto, el efectivo debe ser mayor a $0 y menor al total de la venta."
+      );
+      mixedCashInputRef.current?.focus();
+      return;
+    }
+
     submittingRef.current = true;
     setIsSubmitting(true);
     try {
@@ -437,13 +475,17 @@ export default function CajaPage() {
           quantity: line.quantity,
         })),
         paymentMethod,
+        cardType: paymentMethod === "cash" ? null : cardType,
         cashReceived: paymentMethod === "cash" ? parsedCashReceived : null,
+        mixedCashAmount: paymentMethod === "mixed" ? parsedMixedCash : null,
       });
 
       setCompletedSale(savedSale);
       setCart([]);
       setCashReceivedInput("");
+      setMixedCashInput("");
       setPaymentMethod("cash");
+      setCardType("debit");
       setSearchQuery("");
       setLastTouchedProductId(null);
 
@@ -462,7 +504,9 @@ export default function CajaPage() {
     cart,
     isSubmitting,
     paymentMethod,
+    cardType,
     parsedCashReceived,
+    parsedMixedCash,
     totalGross,
     productsById,
     flashFeedback,
@@ -493,6 +537,12 @@ export default function CajaPage() {
         if (paymentMethod === "cash" && parsedCashReceived < totalGross) {
           cashInputRef.current?.focus();
           cashInputRef.current?.select();
+        } else if (
+          paymentMethod === "mixed" &&
+          (parsedMixedCash <= 0 || parsedMixedCash >= totalGross)
+        ) {
+          mixedCashInputRef.current?.focus();
+          mixedCashInputRef.current?.select();
         } else {
           void handleConfirmSale();
         }
@@ -508,7 +558,9 @@ export default function CajaPage() {
 
       // Teclas + / - para ajustar la última línea cuando no se está escribiendo texto
       const activeEl = document.activeElement;
-      const isCashInputFocused = activeEl === cashInputRef.current;
+      const isCashInputFocused =
+        activeEl === cashInputRef.current ||
+        activeEl === mixedCashInputRef.current;
       const isSearchWithText =
         activeEl === searchInputRef.current && searchQuery.length > 0;
 
@@ -897,9 +949,9 @@ export default function CajaPage() {
             </div>
           </div>
 
-          {/* Selector de Medio de Pago */}
-          <div className="grid grid-cols-4 gap-2">
-            {PAYMENT_OPTIONS.map(({ id, label, icon: Icon }) => {
+          {/* Selector de Medio de Pago (3 botones principales) */}
+          <div className="grid grid-cols-3 gap-2">
+            {PAYMENT_OPTIONS.map(({ id, label, emoji }) => {
               const selected = paymentMethod === id;
               return (
                 <button
@@ -908,22 +960,164 @@ export default function CajaPage() {
                   aria-pressed={selected}
                   onClick={() => {
                     setPaymentMethod(id);
-                    if (id !== "cash") {
-                      setCashReceivedInput("");
+                    if (id !== "cash") setCashReceivedInput("");
+                    if (id !== "mixed") setMixedCashInput("");
+                    if (id === "card" || id === "mixed") {
+                      setCardType((prev) => prev || "debit");
+                    }
+                    if (id === "mixed") {
+                      setTimeout(() => mixedCashInputRef.current?.focus(), 20);
                     }
                   }}
-                  className={`flex h-16 cursor-pointer flex-col items-center justify-center gap-1 rounded-xl border-2 px-1 text-sm font-extrabold ${
+                  className={`flex h-16 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl border-2 px-2 text-sm font-black transition-colors ${
                     selected
                       ? "border-emerald-700 bg-emerald-600 text-white shadow-sm"
                       : "border-slate-300 bg-white text-slate-800 hover:border-slate-500 active:bg-slate-100"
                   }`}
                 >
-                  <Icon className="h-6 w-6" />
+                  <span className="text-xl leading-none" aria-hidden="true">
+                    {emoji}
+                  </span>
                   <span>{label}</span>
                 </button>
               );
             })}
           </div>
+
+          {/* Subcategoría Débito / Crédito cuando se elige Tarjeta */}
+          {paymentMethod === "card" && (
+            <div className="space-y-2 rounded-xl border-2 border-slate-200 bg-white p-3">
+              <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                <span>Tipo de Tarjeta</span>
+                <span className="text-emerald-700">Total exacto • Sin vuelto</span>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(["debit", "credit"] as const).map((ct) => {
+                  const active = cardType === ct;
+                  return (
+                    <button
+                      key={ct}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setCardType(ct)}
+                      className={`flex h-12 cursor-pointer items-center justify-center gap-2 rounded-xl border-2 text-base font-black transition-colors ${
+                        active
+                          ? "border-slate-900 bg-slate-900 text-white shadow-xs"
+                          : "border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-500"
+                      }`}
+                    >
+                      <CreditCard className="h-4 w-4" />
+                      {CARD_TYPE_LABELS[ct]}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Calculadora automática de Pago Mixto (Efectivo + Tarjeta Débito/Crédito) */}
+          {paymentMethod === "mixed" && (
+            <div className="space-y-2.5 rounded-xl border-2 border-slate-200 bg-white p-3">
+              <div className="flex items-center gap-3">
+                <label
+                  htmlFor="mixed-cash-amount"
+                  className="shrink-0 text-sm font-extrabold text-slate-800"
+                >
+                  Monto en Efectivo
+                </label>
+                <div className="relative flex-1">
+                  <span className="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-xl font-bold text-slate-500">
+                    $
+                  </span>
+                  <input
+                    id="mixed-cash-amount"
+                    ref={mixedCashInputRef}
+                    type="text"
+                    inputMode="numeric"
+                    value={mixedCashInput}
+                    onChange={(e) =>
+                      setMixedCashInput(e.target.value.replace(/[^\d]/g, ""))
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && canConfirmSale) {
+                        e.preventDefault();
+                        void handleConfirmSale();
+                      }
+                    }}
+                    placeholder={
+                      totalGross > 1000
+                        ? String(Math.floor(totalGross / 2 / 100) * 100)
+                        : "0"
+                    }
+                    className="h-14 w-full rounded-xl border-2 border-slate-300 bg-slate-50 pr-4 pl-9 text-right text-2xl font-black text-slate-950 tabular-nums focus:border-emerald-600 focus:bg-white focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              {/* Botones rápidos de billetes menores al total */}
+              <div className="grid grid-cols-5 gap-1.5">
+                {CHILEAN_BILLS.map((bill) => {
+                  const disabledBill = totalGross <= bill;
+                  return (
+                    <button
+                      key={bill}
+                      type="button"
+                      disabled={disabledBill}
+                      onClick={() => setMixedCashInput(String(bill))}
+                      className="h-10 cursor-pointer rounded-lg border border-slate-300 bg-slate-50 text-xs font-extrabold text-slate-800 tabular-nums hover:border-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-35"
+                    >
+                      {formatCLP(bill)}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Selector Débito / Crédito para el saldo */}
+              <div className="grid grid-cols-2 gap-2">
+                {(["debit", "credit"] as const).map((ct) => {
+                  const active = cardType === ct;
+                  return (
+                    <button
+                      key={ct}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setCardType(ct)}
+                      className={`flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-xl border-2 text-sm font-black transition-colors ${
+                        active
+                          ? "border-slate-900 bg-slate-900 text-white"
+                          : "border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-500"
+                      }`}
+                    >
+                      <CreditCard className="h-4 w-4" />
+                      Saldo con {CARD_TYPE_LABELS[ct]}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Resultado dinámico: Restante a cobrar en Tarjeta o alerta de validación */}
+              {totalGross > 0 && parsedMixedCash >= totalGross ? (
+                <div className="rounded-xl border-2 border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-extrabold text-red-800">
+                  El efectivo debe ser menor al total ({formatCLP(totalGross)}).
+                  Si cubre todo, usa el botón Efectivo.
+                </div>
+              ) : totalGross > 0 && parsedMixedCash > 0 ? (
+                <div className="flex items-center justify-between gap-2 rounded-xl border-2 border-sky-500 bg-sky-50 px-4 py-2.5 text-sky-950">
+                  <span className="text-xs font-extrabold uppercase tracking-wide">
+                    Restante a cobrar en Tarjeta ({CARD_TYPE_LABELS[cardType]})
+                  </span>
+                  <span className="text-3xl leading-tight font-black text-sky-900 tabular-nums">
+                    {formatCLP(mixedCardRemaining)}
+                  </span>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-900">
+                  Ingresa cuánto paga en efectivo (mayor a $0 y menor a{" "}
+                  {formatCLP(totalGross)}).
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Sección de Efectivo y Billetes Chilenos */}
           {paymentMethod === "cash" && (
@@ -1043,12 +1237,37 @@ export default function CajaPage() {
               </h2>
               <p className="mt-1 text-sm font-medium text-slate-600">
                 {formatTimeCL(completedSale.soldAt)} •{" "}
-                {PAYMENT_METHOD_LABELS[completedSale.paymentMethod]} •{" "}
+                {formatPaymentMethodDetail(
+                  completedSale.paymentMethod,
+                  completedSale.cardType
+                )}{" "}
+                •{" "}
                 {syncState.isOnline
                   ? "Sincronizando con Neon en segundo plano"
                   : "Guardada offline en este PC (se subirá al volver la red)"}
               </p>
             </div>
+
+            {completedSale.paymentMethod === "mixed" && (
+              <div className="mt-4 grid grid-cols-2 gap-2.5 rounded-2xl border-2 border-sky-300 bg-sky-50 p-3.5 text-center">
+                <div>
+                  <div className="text-[11px] font-extrabold uppercase text-slate-600">
+                    Efectivo
+                  </div>
+                  <div className="text-2xl font-black text-slate-950 tabular-nums">
+                    {formatCLP(completedSale.cashAmount ?? 0)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] font-extrabold uppercase text-sky-800">
+                    Tarjeta ({CARD_TYPE_LABELS[completedSale.cardType ?? "debit"]})
+                  </div>
+                  <div className="text-2xl font-black text-sky-900 tabular-nums">
+                    {formatCLP(completedSale.cardAmount ?? 0)}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {completedSale.paymentMethod === "cash" &&
               completedSale.changeGiven !== null && (

@@ -133,6 +133,9 @@ export const sales = pgTable(
     totalAmount: integer("total_amount").notNull(),
     taxRate: smallint("tax_rate").notNull().default(19),
     paymentMethod: text("payment_method").notNull(),
+    cardType: text("card_type"),
+    cashAmount: integer("cash_amount").notNull().default(0),
+    cardAmount: integer("card_amount").notNull().default(0),
     cashReceived: integer("cash_received"),
     changeGiven: integer("change_given"),
     status: text("status").notNull().default("completed"),
@@ -154,7 +157,15 @@ export const sales = pgTable(
     check("chk_sales_total_non_negative", sql`${table.totalAmount} >= 0`),
     check(
       "chk_sales_payment_method",
-      sql`${table.paymentMethod} IN ('cash', 'debit', 'credit', 'transfer')`
+      sql`${table.paymentMethod} IN ('cash', 'card', 'mixed')`
+    ),
+    check(
+      "chk_sales_card_type",
+      sql`${table.cardType} IS NULL OR ${table.cardType} IN ('debit', 'credit')`
+    ),
+    check(
+      "chk_sales_amounts_balance",
+      sql`${table.cashAmount} >= 0 AND ${table.cardAmount} >= 0 AND ${table.cashAmount} + ${table.cardAmount} = ${table.totalAmount}`
     ),
     check(
       "chk_sales_status",

@@ -21,7 +21,7 @@ import { useEffect, useState } from "react";
 import {
   formatCLP,
   formatDateTimeCL,
-  PAYMENT_METHOD_LABELS,
+  formatPaymentMethodDetail,
 } from "@/lib/currency";
 import {
   getContrastTextForHex,
@@ -480,7 +480,10 @@ export function SyncStatusBar() {
                           <div>
                             <div className="text-sm font-bold text-slate-900 tabular-nums">
                               Venta {formatCLP(sale.totalAmount)} •{" "}
-                              {PAYMENT_METHOD_LABELS[sale.paymentMethod]}
+                              {formatPaymentMethodDetail(
+                                sale.paymentMethod,
+                                sale.cardType
+                              )}
                             </div>
                             <div className="text-xs text-slate-500">
                               Cobrada el {formatDateTimeCL(sale.soldAt)} •{" "}
@@ -668,7 +671,10 @@ export function SyncStatusBar() {
                         <div>
                           <div className="text-sm font-bold text-slate-900 tabular-nums">
                             {formatCLP(sale.totalAmount)} •{" "}
-                            {PAYMENT_METHOD_LABELS[sale.paymentMethod]}
+                            {formatPaymentMethodDetail(
+                              sale.paymentMethod,
+                              sale.cardType
+                            )}
                           </div>
                           <div className="text-xs text-slate-600">
                             {formatDateTimeCL(sale.soldAt)} •{" "}

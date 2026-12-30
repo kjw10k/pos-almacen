@@ -1,9 +1,12 @@
 "use client";
 
 import {
+  CARD_TYPE_LABELS,
   formatCLP,
   formatDateTimeCL,
-  PAYMENT_METHOD_LABELS,
+  formatPaymentMethodDetail,
+  normalizePaymentFields,
+  type CardType,
   type PaymentMethod,
 } from "./currency";
 import type { LocalStoreInfo } from "./offline/db";
@@ -20,6 +23,9 @@ export interface PrintableTicketSale {
   ticketNumber: string;
   soldAt: string;
   paymentMethod: PaymentMethod;
+  cardType?: CardType | null;
+  cashAmount?: number;
+  cardAmount?: number;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -85,8 +91,14 @@ export function buildThermalTicketHtml(params: {
     })
     .join("");
 
-  const cashHtml =
-    sale.paymentMethod === "cash" && sale.cashReceived !== null
+  const normPay = normalizePaymentFields(sale);
+  const paymentDetailLabel = formatPaymentMethodDetail(
+    normPay.paymentMethod,
+    normPay.cardType
+  );
+
+  const paymentBreakdownHtml =
+    normPay.paymentMethod === "cash" && sale.cashReceived !== null
       ? `
         <div class="kv">
           <span>Efectivo recibido</span>
@@ -97,7 +109,18 @@ export function buildThermalTicketHtml(params: {
           <span>${escapeHtml(formatCLP(sale.changeGiven ?? 0))}</span>
         </div>
       `
-      : "";
+      : normPay.paymentMethod === "mixed"
+        ? `
+        <div class="kv">
+          <span>Efectivo</span>
+          <span>${escapeHtml(formatCLP(normPay.cashAmount))}</span>
+        </div>
+        <div class="kv bold">
+          <span>Tarjeta (${escapeHtml(CARD_TYPE_LABELS[normPay.cardType ?? "debit"])})</span>
+          <span>${escapeHtml(formatCLP(normPay.cardAmount))}</span>
+        </div>
+      `
+        : "";
 
   const footerText = store.ticketFooter?.trim() || "¡Gracias por su compra!";
 
@@ -233,7 +256,7 @@ export function buildThermalTicketHtml(params: {
     </div>
     <div class="kv">
       <span>Pago</span>
-      <span>${escapeHtml(PAYMENT_METHOD_LABELS[sale.paymentMethod])}</span>
+      <span>${escapeHtml(paymentDetailLabel)}</span>
     </div>
 
     <div class="divider"></div>
@@ -255,7 +278,7 @@ export function buildThermalTicketHtml(params: {
       <span>${escapeHtml(formatCLP(sale.totalAmount))}</span>
     </div>
 
-    ${cashHtml ? `<div class="divider"></div>${cashHtml}` : ""}
+    ${paymentBreakdownHtml ? `<div class="divider"></div>${paymentBreakdownHtml}` : ""}
 
     <div class="notice-box">
       Comprobante interno - No válido como boleta SII

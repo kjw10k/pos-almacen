@@ -3,7 +3,8 @@ export const IVA_PERCENT = 19 as const;
 
 export const CHILEAN_BILLS = [1000, 2000, 5000, 10000, 20000] as const;
 
-export type PaymentMethod = "cash" | "debit" | "credit" | "transfer";
+export type PaymentMethod = "cash" | "card" | "mixed";
+export type CardType = "debit" | "credit";
 export type PricingMode = "margin" | "fixed_suggested";
 
 export const PRICING_MODE_LABELS: Record<PricingMode, string> = {
@@ -46,10 +47,79 @@ export function roundToTenCLP(amount: number): number {
 
 export const PAYMENT_METHOD_LABELS: Record<PaymentMethod, string> = {
   cash: "Efectivo",
+  card: "Tarjeta",
+  mixed: "Pago Mixto",
+};
+
+export const CARD_TYPE_LABELS: Record<CardType, string> = {
   debit: "Débito",
   credit: "Crédito",
-  transfer: "Transferencia",
 };
+
+/**
+ * Normaliza medios de pago legados (debit/credit/transfer) al nuevo esquema
+ * ('cash' | 'card' | 'mixed') + cardType ('debit' | 'credit' | null).
+ */
+export function normalizePaymentFields(sale: {
+  paymentMethod: string;
+  cardType?: CardType | null;
+  cashAmount?: number | null;
+  cardAmount?: number | null;
+  totalAmount: number;
+}): {
+  paymentMethod: PaymentMethod;
+  cardType: CardType | null;
+  cashAmount: number;
+  cardAmount: number;
+} {
+  const total = Math.max(0, Math.round(sale.totalAmount));
+  if (sale.paymentMethod === "cash") {
+    return {
+      paymentMethod: "cash",
+      cardType: null,
+      cashAmount: total,
+      cardAmount: 0,
+    };
+  }
+  if (sale.paymentMethod === "mixed") {
+    const cash = Math.max(0, Math.min(total, Math.round(sale.cashAmount ?? 0)));
+    const card =
+      typeof sale.cardAmount === "number" && sale.cardAmount >= 0
+        ? Math.round(sale.cardAmount)
+        : total - cash;
+    return {
+      paymentMethod: "mixed",
+      cardType: sale.cardType === "credit" ? "credit" : "debit",
+      cashAmount: cash,
+      cardAmount: card,
+    };
+  }
+  // 'card' o legados ('debit', 'credit', 'transfer')
+  const inferredCardType: CardType =
+    sale.cardType === "credit" || sale.paymentMethod === "credit"
+      ? "credit"
+      : "debit";
+  return {
+    paymentMethod: "card",
+    cardType: inferredCardType,
+    cashAmount: 0,
+    cardAmount: total,
+  };
+}
+
+export function formatPaymentMethodDetail(
+  paymentMethod: string,
+  cardType?: CardType | null
+): string {
+  if (paymentMethod === "cash") return "Efectivo";
+  if (paymentMethod === "mixed") {
+    const ct = cardType === "credit" ? "Crédito" : "Débito";
+    return `Mixto (Efectivo + ${ct})`;
+  }
+  const ct =
+    cardType === "credit" || paymentMethod === "credit" ? "Crédito" : "Débito";
+  return `Tarjeta (${ct})`;
+}
 
 const clpFormatter = new Intl.NumberFormat("es-CL", {
   style: "currency",

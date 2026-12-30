@@ -58,12 +58,8 @@ export const safeLogoUrlSchema = z
     }
   });
 
-export const paymentMethodSchema = z.enum([
-  "cash",
-  "debit",
-  "credit",
-  "transfer",
-]);
+export const paymentMethodSchema = z.enum(["cash", "card", "mixed"]);
+export const cardTypeSchema = z.enum(["debit", "credit"]);
 
 export const syncSaleItemSchema = z
   .object({
@@ -87,6 +83,9 @@ export const syncSalePayloadSchema = z
     clientSaleId: z.string().uuid(),
     soldAt: z.string().datetime({ offset: true }),
     paymentMethod: paymentMethodSchema,
+    cardType: cardTypeSchema.nullable().default(null),
+    cashAmount: z.number().int().min(0),
+    cardAmount: z.number().int().min(0),
     cashReceived: z.number().int().min(0).nullable(),
     changeGiven: z.number().int().min(0).nullable(),
     netAmount: z.number().int().min(0),
@@ -128,7 +127,29 @@ export const syncSalePayloadSchema = z
       });
     }
 
+    if (data.cashAmount + data.cardAmount !== data.totalAmount) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "cashAmount + cardAmount debe cuadrar exactamente con totalAmount",
+        path: ["cashAmount"],
+      });
+    }
+
     if (data.paymentMethod === "cash") {
+      if (data.cardType !== null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas en efectivo no deben incluir cardType",
+          path: ["cardType"],
+        });
+      }
+      if (data.cashAmount !== data.totalAmount || data.cardAmount !== 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas en efectivo deben asignar el 100% a cashAmount",
+          path: ["cashAmount"],
+        });
+      }
       if (data.cashReceived === null || data.cashReceived < data.totalAmount) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
@@ -142,12 +163,59 @@ export const syncSalePayloadSchema = z
           path: ["changeGiven"],
         });
       }
-    } else if (data.cashReceived !== null || data.changeGiven !== null) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: "Solo pagos en efectivo registran cashReceived y changeGiven",
-        path: ["paymentMethod"],
-      });
+    } else if (data.paymentMethod === "card") {
+      if (data.cardType === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Selecciona Débito o Crédito para pago con Tarjeta",
+          path: ["cardType"],
+        });
+      }
+      if (data.cardAmount !== data.totalAmount || data.cashAmount !== 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas con tarjeta deben asignar el 100% a cardAmount",
+          path: ["cardAmount"],
+        });
+      }
+      if (data.cashReceived !== null || data.changeGiven !== null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Ventas con tarjeta no registran cashReceived ni vuelto",
+          path: ["cashReceived"],
+        });
+      }
+    } else {
+      // paymentMethod === "mixed"
+      if (data.cardType === null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Selecciona Débito o Crédito para el saldo con Tarjeta",
+          path: ["cardType"],
+        });
+      }
+      if (data.cashAmount <= 0 || data.cashAmount >= data.totalAmount) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message:
+            "En Pago Mixto, el monto en efectivo debe ser mayor a $0 y menor al total",
+          path: ["cashAmount"],
+        });
+      }
+      if (data.cardAmount !== data.totalAmount - data.cashAmount) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "El saldo con tarjeta debe ser igual a total - efectivo",
+          path: ["cardAmount"],
+        });
+      }
+      if (data.cashReceived !== null || data.changeGiven !== null) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "Pago Mixto no registra vuelto en cashReceived",
+          path: ["cashReceived"],
+        });
+      }
     }
   });
 

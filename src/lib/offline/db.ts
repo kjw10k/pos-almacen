@@ -1,6 +1,7 @@
 import Dexie, { type EntityTable } from "dexie";
 import {
   breakdownGrossCLP,
+  type CardType,
   type PaymentMethod,
   type PricingMode,
 } from "@/lib/currency";
@@ -120,6 +121,9 @@ export interface LocalSaleOutbox {
   lastError: string | null;
   conflictItems: SaleConflictItem[] | null;
   paymentMethod: PaymentMethod;
+  cardType?: CardType | null;
+  cashAmount?: number;
+  cardAmount?: number;
   cashReceived: number | null;
   changeGiven: number | null;
   netAmount: number;
@@ -354,7 +358,9 @@ export interface CartCheckoutLine {
 export interface OfflineCheckoutParams {
   lines: CartCheckoutLine[];
   paymentMethod: PaymentMethod;
+  cardType?: CardType | null;
   cashReceived: number | null;
+  mixedCashAmount?: number | null;
 }
 
 /**
@@ -448,6 +454,9 @@ export async function checkoutSaleOffline(
 
       let cashReceived: number | null = null;
       let changeGiven: number | null = null;
+      let cardType: CardType | null = null;
+      let cashAmount = 0;
+      let cardAmount = 0;
 
       if (params.paymentMethod === "cash") {
         if (
@@ -461,6 +470,28 @@ export async function checkoutSaleOffline(
         }
         cashReceived = params.cashReceived;
         changeGiven = cashReceived - tax.totalAmount;
+        cashAmount = tax.totalAmount;
+        cardAmount = 0;
+        cardType = null;
+      } else if (params.paymentMethod === "card") {
+        cardType = params.cardType === "credit" ? "credit" : "debit";
+        cashAmount = 0;
+        cardAmount = tax.totalAmount;
+      } else {
+        // Pago Mixto: Efectivo + Tarjeta (Débito o Crédito)
+        const mixedCash = params.mixedCashAmount ?? 0;
+        if (
+          !Number.isInteger(mixedCash) ||
+          mixedCash <= 0 ||
+          mixedCash >= tax.totalAmount
+        ) {
+          throw new Error(
+            "En Pago Mixto, el monto en efectivo debe ser mayor a $0 y menor al total."
+          );
+        }
+        cardType = params.cardType === "credit" ? "credit" : "debit";
+        cashAmount = mixedCash;
+        cardAmount = tax.totalAmount - mixedCash;
       }
 
       // Descontar stock local y encolar venta de forma atómica en IndexedDB
@@ -477,6 +508,9 @@ export async function checkoutSaleOffline(
         lastError: null,
         conflictItems: null,
         paymentMethod: params.paymentMethod,
+        cardType,
+        cashAmount,
+        cardAmount,
         cashReceived,
         changeGiven,
         netAmount: tax.netAmount,

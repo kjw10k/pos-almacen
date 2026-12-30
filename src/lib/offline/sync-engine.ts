@@ -1,5 +1,6 @@
 "use client";
 
+import { normalizePaymentFields } from "@/lib/currency";
 import {
   clearActiveLocalStoreSession,
   posDb,
@@ -478,6 +479,7 @@ async function pushPendingSalesFIFO(): Promise<{
     });
 
     try {
+      const normPay = normalizePaymentFields(sale);
       const response = await fetch("/api/sync/sales", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -485,9 +487,14 @@ async function pushPendingSalesFIFO(): Promise<{
         body: JSON.stringify({
           clientSaleId: sale.clientSaleId,
           soldAt: sale.soldAt,
-          paymentMethod: sale.paymentMethod,
-          cashReceived: sale.cashReceived,
-          changeGiven: sale.changeGiven,
+          paymentMethod: normPay.paymentMethod,
+          cardType: normPay.cardType,
+          cashAmount: normPay.cashAmount,
+          cardAmount: normPay.cardAmount,
+          cashReceived:
+            normPay.paymentMethod === "cash" ? sale.cashReceived : null,
+          changeGiven:
+            normPay.paymentMethod === "cash" ? sale.changeGiven : null,
           netAmount: sale.netAmount,
           taxAmount: sale.taxAmount,
           totalAmount: sale.totalAmount,
