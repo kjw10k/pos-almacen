@@ -4,6 +4,7 @@ import {
   cancelMercadoPagoPointOrder,
   decryptMpAccessToken,
   MercadoPagoApiError,
+  type MercadoPagoOrderApiMode,
 } from "@/lib/mercadopago-point";
 
 export const dynamic = "force-dynamic";
@@ -11,33 +12,45 @@ export const dynamic = "force-dynamic";
 const ORDER_ID_REGEX = /^[A-Za-z0-9_-]{4,80}$/;
 
 /**
- * POST /api/mercadopago/orders/[id]/cancel
+ * POST /api/mercadopago/orders/[id]/cancel?mode=order|payment_intent
  * Cancela un cobro pendiente o ya desplegado en la pantalla de la máquina Point.
  */
 export async function POST(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
   if (!id || !ORDER_ID_REGEX.test(id)) {
     return NextResponse.json(
-      { error: "Identificador de orden inválido." },
+      { error: "Identificador de orden inválido.", code: "invalid_order_id" },
       { status: 400 }
     );
   }
+
+  const rawMode = request.nextUrl.searchParams.get("mode");
+  const apiMode: MercadoPagoOrderApiMode =
+    rawMode === "payment_intent" ? "payment_intent" : "order";
 
   try {
     const store = await getActiveStore();
     const accessToken = decryptMpAccessToken(store.mpAccessToken);
 
-    if (!accessToken) {
+    if (!accessToken || !store.mpTerminalId) {
       return NextResponse.json(
-        { error: "Mercado Pago no está configurado en esta tienda." },
+        {
+          error: "Mercado Pago no está configurado en esta tienda.",
+          code: "not_configured",
+        },
         { status: 400 }
       );
     }
 
-    const result = await cancelMercadoPagoPointOrder(accessToken, id);
+    const result = await cancelMercadoPagoPointOrder({
+      accessToken,
+      orderId: id,
+      terminalId: store.mpTerminalId,
+      apiMode,
+    });
 
     return NextResponse.json(
       { ok: true, status: result.status },
@@ -46,19 +59,33 @@ export async function POST(
   } catch (err) {
     if (err instanceof StoreAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
     if (err instanceof MercadoPagoApiError) {
       return NextResponse.json(
-        { error: err.message, code: err.mpCode },
-        { status: err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 502 }
+        {
+          error: err.message,
+          httpStatus: err.statusCode,
+          code: err.mpCode ?? `http_${err.statusCode}`,
+          rawDetail: err.rawDetail,
+        },
+        {
+          status:
+            err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 502,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
     console.error("[POST /api/mercadopago/orders/[id]/cancel] Error:", err);
     return NextResponse.json(
-      { error: "No fue posible cancelar la orden en la máquina Point." },
+      {
+        error: "No fue posible cancelar la orden en la máquina Point.",
+        code: "internal_error",
+      },
       { status: 500 }
     );
   }

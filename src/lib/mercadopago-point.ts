@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 
 const MP_API_BASE = "https://api.mercadopago.com";
-const MP_REQUEST_TIMEOUT_MS = 15_000;
+const MP_DEFAULT_TIMEOUT_MS = 12_000;
 const TOKEN_ENC_PREFIX = "enc:v1:";
 
 export type MercadoPagoOperatingMode = "PDV" | "STANDALONE";
+export type MercadoPagoOrderApiMode = "order" | "payment_intent";
 
 export interface MercadoPagoTerminalItem {
   id: string;
@@ -16,6 +17,7 @@ export interface MercadoPagoTerminalItem {
 
 export interface MercadoPagoPointOrderSnapshot {
   orderId: string;
+  apiMode: MercadoPagoOrderApiMode;
   status: string;
   statusDetail: string | null;
   externalReference: string | null;
@@ -25,12 +27,19 @@ export interface MercadoPagoPointOrderSnapshot {
 export class MercadoPagoApiError extends Error {
   public readonly statusCode: number;
   public readonly mpCode: string | null;
+  public readonly rawDetail: string | null;
 
-  constructor(message: string, statusCode = 502, mpCode: string | null = null) {
+  constructor(
+    message: string,
+    statusCode = 502,
+    mpCode: string | null = null,
+    rawDetail: string | null = null
+  ) {
     super(message);
     this.name = "MercadoPagoApiError";
     this.statusCode = statusCode;
     this.mpCode = mpCode;
+    this.rawDetail = rawDetail;
   }
 }
 
@@ -68,7 +77,9 @@ export function encryptMpAccessToken(plainToken: string): string {
 /**
  * Desencripta el Access Token almacenado en Neon solo dentro del servidor.
  */
-export function decryptMpAccessToken(storedValue: string | null | undefined): string | null {
+export function decryptMpAccessToken(
+  storedValue: string | null | undefined
+): string | null {
   if (!storedValue) return null;
   const trimmed = storedValue.trim();
   if (!trimmed) return null;
@@ -80,7 +91,9 @@ export function decryptMpAccessToken(storedValue: string | null | undefined): st
   const rest = trimmed.slice(TOKEN_ENC_PREFIX.length);
   const parts = rest.split(":");
   if (parts.length !== 3) {
-    throw new Error("Formato de token guardado inválido. Vuelve a ingresar tu Access Token.");
+    throw new Error(
+      "Formato de token guardado inválido. Vuelve a ingresar tu Access Token."
+    );
   }
 
   const [ivHex, tagHex, dataHex] = parts;
@@ -98,17 +111,44 @@ export function decryptMpAccessToken(storedValue: string | null | undefined): st
   return decrypted.toString("utf8").trim();
 }
 
-function parseMpErrorPayload(body: unknown): { code: string | null; message: string | null } {
+function parseMpErrorPayload(body: unknown): {
+  code: string | null;
+  message: string | null;
+  detail: string | null;
+} {
   if (!body || typeof body !== "object") {
-    return { code: null, message: null };
+    return { code: null, message: null, detail: null };
   }
   const obj = body as Record<string, unknown>;
+
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
     const first = obj.errors[0] as Record<string, unknown>;
     const code = typeof first.code === "string" ? first.code : null;
     const msg = typeof first.message === "string" ? first.message : null;
-    return { code, message: msg };
+    const detailsArr = Array.isArray(first.details)
+      ? first.details.filter((d): d is string => typeof d === "string")
+      : [];
+    const detail = [msg, ...detailsArr].filter(Boolean).join(" — ") || null;
+    return { code, message: msg, detail };
   }
+
+  if (Array.isArray(obj.cause) && obj.cause.length > 0) {
+    const first = obj.cause[0] as Record<string, unknown>;
+    const code =
+      first.code !== undefined && first.code !== null
+        ? String(first.code)
+        : typeof obj.error === "string"
+          ? obj.error
+          : null;
+    const desc =
+      typeof first.description === "string"
+        ? first.description
+        : typeof obj.message === "string"
+          ? obj.message
+          : null;
+    return { code, message: desc, detail: desc };
+  }
+
   const code =
     typeof obj.error === "string"
       ? obj.error
@@ -116,7 +156,7 @@ function parseMpErrorPayload(body: unknown): { code: string | null; message: str
         ? obj.code
         : null;
   const message = typeof obj.message === "string" ? obj.message : null;
-  return { code, message };
+  return { code, message, detail: message };
 }
 
 function mapMercadoPagoErrorToSpanish(
@@ -126,38 +166,59 @@ function mapMercadoPagoErrorToSpanish(
 ): string {
   const combined = `${code ?? ""} ${rawMessage ?? ""}`.toLowerCase();
 
-  if (status === 401 || status === 403 || combined.includes("unauthorized") || combined.includes("invalid_token")) {
-    return "Access Token de Mercado Pago inválido o sin permisos para Point. Verifica que sea un token de Producción válido.";
+  if (
+    status === 401 ||
+    status === 403 ||
+    combined.includes("unauthorized") ||
+    combined.includes("invalid_token")
+  ) {
+    return "Access Token de Mercado Pago inválido o sin permisos para Point. Verifica tus credenciales de Producción.";
   }
-  if (combined.includes("already_queued_order_on_terminal") || combined.includes("already has an order")) {
+  if (
+    combined.includes("already_queued_order_on_terminal") ||
+    combined.includes("already has an order") ||
+    combined.includes("queued") ||
+    status === 409
+  ) {
     return "La máquina Point ya tiene un cobro pendiente en pantalla. Cancélalo en la terminal e intenta nuevamente.";
   }
-  if (combined.includes("operating_mode") || combined.includes("not in pdv") || combined.includes("standalone")) {
+  if (
+    combined.includes("operating_mode") ||
+    combined.includes("not in pdv") ||
+    combined.includes("standalone")
+  ) {
     return "La máquina Point no está en modo PDV. Actívala en Configuración > Terminal Mercado Pago Point.";
   }
-  if (combined.includes("terminal") && (status === 404 || combined.includes("not_found") || combined.includes("invalid"))) {
-    return "No se encontró el terminal Point configurado en tu cuenta de Mercado Pago. Vuelve a buscar tus máquinas en Configuración.";
+  if (
+    combined.includes("terminal") &&
+    (status === 404 ||
+      combined.includes("not_found") ||
+      combined.includes("invalid"))
+  ) {
+    return "No se encontró la terminal Point configurada en tu cuenta de Mercado Pago.";
   }
   if (status === 429) {
     return "Mercado Pago limitó temporalmente las peticiones. Espera unos segundos e intenta nuevamente.";
   }
-  if (rawMessage && rawMessage.length <= 180) {
-    return `Mercado Pago respondió: ${rawMessage}`;
+  if (rawMessage && rawMessage.length <= 240) {
+    return `Mercado Pago (HTTP ${status}${code ? ` · ${code}` : ""}): ${rawMessage}`;
   }
-  return `No fue posible comunicarse con Mercado Pago (HTTP ${status}). Verifica la conexión y tus credenciales.`;
+  return `Error de Mercado Pago (HTTP ${status}${code ? ` · ${code}` : ""}). Verifica la conexión y la máquina Point.`;
 }
 
 async function mpFetchJson(
   path: string,
   options: {
-    method: "GET" | "POST" | "PATCH";
+    method: "GET" | "POST" | "PATCH" | "DELETE";
     accessToken: string;
     body?: Record<string, unknown>;
     extraHeaders?: Record<string, string>;
+    timeoutMs?: number;
   }
 ): Promise<{ status: number; data: unknown }> {
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), MP_REQUEST_TIMEOUT_MS);
+  const timeoutMs = options.timeoutMs ?? MP_DEFAULT_TIMEOUT_MS;
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const res = await fetch(`${MP_API_BASE}${path}`, {
@@ -179,16 +240,20 @@ async function mpFetchJson(
       try {
         data = JSON.parse(text);
       } catch {
-        data = { message: text.slice(0, 200) };
+        data = { message: text.slice(0, 240) };
       }
     }
 
     if (!res.ok) {
       const parsedErr = parseMpErrorPayload(data);
+      const rawDetail =
+        parsedErr.detail ??
+        (text ? text.slice(0, 260) : `HTTP ${res.status}`);
       throw new MercadoPagoApiError(
-        mapMercadoPagoErrorToSpanish(res.status, parsedErr.code, parsedErr.message),
+        mapMercadoPagoErrorToSpanish(res.status, parsedErr.code, rawDetail),
         res.status,
-        parsedErr.code
+        parsedErr.code,
+        rawDetail
       );
     }
 
@@ -197,18 +262,22 @@ async function mpFetchJson(
     if (err instanceof MercadoPagoApiError) throw err;
     const isAbort =
       err instanceof Error &&
-      (err.name === "AbortError" || err.message.toLowerCase().includes("aborted"));
+      (err.name === "AbortError" ||
+        err.message.toLowerCase().includes("aborted"));
     if (isAbort) {
       throw new MercadoPagoApiError(
-        "Tiempo de espera agotado al contactar a Mercado Pago. Verifica tu conexión a internet.",
+        `Tiempo de espera agotado (${Math.round(timeoutMs / 1000)} s) al contactar a Mercado Pago.`,
         504,
-        "timeout"
+        "timeout",
+        `Timeout tras ${timeoutMs}ms en ${options.method} ${path}`
       );
     }
+    const detail = err instanceof Error ? err.message : String(err);
     throw new MercadoPagoApiError(
       "Error de conexión con Mercado Pago. Verifica que tengas internet activo.",
       502,
-      "network_error"
+      "network_error",
+      detail
     );
   } finally {
     clearTimeout(timeoutId);
@@ -325,6 +394,7 @@ function extractOrderSnapshot(data: unknown): MercadoPagoPointOrderSnapshot {
 
   return {
     orderId,
+    apiMode: "order",
     status,
     statusDetail,
     externalReference,
@@ -332,9 +402,84 @@ function extractOrderSnapshot(data: unknown): MercadoPagoPointOrderSnapshot {
   };
 }
 
+function mapPaymentIntentStateToOrderStatus(state: string): string {
+  const upper = state.toUpperCase();
+  if (upper === "FINISHED") return "processed";
+  if (upper === "ON_TERMINAL" || upper === "PROCESSING") return "at_terminal";
+  if (upper === "OPEN") return "created";
+  if (upper === "CANCELED" || upper === "ABANDONED") return "canceled";
+  if (upper === "ERROR") return "failed";
+  return state.toLowerCase() || "created";
+}
+
+function extractPaymentIntentSnapshot(
+  data: unknown
+): MercadoPagoPointOrderSnapshot {
+  const obj = (data && typeof data === "object"
+    ? (data as Record<string, unknown>)
+    : {}) as Record<string, unknown>;
+
+  const orderId = typeof obj.id === "string" ? obj.id : "";
+  const rawState = typeof obj.state === "string" ? obj.state : "OPEN";
+  const status = mapPaymentIntentStateToOrderStatus(rawState);
+  const additional =
+    obj.additional_info && typeof obj.additional_info === "object"
+      ? (obj.additional_info as Record<string, unknown>)
+      : null;
+  const externalReference =
+    typeof additional?.external_reference === "string"
+      ? additional.external_reference
+      : null;
+
+  let resolvedCardType: "debit" | "credit" | null = null;
+  const paymentObj =
+    obj.payment && typeof obj.payment === "object"
+      ? (obj.payment as Record<string, unknown>)
+      : null;
+  const pType =
+    typeof paymentObj?.type === "string" ? paymentObj.type.toLowerCase() : "";
+  if (pType.includes("debit")) resolvedCardType = "debit";
+  else if (pType.includes("credit")) resolvedCardType = "credit";
+
+  return {
+    orderId,
+    apiMode: "payment_intent",
+    status,
+    statusDetail: rawState,
+    externalReference,
+    resolvedCardType,
+  };
+}
+
+function shouldFallbackFromOrdersError(err: MercadoPagoApiError): boolean {
+  // No hacer fallback si el Access Token es inválido o si ya existe una orden en cola en la terminal
+  if (err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 409) {
+    return false;
+  }
+  const combined = `${err.mpCode ?? ""} ${err.rawDetail ?? ""}`.toLowerCase();
+  if (
+    combined.includes("already_queued_order_on_terminal") ||
+    combined.includes("already has an order") ||
+    combined.includes("unauthorized") ||
+    combined.includes("invalid_token")
+  ) {
+    return false;
+  }
+  // Para errores de formato (400/422) o incompatibilidad de terminal/cuenta (404/400/500), probar fallback
+  return (
+    err.statusCode === 400 ||
+    err.statusCode === 404 ||
+    err.statusCode === 422 ||
+    err.statusCode === 500
+  );
+}
+
 /**
- * Crea una orden de cobro presencial en una máquina Point en modo PDV.
- * POST https://api.mercadopago.com/v1/orders
+ * Envía un cobro presencial a una máquina Mercado Pago Point Smart (ej. Newland N950 Chile):
+ * 1° Intenta API oficial POST /v1/orders con total_amount y amount con 2 decimales ("500.00").
+ * 2° Si devuelve 400 por formato decimal en CLP, reintenta POST /v1/orders con entero ("500").
+ * 3° Si v1/orders falla por formato o incompatibilidad con la terminal/cuenta, hace fallback automático
+ *    al endpoint clásico POST /point/integration-api/devices/{terminal_id}/payment-intents ({ amount: 500 }).
  */
 export async function createMercadoPagoPointOrder(params: {
   accessToken: string;
@@ -346,82 +491,230 @@ export async function createMercadoPagoPointOrder(params: {
 }): Promise<MercadoPagoPointOrderSnapshot> {
   const intAmount = Math.round(params.amountCLP);
   if (!Number.isInteger(intAmount) || intAmount <= 0) {
-    throw new MercadoPagoApiError("El monto a cobrar debe ser mayor a $0 CLP.", 400);
-  }
-
-  const { data } = await mpFetchJson("/v1/orders", {
-    method: "POST",
-    accessToken: params.accessToken,
-    extraHeaders: {
-      "X-Idempotency-Key": crypto.randomUUID(),
-    },
-    body: {
-      type: "point",
-      external_reference: params.externalReference,
-      expiration_time: "PT5M",
-      description: params.description.slice(0, 120),
-      transactions: {
-        payments: [
-          {
-            amount: String(intAmount),
-          },
-        ],
-      },
-      config: {
-        point: {
-          terminal_id: params.terminalId,
-          print_on_terminal: "no_ticket",
-        },
-        payment_method: {
-          default_type:
-            params.cardType === "credit" ? "credit_card" : "debit_card",
-        },
-      },
-    },
-  });
-
-  const snapshot = extractOrderSnapshot(data);
-  if (!snapshot.orderId) {
     throw new MercadoPagoApiError(
-      "Mercado Pago no devolvió un identificador de orden válido.",
-      502
+      "El monto a cobrar debe ser mayor a $0 CLP.",
+      400,
+      "invalid_amount"
     );
   }
 
-  return snapshot;
+  const decimalAmountStr = `${intAmount}.00`;
+  const integerAmountStr = String(intAmount);
+  const cleanDescription = params.description.slice(0, 120);
+
+  const attemptErrors: string[] = [];
+  let primaryError: MercadoPagoApiError | null = null;
+
+  // Intento 1: POST /v1/orders con formato decimal "500.00" (estándar Orders API)
+  try {
+    const { data } = await mpFetchJson("/v1/orders", {
+      method: "POST",
+      accessToken: params.accessToken,
+      timeoutMs: 6_500,
+      extraHeaders: {
+        "X-Idempotency-Key": crypto.randomUUID(),
+      },
+      body: {
+        type: "point",
+        external_reference: params.externalReference,
+        expiration_time: "PT5M",
+        total_amount: decimalAmountStr,
+        description: cleanDescription,
+        transactions: {
+          payments: [
+            {
+              amount: decimalAmountStr,
+            },
+          ],
+        },
+        config: {
+          point: {
+            terminal_id: params.terminalId,
+          },
+        },
+      },
+    });
+    const snapshot = extractOrderSnapshot(data);
+    if (snapshot.orderId) return snapshot;
+  } catch (err) {
+    if (err instanceof MercadoPagoApiError) {
+      primaryError = err;
+      attemptErrors.push(
+        `v1/orders (decimal): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
+      );
+      if (!shouldFallbackFromOrdersError(err)) {
+        throw err;
+      }
+    } else {
+      throw err;
+    }
+  }
+
+  // Intento 2: POST /v1/orders con formato entero CLP "500" (si rechazó decimales en MLC)
+  if (primaryError && (primaryError.statusCode === 400 || primaryError.statusCode === 422)) {
+    try {
+      const { data } = await mpFetchJson("/v1/orders", {
+        method: "POST",
+        accessToken: params.accessToken,
+        timeoutMs: 5_000,
+        extraHeaders: {
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: {
+          type: "point",
+          external_reference: `${params.externalReference}-i`,
+          expiration_time: "PT5M",
+          total_amount: integerAmountStr,
+          description: cleanDescription,
+          transactions: {
+            payments: [
+              {
+                amount: integerAmountStr,
+              },
+            ],
+          },
+          config: {
+            point: {
+              terminal_id: params.terminalId,
+            },
+          },
+        },
+      });
+      const snapshot = extractOrderSnapshot(data);
+      if (snapshot.orderId) return snapshot;
+    } catch (err) {
+      if (err instanceof MercadoPagoApiError) {
+        attemptErrors.push(
+          `v1/orders (entero): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
+        );
+        if (!shouldFallbackFromOrdersError(err)) {
+          throw err;
+        }
+      }
+    }
+  }
+
+  // Intento 3 (Fallback automático): Endpoint clásico Point Payment Intents
+  // POST https://api.mercadopago.com/point/integration-api/devices/{terminal_id}/payment-intents
+  try {
+    const { data } = await mpFetchJson(
+      `/point/integration-api/devices/${encodeURIComponent(params.terminalId)}/payment-intents`,
+      {
+        method: "POST",
+        accessToken: params.accessToken,
+        timeoutMs: 6_500,
+        extraHeaders: {
+          "X-Idempotency-Key": crypto.randomUUID(),
+        },
+        body: {
+          amount: intAmount,
+          description: cleanDescription,
+          payment: {
+            type: params.cardType === "credit" ? "credit_card" : "debit_card",
+            ...(params.cardType === "credit" ? { installments: 1 } : {}),
+          },
+          additional_info: {
+            external_reference: params.externalReference,
+            print_on_terminal: true,
+          },
+        },
+      }
+    );
+
+    const snapshot = extractPaymentIntentSnapshot(data);
+    if (snapshot.orderId) {
+      return snapshot;
+    }
+  } catch (fallbackErr) {
+    if (fallbackErr instanceof MercadoPagoApiError) {
+      attemptErrors.push(
+        `payment-intents: HTTP ${fallbackErr.statusCode} [${fallbackErr.mpCode ?? "error"}] ${fallbackErr.rawDetail ?? fallbackErr.message}`
+      );
+      const combinedDetail = attemptErrors.join(" | ");
+      throw new MercadoPagoApiError(
+        fallbackErr.message,
+        fallbackErr.statusCode,
+        fallbackErr.mpCode ?? primaryError?.mpCode ?? "point_error",
+        combinedDetail
+      );
+    }
+  }
+
+  if (primaryError) {
+    throw new MercadoPagoApiError(
+      primaryError.message,
+      primaryError.statusCode,
+      primaryError.mpCode,
+      attemptErrors.join(" | ")
+    );
+  }
+
+  throw new MercadoPagoApiError(
+    "Mercado Pago no devolvió un identificador de orden válido.",
+    502,
+    "invalid_response"
+  );
 }
 
 /**
- * Consulta el estado en vivo de una orden Point.
- * GET https://api.mercadopago.com/v1/orders/{order_id}
+ * Consulta el estado en vivo de una orden Point (Orders API o Payment Intents fallback).
  */
 export async function getMercadoPagoPointOrder(
   accessToken: string,
-  orderId: string
+  orderId: string,
+  apiMode: MercadoPagoOrderApiMode = "order"
 ): Promise<MercadoPagoPointOrderSnapshot> {
+  if (apiMode === "payment_intent") {
+    const { data } = await mpFetchJson(
+      `/point/integration-api/payment-intents/${encodeURIComponent(orderId)}`,
+      {
+        method: "GET",
+        accessToken,
+        timeoutMs: 8_000,
+      }
+    );
+    return extractPaymentIntentSnapshot(data);
+  }
+
   const { data } = await mpFetchJson(
     `/v1/orders/${encodeURIComponent(orderId)}`,
     {
       method: "GET",
       accessToken,
+      timeoutMs: 8_000,
     }
   );
   return extractOrderSnapshot(data);
 }
 
 /**
- * Cancela una orden activa en cola o ya enviada en pantalla del terminal Point.
- * POST https://api.mercadopago.com/v1/orders/{order_id}/cancel
+ * Cancela una orden activa en cola o desplegada en pantalla de la máquina Point
+ * (soporta tanto POST /v1/orders/{id}/cancel como DELETE /point/integration-api/devices/{terminal}/payment-intents/{id}).
  */
-export async function cancelMercadoPagoPointOrder(
-  accessToken: string,
-  orderId: string
-): Promise<{ status: string }> {
+export async function cancelMercadoPagoPointOrder(params: {
+  accessToken: string;
+  orderId: string;
+  terminalId: string;
+  apiMode?: MercadoPagoOrderApiMode;
+}): Promise<{ status: string }> {
+  if (params.apiMode === "payment_intent") {
+    await mpFetchJson(
+      `/point/integration-api/devices/${encodeURIComponent(params.terminalId)}/payment-intents/${encodeURIComponent(params.orderId)}`,
+      {
+        method: "DELETE",
+        accessToken: params.accessToken,
+        timeoutMs: 10_000,
+      }
+    );
+    return { status: "canceled" };
+  }
+
   const { data } = await mpFetchJson(
-    `/v1/orders/${encodeURIComponent(orderId)}/cancel`,
+    `/v1/orders/${encodeURIComponent(params.orderId)}/cancel`,
     {
       method: "POST",
-      accessToken,
+      accessToken: params.accessToken,
+      timeoutMs: 10_000,
       extraHeaders: {
         "X-Idempotency-Key": crypto.randomUUID(),
         "x-allow-cancelable-status": "at_terminal",

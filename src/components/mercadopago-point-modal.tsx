@@ -36,6 +36,16 @@ type ModalPhase =
   | "expired"
   | "error";
 
+type ApiMode = "order" | "payment_intent";
+
+interface ApiErrorDetails {
+  message: string;
+  httpStatus?: number | null;
+  code?: string | null;
+  rawDetail?: string | null;
+}
+
+const INITIAL_CREATE_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 2000;
 
 function getStatusHeadline(phase: ModalPhase, mpStatus: string): string {
@@ -45,7 +55,7 @@ function getStatusHeadline(phase: ModalPhase, mpStatus: string): string {
   if (phase === "canceled") return "Cobro cancelado en la máquina Point";
   if (phase === "failed") return "Pago rechazado en la máquina Point";
   if (phase === "expired") return "Tiempo agotado en la máquina Point";
-  if (phase === "error") return "No fue posible completar el cobro en Point";
+  if (phase === "error") return "No fue posible enviar el cobro a Point";
 
   if (mpStatus === "at_terminal") {
     return "Cobro en pantalla — acerca o inserta la tarjeta";
@@ -71,15 +81,22 @@ export function MercadoPagoPointModal({
   const [phase, setPhase] = useState<ModalPhase>("creating");
   const [mpStatus, setMpStatus] = useState<string>("created");
   const [orderId, setOrderId] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [apiMode, setApiMode] = useState<ApiMode>("order");
+  const [errorInfo, setErrorInfo] = useState<ApiErrorDetails | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
-  const startedForSessionRef = useRef(false);
   const processedFiredRef = useRef(false);
+  const createAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const onPaymentProcessedRef = useRef(onPaymentProcessed);
+  onPaymentProcessedRef.current = onPaymentProcessed;
 
-  const stopTimers = useCallback(() => {
+  const stopAllAsync = useCallback(() => {
+    if (createAbortRef.current) {
+      createAbortRef.current.abort();
+      createAbortRef.current = null;
+    }
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
@@ -91,18 +108,29 @@ export function MercadoPagoPointModal({
   }, []);
 
   const createOrder = useCallback(async () => {
-    stopTimers();
+    stopAllAsync();
     processedFiredRef.current = false;
     setPhase("creating");
     setMpStatus("created");
     setOrderId(null);
-    setErrorMsg(null);
+    setApiMode("order");
+    setErrorInfo(null);
     setElapsedSeconds(0);
+
+    const controller = new AbortController();
+    createAbortRef.current = controller;
+    let didTimeout = false;
+    const timeoutId = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, INITIAL_CREATE_TIMEOUT_MS);
 
     try {
       const res = await fetch("/api/mercadopago/orders", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        cache: "no-store",
         body: JSON.stringify({
           amountCLP,
           cardType,
@@ -113,49 +141,84 @@ export function MercadoPagoPointModal({
       const data = (await res.json().catch(() => null)) as
         | {
             orderId?: string;
+            apiMode?: ApiMode;
             status?: string;
             error?: string;
+            httpStatus?: number;
+            code?: string;
+            rawDetail?: string;
           }
         | null;
 
+      if (controller.signal.aborted && !didTimeout) return;
+
       if (!res.ok || !data?.orderId) {
         setPhase("error");
-        setErrorMsg(
-          data?.error ??
-            "No fue posible enviar el cobro a la máquina Mercado Pago Point."
-        );
+        setErrorInfo({
+          message:
+            data?.error ??
+            `Mercado Pago respondió con error HTTP ${res.status} al crear la orden.`,
+          httpStatus: data?.httpStatus ?? res.status,
+          code: data?.code ?? `http_${res.status}`,
+          rawDetail: data?.rawDetail ?? null,
+        });
         return;
       }
 
       setOrderId(data.orderId);
+      setApiMode(
+        data.apiMode === "payment_intent" ? "payment_intent" : "order"
+      );
       setMpStatus(data.status ?? "created");
       setPhase("waiting");
-    } catch {
+    } catch (err) {
+      if (controller.signal.aborted && !didTimeout) {
+        // Cancelación voluntaria por cierre o re-montaje limpio
+        return;
+      }
       setPhase("error");
-      setErrorMsg(
-        "Sin conexión con el servidor para contactar a Mercado Pago Point."
+      setErrorInfo(
+        didTimeout
+          ? {
+              message:
+                "Tiempo de espera agotado (15 s) al enviar el cobro a Mercado Pago Point. Verifica que la máquina tenga señal Wi-Fi/4G e intenta nuevamente.",
+              httpStatus: 504,
+              code: "client_timeout_15s",
+              rawDetail: null,
+            }
+          : {
+              message:
+                "No fue posible contactar al servidor para enviar el cobro a Mercado Pago Point.",
+              httpStatus: null,
+              code: "network_error",
+              rawDetail: err instanceof Error ? err.message : null,
+            }
       );
+    } finally {
+      clearTimeout(timeoutId);
+      if (createAbortRef.current === controller) {
+        createAbortRef.current = null;
+      }
     }
-  }, [amountCLP, cardType, storeName, stopTimers]);
+  }, [amountCLP, cardType, storeName, stopAllAsync]);
 
-  // Iniciar la orden automáticamente al abrir el modal (protegido contra doble montaje en dev)
+  const createOrderRef = useRef(createOrder);
+  createOrderRef.current = createOrder;
+
+  // Iniciar la orden automáticamente SOLO al abrir el modal (inmune a re-renders del padre)
   useEffect(() => {
     if (!open) {
-      startedForSessionRef.current = false;
       processedFiredRef.current = false;
-      stopTimers();
+      stopAllAsync();
       return;
     }
 
-    if (!startedForSessionRef.current) {
-      startedForSessionRef.current = true;
-      void createOrder();
-    }
+    void createOrderRef.current();
 
     return () => {
-      stopTimers();
+      stopAllAsync();
     };
-  }, [open, createOrder, stopTimers]);
+  }, [open, stopAllAsync]);
 
   // Cronómetro visual y polling cada 2 segundos mientras espera el pago en la terminal
   useEffect(() => {
@@ -172,39 +235,62 @@ export function MercadoPagoPointModal({
       if (cancelled || processedFiredRef.current) return;
       try {
         const res = await fetch(
-          `/api/mercadopago/orders/${encodeURIComponent(orderId)}`,
+          `/api/mercadopago/orders/${encodeURIComponent(orderId)}?mode=${encodeURIComponent(apiMode)}`,
           { cache: "no-store" }
         );
-        if (!res.ok || cancelled) return;
+        if (cancelled) return;
 
-        const data = (await res.json()) as {
-          status?: string;
-          statusDetail?: string | null;
-          resolvedCardType?: CardType | null;
-        };
+        const data = (await res.json().catch(() => null)) as
+          | {
+              status?: string;
+              statusDetail?: string | null;
+              resolvedCardType?: CardType | null;
+              error?: string;
+              httpStatus?: number;
+              code?: string;
+              rawDetail?: string;
+            }
+          | null;
 
-        const st = (data.status ?? "").toLowerCase();
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403 || res.status === 404) {
+            stopAllAsync();
+            setPhase("error");
+            setErrorInfo({
+              message:
+                data?.error ??
+                `Error consultando el estado en Mercado Pago (HTTP ${res.status}).`,
+              httpStatus: data?.httpStatus ?? res.status,
+              code: data?.code ?? `http_${res.status}`,
+              rawDetail: data?.rawDetail ?? null,
+            });
+          }
+          return;
+        }
+
+        const st = (data?.status ?? "").toLowerCase();
         setMpStatus(st);
 
         if (st === "processed") {
           if (processedFiredRef.current) return;
           processedFiredRef.current = true;
-          stopTimers();
+          stopAllAsync();
           setPhase("processed");
-          onPaymentProcessed(data.resolvedCardType ?? null);
+          onPaymentProcessedRef.current(data?.resolvedCardType ?? null);
         } else if (st === "canceled") {
-          stopTimers();
+          stopAllAsync();
           setPhase("canceled");
         } else if (st === "failed") {
-          stopTimers();
+          stopAllAsync();
           setPhase("failed");
-          setErrorMsg(
-            data.statusDetail
-              ? `Motivo: ${data.statusDetail}`
-              : "La tarjeta fue rechazada o la operación falló en la terminal."
-          );
+          setErrorInfo({
+            message:
+              "La tarjeta fue rechazada o la operación falló en la terminal.",
+            code: data?.statusDetail ?? "failed",
+            rawDetail: null,
+          });
         } else if (st === "expired") {
-          stopTimers();
+          stopAllAsync();
           setPhase("expired");
         }
       } catch {
@@ -218,53 +304,74 @@ export function MercadoPagoPointModal({
 
     return () => {
       cancelled = true;
-      stopTimers();
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      if (elapsedTimerRef.current) {
+        clearInterval(elapsedTimerRef.current);
+        elapsedTimerRef.current = null;
+      }
     };
-  }, [open, phase, orderId, onPaymentProcessed, stopTimers]);
+  }, [open, phase, orderId, apiMode, stopAllAsync]);
 
   async function handleCancelOnMachine() {
     if (!orderId) {
+      stopAllAsync();
       onClose();
       return;
     }
 
-    stopTimers();
+    stopAllAsync();
     setPhase("canceling");
-    setErrorMsg(null);
+    setErrorInfo(null);
 
     try {
       const res = await fetch(
-        `/api/mercadopago/orders/${encodeURIComponent(orderId)}/cancel`,
+        `/api/mercadopago/orders/${encodeURIComponent(orderId)}/cancel?mode=${encodeURIComponent(apiMode)}`,
         {
           method: "POST",
           cache: "no-store",
         }
       );
       const data = (await res.json().catch(() => null)) as
-        | { ok?: boolean; error?: string }
+        | {
+            ok?: boolean;
+            error?: string;
+            httpStatus?: number;
+            code?: string;
+            rawDetail?: string;
+          }
         | null;
 
       if (!res.ok || !data?.ok) {
         setPhase("error");
-        setErrorMsg(
-          data?.error ??
-            "No fue posible cancelar desde el PC. Presiona el botón rojo en la máquina Point."
-        );
+        setErrorInfo({
+          message:
+            data?.error ??
+            "No fue posible cancelar desde el PC. Presiona el botón rojo en la máquina Point.",
+          httpStatus: data?.httpStatus ?? res.status,
+          code: data?.code ?? `http_${res.status}`,
+          rawDetail: data?.rawDetail ?? null,
+        });
         return;
       }
 
       setPhase("canceled");
     } catch {
       setPhase("error");
-      setErrorMsg(
-        "Error de red al cancelar. Presiona el botón rojo en la máquina Point."
-      );
+      setErrorInfo({
+        message:
+          "Error de red al cancelar. Presiona el botón rojo en la máquina Point.",
+        code: "network_error",
+      });
     }
   }
 
   if (!open) return null;
 
-  const isBusyWaiting = phase === "creating" || phase === "waiting" || phase === "canceling";
+  const isBusyWaiting =
+    phase === "creating" || phase === "waiting" || phase === "canceling";
   const isTerminalFailure =
     phase === "canceled" ||
     phase === "failed" ||
@@ -335,9 +442,15 @@ export function MercadoPagoPointModal({
             <h3 className="text-xl font-black text-slate-950">
               {getStatusHeadline(phase, mpStatus)}
             </h3>
+            {phase === "creating" && (
+              <p className="mt-1 text-xs font-semibold text-slate-500">
+                Conectando con Mercado Pago (máx. 15 s)...
+              </p>
+            )}
             {phase === "waiting" && (
               <p className="mt-1 text-xs font-semibold text-slate-500">
-                Consultando estado automáticamente cada 2 s · {elapsedSeconds}s
+                Consultando estado cada 2 s · {elapsedSeconds}s ·{" "}
+                {apiMode === "payment_intent" ? "Point API" : "Orders API"}
               </p>
             )}
           </div>
@@ -364,13 +477,44 @@ export function MercadoPagoPointModal({
             )}
           </div>
 
-          {errorMsg && (
-            <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-800">
-              {errorMsg}
+          {/* Detalle exacto del error real de Mercado Pago */}
+          {errorInfo && (
+            <div
+              role="alert"
+              className="space-y-1.5 rounded-xl border-2 border-red-200 bg-red-50 px-3.5 py-3 text-left text-xs text-red-900"
+            >
+              <div className="font-extrabold">{errorInfo.message}</div>
+              {(errorInfo.httpStatus || errorInfo.code) && (
+                <div className="font-mono text-[11px] font-bold text-red-700">
+                  {errorInfo.httpStatus ? `HTTP ${errorInfo.httpStatus}` : ""}
+                  {errorInfo.httpStatus && errorInfo.code ? " · " : ""}
+                  {errorInfo.code ? `Código: ${errorInfo.code}` : ""}
+                </div>
+              )}
+              {errorInfo.rawDetail &&
+                errorInfo.rawDetail !== errorInfo.message && (
+                  <div className="max-h-24 overflow-y-auto rounded-lg bg-white/80 p-2 font-mono text-[10px] leading-snug break-words text-red-950">
+                    {errorInfo.rawDetail}
+                  </div>
+                )}
             </div>
           )}
 
-          {/* Acciones según fase */}
+          {/* Cancelar durante envío inicial si el cajero no quiere esperar */}
+          {phase === "creating" && (
+            <button
+              type="button"
+              onClick={() => {
+                stopAllAsync();
+                onClose();
+              }}
+              className="w-full cursor-pointer py-1.5 text-xs font-bold text-slate-500 hover:text-slate-800"
+            >
+              Cancelar envío
+            </button>
+          )}
+
+          {/* Acciones mientras espera pago en terminal */}
           {phase === "waiting" && (
             <div className="space-y-2 pt-1">
               <button
@@ -388,6 +532,7 @@ export function MercadoPagoPointModal({
             </div>
           )}
 
+          {/* Acciones ante error, rechazo, timeout o cancelación */}
           {isTerminalFailure && (
             <div className="space-y-2 pt-1">
               <button

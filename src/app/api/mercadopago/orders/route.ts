@@ -27,7 +27,8 @@ const createOrderSchema = z.object({
 
 /**
  * POST /api/mercadopago/orders
- * Envía un cobro directo a la máquina Mercado Pago Point Smart de la tienda activa.
+ * Envía un cobro directo a la máquina Mercado Pago Point Smart de la tienda activa
+ * (con soporte v1/orders y fallback automático a payment-intents).
  */
 export async function POST(request: NextRequest) {
   let rawBody: unknown;
@@ -44,6 +45,7 @@ export async function POST(request: NextRequest) {
         error:
           parsed.error.issues[0]?.message ??
           "Monto o tipo de tarjeta inválido para Mercado Pago Point.",
+        code: "validation_error",
       },
       { status: 400 }
     );
@@ -58,6 +60,7 @@ export async function POST(request: NextRequest) {
         {
           error:
             "Esta tienda no tiene un terminal Mercado Pago Point configurado. Configúralo en /configuracion.",
+          code: "terminal_not_configured",
         },
         { status: 400 }
       );
@@ -68,6 +71,7 @@ export async function POST(request: NextRequest) {
         {
           error:
             "Tu terminal Point está en modo STANDALONE. Activa el Modo PDV en /configuracion para enviar cobros desde Caja.",
+          code: "terminal_standalone",
         },
         { status: 400 }
       );
@@ -89,6 +93,7 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(
       {
         orderId: order.orderId,
+        apiMode: order.apiMode,
         status: order.status,
         statusDetail: order.statusDetail,
         externalReference: order.externalReference ?? externalReference,
@@ -100,20 +105,39 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     if (err instanceof StoreAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
     if (err instanceof MercadoPagoApiError) {
+      console.error("[POST /api/mercadopago/orders] MP Error:", {
+        statusCode: err.statusCode,
+        mpCode: err.mpCode,
+        rawDetail: err.rawDetail,
+      });
       return NextResponse.json(
-        { error: err.message, code: err.mpCode },
-        { status: err.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 502 }
+        {
+          error: err.message,
+          httpStatus: err.statusCode,
+          code: err.mpCode ?? `http_${err.statusCode}`,
+          rawDetail: err.rawDetail,
+        },
+        {
+          status:
+            err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 502,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
     console.error("[POST /api/mercadopago/orders] Error:", err);
     return NextResponse.json(
-      { error: "No fue posible enviar el cobro a Mercado Pago Point." },
-      { status: 500 }
+      {
+        error: "No fue posible enviar el cobro a Mercado Pago Point.",
+        code: "internal_error",
+      },
+      { status: 500, headers: { "Cache-Control": "no-store" } }
     );
   }
 }
