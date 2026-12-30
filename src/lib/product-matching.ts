@@ -120,3 +120,34 @@ export function computeTokenSimilarity(nameA: string, nameB: string): number {
   const union = tokensA.size + tokensB.size - intersection;
   return union > 0 ? intersection / union : 0;
 }
+
+/**
+ * Similitud rápida por trigramas en memoria (equivalente a pg_trgm similarity)
+ * para cruzar miles de filas del CSV contra el catálogo local en milisegundos.
+ */
+export function computeTrigramSimilarity(nameA: string, nameB: string): number {
+  const a = normalizeForMatch(nameA);
+  const b = normalizeForMatch(nameB);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  const toTrigrams = (str: string): Set<string> => {
+    const padded = `  ${str} `;
+    const set = new Set<string>();
+    for (let i = 0; i <= padded.length - 3; i += 1) {
+      set.add(padded.slice(i, i + 3));
+    }
+    return set;
+  };
+
+  const setA = toTrigrams(a);
+  const setB = toTrigrams(b);
+  if (setA.size === 0 || setB.size === 0) return 0;
+
+  let common = 0;
+  for (const tri of setA) {
+    if (setB.has(tri)) common += 1;
+  }
+  const union = setA.size + setB.size - common;
+  return union > 0 ? common / union : 0;
+}

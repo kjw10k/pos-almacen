@@ -500,7 +500,7 @@ export const importCatalogProductsSchema = z.object({
   rows: z
     .array(importCatalogProductRowSchema)
     .min(1, "Debes seleccionar al menos 1 producto para importar.")
-    .max(1000, "Máximo 1.000 productos por importación."),
+    .max(5000, "Máximo 5.000 productos por importación."),
 });
 
 export type ImportCatalogProductsInput = z.infer<
@@ -523,7 +523,7 @@ export const bulkRenameProductsSchema = z.object({
       })
     )
     .min(1, "Selecciona al menos 1 producto para renombrar.")
-    .max(1000, "Máximo 1.000 productos por lote."),
+    .max(5000, "Máximo 5.000 productos por lote."),
 });
 
 export type BulkRenameProductsInput = z.infer<typeof bulkRenameProductsSchema>;
@@ -583,7 +583,7 @@ export const deleteProductsSchema = z.object({
   productIds: z
     .array(z.number().int().positive())
     .min(1, "Debes seleccionar al menos 1 producto para eliminar.")
-    .max(1000, "Máximo 1.000 productos por operación."),
+    .max(5000, "Máximo 5.000 productos por operación."),
 });
 
 export type DeleteProductsInput = z.infer<typeof deleteProductsSchema>;
@@ -611,7 +611,7 @@ export const bulkUpdateQuickPricesSchema = z.object({
       })
     )
     .min(1, "Modifica al menos 1 precio para guardar.")
-    .max(500, "Máximo 500 productos por actualización rápida."),
+    .max(5000, "Máximo 5.000 productos por actualización rápida."),
 });
 
 export type BulkUpdateQuickPricesInput = z.infer<

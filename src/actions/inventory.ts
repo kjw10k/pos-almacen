@@ -517,9 +517,9 @@ export async function bulkUpdatePricesAction(
 }
 
 /**
- * Importa productos desde Excel/CSV (ej. exportación de eleventa) en una única
- * transacción atómica en Neon Postgres, registrando movimientos Kardex cuando
- * se ingresa stock inicial o se suma stock a existentes.
+ * Importa hasta 5.000 productos desde Excel/CSV (eleventa) usando BULK UPSERT SQL
+ * en lotes de 250 filas dentro de una única transacción atómica ACID en Neon Postgres
+ * (INSERT ... ON CONFLICT DO UPDATE + UPDATE ... FROM VALUES + bulk INSERT stock_movements).
  */
 export async function importCatalogProductsAction(
   input: ImportCatalogProductsInput
@@ -543,6 +543,7 @@ export async function importCatalogProductsAction(
   try {
     const store = await getActiveStore();
     const { duplicatePolicy, rows } = parsed.data;
+    const SQL_CHUNK_SIZE = 250;
 
     // Deduplicar filas dentro del mismo archivo por código de barras (última gana)
     const seenBarcodesInFile = new Map<string, number>();
@@ -590,20 +591,22 @@ export async function importCatalogProductsAction(
       let updatedCount = 0;
       let skippedCount = 0;
 
-      // Separar actualizaciones existentes para ordenar por product_id ASC (previene deadlocks)
-      const updatesToApply: Array<{
-        productId: number;
-        existingBarcode: string | null;
-        row: (typeof dedupedRows)[number];
-      }> = [];
+      const updatesByProductId = new Map<
+        number,
+        {
+          productId: number;
+          existingBarcode: string | null;
+          row: (typeof dedupedRows)[number];
+        }
+      >();
+      const newWithBarcode: Array<(typeof dedupedRows)[number]> = [];
+      const newWithoutBarcode: Array<(typeof dedupedRows)[number]> = [];
 
       for (const row of dedupedRows) {
-        // Prioridad 1: producto cruzado por ID (pg_trgm / barcode en prepare-import)
         const matchedById =
           row.action === "update_existing" && row.matchedProductId
             ? existingById.get(row.matchedProductId)
             : undefined;
-        // Prioridad 2: código de barras exacto existente
         const matchedByBarcode = row.barcode
           ? existingByBarcode.get(row.barcode.trim())
           : undefined;
@@ -614,15 +617,37 @@ export async function importCatalogProductsAction(
             skippedCount += 1;
             continue;
           }
-          updatesToApply.push({
+          updatesByProductId.set(existing.id, {
             productId: existing.id,
             existingBarcode: existing.barcode,
             row,
           });
+        } else if (row.barcode) {
+          newWithBarcode.push(row);
         } else {
-          const [inserted] = await tx
-            .insert(products)
-            .values({
+          newWithoutBarcode.push(row);
+        }
+      }
+
+      const movementsToInsert: Array<{
+        storeId: string;
+        productId: number;
+        movementType: "initial" | "manual_entry";
+        quantityDelta: number;
+        stockAfter: number;
+        unitCostNet: number;
+        referenceType: string;
+        referenceId: number;
+        note: string;
+      }> = [];
+
+      // 1. BULK UPSERT (INSERT ... ON CONFLICT (store_id, barcode) DO UPDATE) en lotes de 250
+      for (let i = 0; i < newWithBarcode.length; i += SQL_CHUNK_SIZE) {
+        const chunk = newWithBarcode.slice(i, i + SQL_CHUNK_SIZE);
+        const insertedChunk = await tx
+          .insert(products)
+          .values(
+            chunk.map((row) => ({
               storeId: store.id,
               barcode: row.barcode,
               name: row.name,
@@ -637,26 +662,45 @@ export async function importCatalogProductsAction(
               unlimitedStock: row.unlimitedStock,
               isBulk: row.isBulk,
               isActive: true,
-            })
-            .returning({
-              id: products.id,
-              stock: products.stock,
-              costNet: products.costNet,
-              barcode: products.barcode,
+            }))
+          )
+          .onConflictDoUpdate({
+            target: [products.storeId, products.barcode],
+            set: {
+              name: sql`excluded.name`,
+              department: sql`COALESCE(excluded.department, ${products.department})`,
+              familyGroup: sql`COALESCE(excluded.family_group, ${products.familyGroup})`,
+              costNet: sql`excluded.cost_net`,
+              salePriceGross: sql`excluded.sale_price_gross`,
+              unlimitedStock: sql`excluded.unlimited_stock`,
+              isBulk: sql`excluded.is_bulk`,
+              minStock: sql`CASE WHEN excluded.unlimited_stock THEN 0 ELSE ${products.minStock} END`,
+              isActive: true,
+              stock:
+                duplicatePolicy === "update_add_stock"
+                  ? sql`CASE WHEN excluded.unlimited_stock THEN 0 ELSE ${products.stock} + excluded.stock END`
+                  : sql`${products.stock}`,
+              updatedAt: sql`now()`,
+            },
+          })
+          .returning({
+            id: products.id,
+            stock: products.stock,
+            costNet: products.costNet,
+            barcode: products.barcode,
+            unlimitedStock: products.unlimitedStock,
+          });
+
+        for (const inserted of insertedChunk) {
+          if (inserted.barcode) {
+            existingByBarcode.set(inserted.barcode.trim(), {
+              id: inserted.id,
+              stock: inserted.stock,
+              barcode: inserted.barcode,
             });
-
-          const newEntry = {
-            id: inserted.id,
-            stock: inserted.stock,
-            barcode: inserted.barcode,
-          };
-          existingById.set(inserted.id, newEntry);
-          if (row.barcode) {
-            existingByBarcode.set(row.barcode.trim(), newEntry);
           }
-
-          if (inserted.stock > 0) {
-            await tx.insert(stockMovements).values({
+          if (!inserted.unlimitedStock && inserted.stock > 0) {
+            movementsToInsert.push({
               storeId: store.id,
               productId: inserted.id,
               movementType: "initial",
@@ -665,72 +709,157 @@ export async function importCatalogProductsAction(
               unitCostNet: inserted.costNet,
               referenceType: "excel_import",
               referenceId: inserted.id,
-              note: "Importación inicial Excel / CSV",
+              note: "Importación masiva Excel / CSV",
             });
           }
-
-          createdCount += 1;
         }
+        createdCount += insertedChunk.length;
       }
 
-      updatesToApply.sort((a, b) => a.productId - b.productId);
-
-      for (const { productId, existingBarcode, row } of updatesToApply) {
-        const addStock =
-          !row.unlimitedStock &&
-          duplicatePolicy === "update_add_stock" &&
-          row.stock > 0
-            ? row.stock
-            : 0;
-        // Conservar el código de barras real existente; solo asignar si no tenía
-        const shouldAssignBarcode =
-          !existingBarcode &&
-          row.barcode !== null &&
-          !existingByBarcode.has(row.barcode.trim());
-
-        const [updated] = await tx
-          .update(products)
-          .set({
-            name: row.name,
-            ...(row.department !== null
-              ? { department: row.department }
-              : {}),
-            ...(row.familyGroup !== null
-              ? { familyGroup: row.familyGroup }
-              : {}),
-            ...(shouldAssignBarcode ? { barcode: row.barcode } : {}),
-            costNet: row.costNet,
-            salePriceGross: row.salePriceGross,
-            unlimitedStock: row.unlimitedStock,
-            isBulk: row.isBulk,
-            ...(row.unlimitedStock ? { minStock: 0 } : {}),
-            isActive: true,
-            ...(addStock > 0
-              ? { stock: sql`${products.stock} + ${addStock}` }
-              : {}),
-            updatedAt: sql`now()`,
-          })
-          .where(and(eq(products.id, productId), eq(products.storeId, store.id)))
+      // 2. BULK INSERT para productos nuevos sin código de barras (granel / perecibles) en lotes de 250
+      for (let i = 0; i < newWithoutBarcode.length; i += SQL_CHUNK_SIZE) {
+        const chunk = newWithoutBarcode.slice(i, i + SQL_CHUNK_SIZE);
+        const insertedChunk = await tx
+          .insert(products)
+          .values(
+            chunk.map((row) => ({
+              storeId: store.id,
+              barcode: null,
+              name: row.name,
+              department: row.department,
+              familyGroup: row.familyGroup,
+              costNet: row.costNet,
+              salePriceGross: row.salePriceGross,
+              pricingMode: row.pricingMode,
+              targetMarginPercent: row.targetMarginPercent,
+              stock: row.unlimitedStock ? 0 : row.stock,
+              minStock: row.unlimitedStock ? 0 : row.minStock,
+              unlimitedStock: row.unlimitedStock,
+              isBulk: row.isBulk,
+              isActive: true,
+            }))
+          )
           .returning({
             id: products.id,
             stock: products.stock,
+            costNet: products.costNet,
+            unlimitedStock: products.unlimitedStock,
           });
 
-        if (updated && addStock > 0) {
-          await tx.insert(stockMovements).values({
-            storeId: store.id,
-            productId: updated.id,
-            movementType: "manual_entry",
-            quantityDelta: addStock,
-            stockAfter: updated.stock,
-            unitCostNet: row.costNet,
-            referenceType: "excel_import",
-            referenceId: updated.id,
-            note: "Stock sumado desde importación Excel / CSV (producto existente)",
-          });
+        for (const inserted of insertedChunk) {
+          if (!inserted.unlimitedStock && inserted.stock > 0) {
+            movementsToInsert.push({
+              storeId: store.id,
+              productId: inserted.id,
+              movementType: "initial",
+              quantityDelta: inserted.stock,
+              stockAfter: inserted.stock,
+              unitCostNet: inserted.costNet,
+              referenceType: "excel_import",
+              referenceId: inserted.id,
+              note: "Importación masiva Excel / CSV",
+            });
+          }
         }
+        createdCount += insertedChunk.length;
+      }
 
-        updatedCount += 1;
+      // 3. BULK UPDATE para productos existentes cruzados (ordenados por product_id ASC para evitar deadlocks)
+      const updatesToApply = Array.from(updatesByProductId.values()).sort(
+        (a, b) => a.productId - b.productId
+      );
+
+      for (let i = 0; i < updatesToApply.length; i += SQL_CHUNK_SIZE) {
+        const chunk = updatesToApply.slice(i, i + SQL_CHUNK_SIZE);
+        const valueTuples = chunk.map(({ productId, existingBarcode, row }) => {
+          const addStock =
+            !row.unlimitedStock &&
+            duplicatePolicy === "update_add_stock" &&
+            row.stock > 0
+              ? row.stock
+              : 0;
+          const canAssignBarcode =
+            !existingBarcode &&
+            row.barcode !== null &&
+            !existingByBarcode.has(row.barcode.trim());
+          const nextBarcode = canAssignBarcode ? row.barcode : null;
+          if (canAssignBarcode && nextBarcode) {
+            existingByBarcode.set(nextBarcode.trim(), {
+              id: productId,
+              stock: addStock,
+              barcode: nextBarcode,
+            });
+          }
+
+          return sql`(${productId}::bigint, ${row.name}::text, ${row.department}::text, ${row.familyGroup}::text, ${nextBarcode}::text, ${row.costNet}::int, ${row.salePriceGross}::int, ${row.unlimitedStock}::boolean, ${row.isBulk}::boolean, ${addStock}::int)`;
+        });
+
+        const updatedRes = await tx.execute<{
+          id: string | number;
+          stock: number;
+          cost_net: number;
+          add_stock: number;
+        }>(sql`
+          UPDATE products AS p
+          SET
+            name = v.name,
+            department = COALESCE(v.department, p.department),
+            family_group = COALESCE(v.family_group, p.family_group),
+            barcode = COALESCE(p.barcode, v.new_barcode),
+            cost_net = v.cost_net,
+            sale_price_gross = v.sale_price_gross,
+            unlimited_stock = v.unlimited_stock,
+            is_bulk = v.is_bulk,
+            min_stock = CASE WHEN v.unlimited_stock THEN 0 ELSE p.min_stock END,
+            is_active = true,
+            stock = CASE
+              WHEN v.unlimited_stock THEN 0
+              WHEN v.add_stock > 0 THEN p.stock + v.add_stock
+              ELSE p.stock
+            END,
+            updated_at = now()
+          FROM (VALUES ${sql.join(valueTuples, sql`, `)}) AS v(
+            id,
+            name,
+            department,
+            family_group,
+            new_barcode,
+            cost_net,
+            sale_price_gross,
+            unlimited_stock,
+            is_bulk,
+            add_stock
+          )
+          WHERE p.id = v.id
+            AND p.store_id = ${store.id}::uuid
+          RETURNING p.id, p.stock, p.cost_net, v.add_stock
+        `);
+
+        for (const row of updatedRes.rows) {
+          const addStock = Number(row.add_stock);
+          if (addStock > 0) {
+            const pid = Number(row.id);
+            movementsToInsert.push({
+              storeId: store.id,
+              productId: pid,
+              movementType: "manual_entry",
+              quantityDelta: addStock,
+              stockAfter: Number(row.stock),
+              unitCostNet: Number(row.cost_net),
+              referenceType: "excel_import",
+              referenceId: pid,
+              note: "Stock sumado desde importación masiva Excel / CSV",
+            });
+          }
+        }
+        updatedCount += updatedRes.rows.length;
+      }
+
+      // 4. BULK INSERT de movimientos Kardex en lotes de 250
+      for (let i = 0; i < movementsToInsert.length; i += SQL_CHUNK_SIZE) {
+        await tx
+          .insert(stockMovements)
+          .values(movementsToInsert.slice(i, i + SQL_CHUNK_SIZE));
       }
 
       return { createdCount, updatedCount, skippedCount };

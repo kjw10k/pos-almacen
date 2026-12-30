@@ -42,6 +42,11 @@ import {
 } from "@/lib/family-pricing";
 import type { LocalProduct } from "@/lib/offline/db";
 import { pullCatalogDelta } from "@/lib/offline/sync-engine";
+import {
+  areVariantsCompatible,
+  computeTokenSimilarity,
+  computeTrigramSimilarity,
+} from "@/lib/product-matching";
 
 interface ImportCatalogModalProps {
   open: boolean;
@@ -96,7 +101,21 @@ interface FamilyPreviewItem {
   catalogProductId?: number;
 }
 
-const PREPARE_BATCH_SIZE = 35;
+const MAX_IMPORT_ROWS = 5000;
+const AI_BATCH_SIZE = 80;
+const AI_CONCURRENCY = 4;
+const REVIEW_PAGE_STEP = 200;
+
+function tokenizeForIndex(value: string): string[] {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(" ")
+    .filter((t) => t.length >= 2);
+}
 
 function normalizeHeader(value: string): string {
   return value
@@ -236,15 +255,19 @@ export function ImportCatalogModal({
   });
   const [costsIncludeIva, setCostsIncludeIva] = useState(false);
 
-  // Progreso obligatorio de IA + Cruce contra Neon
+  // Progreso obligatorio de IA en paralelo (4 workers x lotes de 80) + Cruce instantáneo en cliente
   const [analysisProgress, setAnalysisProgress] = useState({
     done: 0,
     total: 0,
-    modelUsed: "gemini-4-hydrogen",
+    batchesDone: 0,
+    batchesTotal: 0,
+    modelUsed: "gemini-3.1-flash-lite",
   });
 
-  // Revisión
+  // Revisión (con paginación y filtro para 1.600-5.000 filas fluidas)
   const [rows, setRows] = useState<ParsedImportRow[]>([]);
+  const [reviewSearch, setReviewSearch] = useState("");
+  const [reviewVisibleLimit, setReviewVisibleLimit] = useState(REVIEW_PAGE_STEP);
   const [cleanupStats, setCleanupStats] = useState<{
     discardedJunkCount: number;
     discardedJunkSamples: string[];
@@ -288,8 +311,16 @@ export function ImportCatalogModal({
       stock: "",
     });
     setCostsIncludeIva(false);
-    setAnalysisProgress({ done: 0, total: 0, modelUsed: "gemini-4-hydrogen" });
+    setAnalysisProgress({
+      done: 0,
+      total: 0,
+      batchesDone: 0,
+      batchesTotal: 0,
+      modelUsed: "gemini-3.1-flash-lite",
+    });
     setRows([]);
+    setReviewSearch("");
+    setReviewVisibleLimit(REVIEW_PAGE_STEP);
     setCleanupStats({
       discardedJunkCount: 0,
       discardedJunkSamples: [],
@@ -343,7 +374,7 @@ export function ImportCatalogModal({
 
       setFileName(file.name);
       setHeaders(detectedHeaders);
-      setRawRecords(jsonRows.slice(0, 1000));
+      setRawRecords(jsonRows.slice(0, MAX_IMPORT_ROWS));
       setMapping(autoDetectMapping(detectedHeaders));
       setStep("map");
     } catch (err) {
@@ -433,94 +464,211 @@ export function ImportCatalogModal({
       return;
     }
 
+    const chunks: Array<{
+      items: Array<{ idx: number; rawName: string }>;
+    }> = [];
+    for (let start = 0; start < baseRows.length; start += AI_BATCH_SIZE) {
+      const slice = baseRows.slice(start, start + AI_BATCH_SIZE);
+      chunks.push({
+        items: slice.map((r, offset) => ({
+          idx: start + offset,
+          rawName: r.originalName,
+        })),
+      });
+    }
+
     setStep("analyzing");
     setAnalysisProgress({
       done: 0,
       total: baseRows.length,
-      modelUsed: "gemini-4-hydrogen",
+      batchesDone: 0,
+      batchesTotal: chunks.length,
+      modelUsed: "gemini-3.1-flash-lite",
     });
 
     try {
-      const preparedByRowId = new Map<string, PreparedImportMatchResult>();
-      let lastModelUsed = "gemini-4-hydrogen";
+      const aiByIdx = new Map<
+        number,
+        { cleanName: string; familyGroup: string | null }
+      >();
+      let lastModelUsed = "gemini-3.1-flash-lite";
+      let nextChunkCursor = 0;
+      let doneItemsCount = 0;
+      let doneBatchesCount = 0;
 
-      for (let start = 0; start < baseRows.length; start += PREPARE_BATCH_SIZE) {
-        const chunk = baseRows.slice(start, start + PREPARE_BATCH_SIZE);
-        const res = await fetch("/api/products/prepare-import", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            items: chunk.map((r) => ({
-              rowId: r.rowId,
-              barcode: r.barcode,
-              rawName: r.originalName,
-            })),
-          }),
-        });
+      // Pool de 4 workers en paralelo enviando lotes de 80 ítems con payload mínimo [{ idx, rawName }]
+      async function runBatchWorker() {
+        while (true) {
+          const chunkIndex = nextChunkCursor;
+          nextChunkCursor += 1;
+          if (chunkIndex >= chunks.length) break;
 
-        const data = (await res.json().catch(() => null)) as
-          | {
-              results: PreparedImportMatchResult[];
-              modelUsed: string;
-            }
-          | { error?: string }
-          | null;
+          const chunk = chunks[chunkIndex];
+          const res = await fetch("/api/inventory/import-ai", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ items: chunk.items }),
+          });
 
-        if (!res.ok || !data || !("results" in data)) {
-          throw new Error(
-            (data && "error" in data && data.error) ||
-              "No fue posible analizar el archivo con Gemini 4 Hydrogen."
-          );
+          const data = (await res.json().catch(() => null)) as
+            | {
+                items: Array<{
+                  idx: number;
+                  cleanName: string;
+                  familyGroup: string | null;
+                }>;
+                modelUsed: string;
+              }
+            | { error?: string }
+            | null;
+
+          if (!res.ok || !data || !("items" in data)) {
+            throw new Error(
+              (data && "error" in data && data.error) ||
+                "No fue posible estandarizar el lote con Gemini."
+            );
+          }
+
+          lastModelUsed = data.modelUsed;
+          for (const item of data.items) {
+            aiByIdx.set(item.idx, {
+              cleanName: item.cleanName,
+              familyGroup: item.familyGroup,
+            });
+          }
+
+          doneItemsCount += chunk.items.length;
+          doneBatchesCount += 1;
+          setAnalysisProgress({
+            done: Math.min(doneItemsCount, baseRows.length),
+            total: baseRows.length,
+            batchesDone: doneBatchesCount,
+            batchesTotal: chunks.length,
+            modelUsed: lastModelUsed,
+          });
         }
-
-        lastModelUsed = data.modelUsed;
-        for (const item of data.results) {
-          preparedByRowId.set(item.rowId, item);
-        }
-
-        setAnalysisProgress({
-          done: Math.min(start + chunk.length, baseRows.length),
-          total: baseRows.length,
-          modelUsed: lastModelUsed,
-        });
       }
 
-      // Deduplicar posibles cruces repetidos entre lotes + segunda pasada por nombre estandarizado
+      const workerCount = Math.min(AI_CONCURRENCY, chunks.length);
+      await Promise.all(
+        Array.from({ length: workerCount }, () => runBatchWorker())
+      );
+
+      // Cruce instantáneo en memoria contra el catálogo local de la tienda (O(1) barcode + índice de tokens)
+      const activeExisting = existingProducts.filter((p) => p.isActive);
+      const existingByBarcode = new Map<string, LocalProduct>();
+      const tokenIndex = new Map<string, LocalProduct[]>();
+
+      for (const prod of activeExisting) {
+        if (prod.barcode && prod.barcode.trim()) {
+          existingByBarcode.set(prod.barcode.trim(), prod);
+        }
+        const tokens = new Set(tokenizeForIndex(prod.name));
+        for (const tok of tokens) {
+          const list = tokenIndex.get(tok);
+          if (list) list.push(prod);
+          else tokenIndex.set(tok, [prod]);
+        }
+      }
+
       const globalClaimedIds = new Set<number>();
       let postAiMergedCount = 0;
       const mergedByCanonical = new Map<string, ParsedImportRow>();
       const orderedFinalKeys: string[] = [];
 
-      for (const base of baseRows) {
-        const prepared = preparedByRowId.get(base.rowId);
-        const finalName = prepared?.standardizedName ?? base.originalName;
-        const familyGroup = prepared?.familyGroup ?? "";
+      for (let i = 0; i < baseRows.length; i += 1) {
+        const base = baseRows[i];
+        const ai = aiByIdx.get(i);
+        const finalName = ai?.cleanName ?? base.originalName;
+        const familyGroup = ai?.familyGroup ?? "";
         const postClass = base.classification.unlimitedStock
           ? base.classification
           : classifyEleventaProduct(finalName);
-        const unlimitedStock =
-          prepared?.unlimitedStock ?? postClass.unlimitedStock;
-        const isBulk = prepared?.isBulk ?? postClass.isBulk;
+        const unlimitedStock = postClass.unlimitedStock;
+        const isBulk = postClass.isBulk;
 
-        let matchedProduct = prepared?.matchedProduct ?? null;
-        let action: "update_existing" | "create_new" =
-          prepared?.action ?? "create_new";
-        let matchReason = prepared?.matchReason ?? "none";
+        let matchedProduct: PreparedImportMatchResult["matchedProduct"] = null;
+        let matchReason: "barcode" | "name_similarity" | "none" = "none";
+        let matchConfidence = 0;
 
-        if (matchedProduct) {
-          if (globalClaimedIds.has(matchedProduct.id)) {
-            matchedProduct = null;
-            action = "create_new";
-            matchReason = "none";
-          } else {
-            globalClaimedIds.add(matchedProduct.id);
+        // 1° Prioridad: código de barras exacto
+        const cleanBarcode = base.barcode.trim();
+        if (cleanBarcode.length > 0) {
+          const exact = existingByBarcode.get(cleanBarcode);
+          if (exact && !globalClaimedIds.has(exact.id)) {
+            matchedProduct = {
+              id: exact.id,
+              name: exact.name,
+              barcode: exact.barcode,
+              familyGroup: exact.familyGroup ?? null,
+              costNet: exact.costNet,
+              salePriceGross: exact.salePriceGross,
+              stock: exact.stock,
+            };
+            matchReason = "barcode";
+            matchConfidence = 1;
+            globalClaimedIds.add(exact.id);
+          }
+        }
+
+        // 2° Prioridad: similitud difusa en memoria (trigramas + tokens + guardia de variante/tamaño)
+        if (!matchedProduct && activeExisting.length > 0) {
+          const queryTokens = new Set([
+            ...tokenizeForIndex(finalName),
+            ...tokenizeForIndex(base.originalName),
+          ]);
+          const candidates = new Map<number, LocalProduct>();
+          for (const tok of queryTokens) {
+            const hits = tokenIndex.get(tok);
+            if (!hits) continue;
+            for (const cand of hits) {
+              if (!globalClaimedIds.has(cand.id)) {
+                candidates.set(cand.id, cand);
+              }
+            }
+          }
+
+          let bestCand: LocalProduct | null = null;
+          let bestScore = 0;
+          for (const cand of candidates.values()) {
+            if (!areVariantsCompatible(finalName, cand.name)) continue;
+            const triScore = Math.max(
+              computeTrigramSimilarity(finalName, cand.name),
+              computeTrigramSimilarity(base.originalName, cand.name)
+            );
+            const tokScore = Math.max(
+              computeTokenSimilarity(finalName, cand.name),
+              computeTokenSimilarity(base.originalName, cand.name)
+            );
+            if (triScore >= 0.52 || tokScore >= 0.75) {
+              const combined = Math.max(triScore, triScore * 0.5 + tokScore * 0.5);
+              if (combined > bestScore) {
+                bestScore = combined;
+                bestCand = cand;
+              }
+            }
+          }
+
+          if (bestCand) {
+            matchedProduct = {
+              id: bestCand.id,
+              name: bestCand.name,
+              barcode: bestCand.barcode,
+              familyGroup: bestCand.familyGroup ?? null,
+              costNet: bestCand.costNet,
+              salePriceGross: bestCand.salePriceGross,
+              stock: bestCand.stock,
+            };
+            matchReason = "name_similarity";
+            matchConfidence = Math.round(bestScore * 100) / 100;
+            globalClaimedIds.add(bestCand.id);
           }
         }
 
         const candidateRow: ParsedImportRow = {
           rowId: base.rowId,
           included: true,
-          barcode: base.barcode || matchedProduct?.barcode || "",
+          barcode: cleanBarcode || matchedProduct?.barcode || "",
           originalName: base.originalName,
           finalName,
           department: base.department ?? "",
@@ -532,9 +680,9 @@ export function ImportCatalogModal({
           unlimitedStock,
           isBulk,
           mergedFromNames: base.mergedFromNames,
-          action,
+          action: matchedProduct ? "update_existing" : "create_new",
           matchReason,
-          matchConfidence: prepared?.matchConfidence ?? 0,
+          matchConfidence,
           matchedProduct,
         };
 
@@ -582,13 +730,15 @@ export function ImportCatalogModal({
         mergedDuplicatesCount: cleanup.mergedDuplicatesCount + postAiMergedCount,
       });
       setRows(preparedRows);
+      setReviewSearch("");
+      setReviewVisibleLimit(REVIEW_PAGE_STEP);
       setLeveledNotice(null);
       setStep("review");
     } catch (err) {
       setError(
         err instanceof Error
           ? err.message
-          : "Error analizando y cruzando el archivo con Gemini 4 Hydrogen."
+          : "Error analizando y cruzando el archivo con Gemini."
       );
       setStep("map");
     }
@@ -783,6 +933,24 @@ export function ImportCatalogModal({
     return { total: included.length, updates, creates, unlimitedBulk, unlimitedUnit };
   }, [rows]);
 
+  const filteredReviewRows = useMemo(() => {
+    const q = normalizeHeader(reviewSearch);
+    if (!q) return rows;
+    return rows.filter(
+      (r) =>
+        normalizeHeader(r.finalName).includes(q) ||
+        normalizeHeader(r.originalName).includes(q) ||
+        normalizeHeader(r.department).includes(q) ||
+        normalizeHeader(r.familyGroup).includes(q) ||
+        r.barcode.toLowerCase().includes(q)
+    );
+  }, [rows, reviewSearch]);
+
+  const visibleReviewRows = useMemo(
+    () => filteredReviewRows.slice(0, reviewVisibleLimit),
+    [filteredReviewRows, reviewVisibleLimit]
+  );
+
   if (!open) return null;
 
   return (
@@ -875,7 +1043,8 @@ export function ImportCatalogModal({
                 Elegir Archivo Excel / CSV
               </button>
               <p className="mt-3 text-xs text-slate-400">
-                Hasta 1.000 productos por archivo • Compatible con eleventa
+                Hasta 5.000 productos por archivo • Modo paralelo ultrarrápido •
+                Compatible con eleventa
               </p>
             </div>
           </div>
@@ -1056,15 +1225,18 @@ export function ImportCatalogModal({
             </div>
             <div>
               <h3 className="text-lg font-black text-slate-900">
-                Preparando importación con Gemini 4 Hydrogen...
+                Procesando catálogo en paralelo con IA (4 lotes simultáneos)...
               </h3>
               <p className="mt-1 max-w-md text-sm text-slate-600">
-                1° Estandarizando nombres y familias de variantes • 2° Cruzando
-                contra tu catálogo en Neon para evitar duplicados a Granel.
+                Lotes de 80 productos sin thinking (`thinkingBudget: 0`) +
+                cruce instantáneo en memoria contra tu catálogo actual.
               </p>
               <p className="mt-2 text-xs font-bold text-indigo-700 tabular-nums">
-                Procesados {analysisProgress.done} de {analysisProgress.total}{" "}
-                productos
+                Procesados {analysisProgress.done.toLocaleString("es-CL")} de{" "}
+                {analysisProgress.total.toLocaleString("es-CL")} productos
+                {analysisProgress.batchesTotal > 0
+                  ? ` • Lote ${analysisProgress.batchesDone}/${analysisProgress.batchesTotal}`
+                  : ""}
               </p>
             </div>
             <div className="h-2.5 w-full max-w-md overflow-hidden rounded-full bg-indigo-100">
@@ -1312,6 +1484,27 @@ export function ImportCatalogModal({
               )}
             </div>
 
+            {/* Filtro rápido de la vista previa (fluido hasta 5.000 filas) */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-5 py-2 text-xs">
+              <input
+                type="text"
+                value={reviewSearch}
+                onChange={(e) => {
+                  setReviewSearch(e.target.value);
+                  setReviewVisibleLimit(REVIEW_PAGE_STEP);
+                }}
+                placeholder="Filtrar vista previa por nombre, código, departamento o familia..."
+                className="w-full max-w-md rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-900 focus:border-emerald-600 focus:bg-white focus:outline-none"
+              />
+              <span className="font-semibold text-slate-500 tabular-nums">
+                Mostrando {visibleReviewRows.length.toLocaleString("es-CL")} de{" "}
+                {filteredReviewRows.length.toLocaleString("es-CL")} filas (se
+                importarán todas las{" "}
+                <strong>{summaryCounts.total.toLocaleString("es-CL")}</strong>{" "}
+                seleccionadas)
+              </span>
+            </div>
+
             {/* Tabla de revisión previa a guardar */}
             <div className="flex-1 overflow-auto">
               <table className="w-full border-collapse text-left text-xs">
@@ -1346,7 +1539,7 @@ export function ImportCatalogModal({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {rows.map((row) => (
+                  {visibleReviewRows.map((row) => (
                     <tr
                       key={row.rowId}
                       className={`${
@@ -1607,6 +1800,32 @@ export function ImportCatalogModal({
                   ))}
                 </tbody>
               </table>
+              {visibleReviewRows.length < filteredReviewRows.length && (
+                <div className="flex items-center justify-center gap-3 border-t border-slate-200 bg-slate-50 py-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReviewVisibleLimit((n) => n + REVIEW_PAGE_STEP)
+                    }
+                    className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-extrabold text-slate-800 hover:bg-slate-100"
+                  >
+                    Mostrar {REVIEW_PAGE_STEP} filas más (quedan{" "}
+                    {(
+                      filteredReviewRows.length - visibleReviewRows.length
+                    ).toLocaleString("es-CL")}
+                    )
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setReviewVisibleLimit(filteredReviewRows.length)
+                    }
+                    className="cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-xs font-extrabold text-white hover:bg-slate-800"
+                  >
+                    Ver todas ({filteredReviewRows.length.toLocaleString("es-CL")})
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3.5">

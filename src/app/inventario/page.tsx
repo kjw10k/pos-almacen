@@ -107,6 +107,7 @@ export default function InventarioPage() {
   const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
   const [search, setSearch] = useState("");
   const [filterMode, setFilterMode] = useState<FilterMode>("active");
+  const [visibleLimit, setVisibleLimit] = useState(200);
   const [toast, setToast] = useState<{
     type: "success" | "error";
     text: string;
@@ -327,6 +328,15 @@ export default function InventarioPage() {
       );
     });
   }, [products, search, filterMode]);
+
+  useEffect(() => {
+    setVisibleLimit(200);
+  }, [search, filterMode]);
+
+  const visibleProducts = useMemo(
+    () => filteredProducts.slice(0, visibleLimit),
+    [filteredProducts, visibleLimit]
+  );
 
   const perishableProducts = useMemo(() => {
     const all = products ?? [];
@@ -1835,7 +1845,7 @@ export default function InventarioPage() {
                   </td>
                 </tr>
               ) : (
-                filteredProducts.map((product) => {
+                visibleProducts.map((product) => {
                   const isSelected = selectedIds.has(product.id);
                   const pricingMode = product.pricingMode ?? "margin";
                   const targetMargin = product.targetMarginPercent ?? 30;
@@ -2065,6 +2075,28 @@ export default function InventarioPage() {
             </tbody>
           </table>
         </div>
+        {visibleProducts.length < filteredProducts.length && (
+          <div className="flex flex-wrap items-center justify-center gap-3 border-t border-slate-200 bg-slate-50 px-4 py-3.5">
+            <span className="text-xs font-semibold text-slate-600 tabular-nums">
+              Mostrando {visibleProducts.length.toLocaleString("es-CL")} de{" "}
+              {filteredProducts.length.toLocaleString("es-CL")} productos
+            </span>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit((n) => n + 200)}
+              className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-extrabold text-slate-800 hover:bg-slate-100"
+            >
+              Cargar 200 más
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleLimit(filteredProducts.length)}
+              className="cursor-pointer rounded-xl bg-slate-900 px-4 py-2 text-xs font-extrabold text-white hover:bg-slate-800"
+            >
+              Mostrar todos ({filteredProducts.length.toLocaleString("es-CL")})
+            </button>
+          </div>
+        )}
       </div>
       )}
 
