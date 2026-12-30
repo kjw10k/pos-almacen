@@ -23,6 +23,7 @@ export interface LocalProduct {
   minStock: number;
   unlimitedStock?: boolean;
   isBulk?: boolean;
+  ignorePriceAlert?: boolean;
   isActive: boolean;
   updatedAt: string;
 }

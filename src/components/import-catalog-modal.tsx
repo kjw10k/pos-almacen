@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUpCircle,
   CheckCircle2,
+  EyeOff,
   FileSpreadsheet,
   FileUp,
   Layers,
@@ -27,6 +28,7 @@ import {
 import {
   bulkUpdatePricesAction,
   importCatalogProductsAction,
+  setFamilyPriceAlertIgnoredAction,
 } from "@/actions/inventory";
 import type { PreparedImportMatchResult } from "@/app/api/products/prepare-import/route";
 import { breakdownGrossCLP, formatCLP } from "@/lib/currency";
@@ -85,6 +87,7 @@ interface ParsedImportRow {
   stock: number;
   unlimitedStock: boolean;
   isBulk: boolean;
+  ignorePriceAlert: boolean;
   mergedFromNames: string[];
   action: "update_existing" | "create_new";
   matchReason: "barcode" | "name_similarity" | "none";
@@ -94,9 +97,11 @@ interface ParsedImportRow {
 
 interface FamilyPreviewItem {
   id: string;
+  rowId?: string;
   name: string;
   familyGroup: string;
   salePriceGross: number;
+  ignorePriceAlert?: boolean;
   source: "csv" | "catalog";
   catalogProductId?: number;
 }
@@ -679,6 +684,7 @@ export function ImportCatalogModal({
           stock: unlimitedStock ? 0 : base.stock,
           unlimitedStock,
           isBulk,
+          ignorePriceAlert: false,
           mergedFromNames: base.mergedFromNames,
           action: matchedProduct ? "update_existing" : "create_new",
           matchReason,
@@ -760,9 +766,11 @@ export function ImportCatalogModal({
 
     const combinedItems: FamilyPreviewItem[] = includedRows.map((r) => ({
       id: `csv:${r.rowId}`,
+      rowId: r.rowId,
       name: r.finalName,
       familyGroup: r.familyGroup,
       salePriceGross: r.salePriceGross,
+      ignorePriceAlert: r.ignorePriceAlert,
       source: "csv",
     }));
 
@@ -777,6 +785,7 @@ export function ImportCatalogModal({
           name: prod.name,
           familyGroup: prod.familyGroup,
           salePriceGross: prod.salePriceGross,
+          ignorePriceAlert: Boolean(prod.ignorePriceAlert),
           source: "catalog",
           catalogProductId: prod.id,
         });
@@ -785,6 +794,42 @@ export function ImportCatalogModal({
 
     return detectFamilyPriceMismatches(combinedItems);
   }, [rows, existingProducts]);
+
+  async function ignoreImportFamilyAlert(
+    familyKey: string,
+    familyName: string,
+    csvRowIds: string[],
+    catalogSiblingIds: number[]
+  ) {
+    const rowIdSet = new Set(csvRowIds);
+    setRows((prev) =>
+      prev.map((row) =>
+        rowIdSet.has(row.rowId) ||
+        normalizeFamilyKey(row.familyGroup) === familyKey
+          ? { ...row, ignorePriceAlert: true }
+          : row
+      )
+    );
+
+    if (catalogSiblingIds.length > 0) {
+      setLevelingCatalogFamily(familyKey);
+      try {
+        const res = await setFamilyPriceAlertIgnoredAction({
+          productIds: catalogSiblingIds,
+          ignore: true,
+        });
+        if (res.ok) {
+          await pullCatalogDelta();
+        }
+      } finally {
+        setLevelingCatalogFamily(null);
+      }
+    }
+
+    setLeveledNotice(
+      `Alerta ignorada para "${familyName}" (no se volverá a avisar en Inventario).`
+    );
+  }
 
   async function levelFamilyPrice(
     familyKey: string,
@@ -901,6 +946,7 @@ export function ImportCatalogModal({
           minStock: r.unlimitedStock ? 0 : 5,
           unlimitedStock: r.unlimitedStock,
           isBulk: r.isBulk,
+          ignorePriceAlert: r.ignorePriceAlert,
           pricingMode: "margin",
           targetMarginPercent: 30,
         })),
@@ -1369,6 +1415,11 @@ export function ImportCatalogModal({
                             it.catalogProductId !== undefined
                         )
                         .map((it) => it.catalogProductId!);
+                      const csvRowIds = mismatch.items
+                        .filter(
+                          (it) => it.source === "csv" && it.rowId !== undefined
+                        )
+                        .map((it) => it.rowId!);
 
                       return (
                         <div
@@ -1450,6 +1501,24 @@ export function ImportCatalogModal({
                                 className="cursor-pointer rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-800 hover:bg-slate-100"
                               >
                                 Manual
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={levelingCatalogFamily !== null}
+                                onClick={() =>
+                                  void ignoreImportFamilyAlert(
+                                    mismatch.familyKey,
+                                    mismatch.familyName,
+                                    csvRowIds,
+                                    catalogSiblingIds
+                                  )
+                                }
+                                title="Ignorar esta alerta de precios desfasados (la diferencia es intencional)"
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-bold text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                              >
+                                <EyeOff className="h-3.5 w-3.5" />
+                                Ignorar
                               </button>
                             </div>
                           </div>

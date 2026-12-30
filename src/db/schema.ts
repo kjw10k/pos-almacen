@@ -85,6 +85,7 @@ export const products = pgTable(
     minStock: integer("min_stock").notNull().default(0),
     unlimitedStock: boolean("unlimited_stock").notNull().default(false),
     isBulk: boolean("is_bulk").notNull().default(false),
+    ignorePriceAlert: boolean("ignore_price_alert").notNull().default(false),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()

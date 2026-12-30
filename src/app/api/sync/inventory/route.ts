@@ -43,6 +43,7 @@ function serializeProduct(row: {
   minStock: number;
   unlimitedStock: boolean;
   isBulk: boolean;
+  ignorePriceAlert: boolean;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -62,6 +63,7 @@ function serializeProduct(row: {
     minStock: row.minStock,
     unlimitedStock: row.unlimitedStock,
     isBulk: row.isBulk,
+    ignorePriceAlert: row.ignorePriceAlert,
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };

@@ -21,6 +21,7 @@ import {
   deleteProductsSchema,
   importCatalogProductsSchema,
   registerStockEntrySchema,
+  setFamilyPriceAlertIgnoredSchema,
   updateProductSchema,
   type BulkRenameProductsInput,
   type BulkUpdatePricesInput,
@@ -30,6 +31,7 @@ import {
   type DeleteProductsInput,
   type ImportCatalogProductsInput,
   type RegisterStockEntryInput,
+  type SetFamilyPriceAlertIgnoredInput,
   type UpdateProductInput,
 } from "@/lib/validations";
 
@@ -72,6 +74,7 @@ function serializeProduct(row: {
   minStock: number;
   unlimitedStock: boolean;
   isBulk: boolean;
+  ignorePriceAlert: boolean;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -91,6 +94,7 @@ function serializeProduct(row: {
     minStock: row.minStock,
     unlimitedStock: row.unlimitedStock,
     isBulk: row.isBulk,
+    ignorePriceAlert: row.ignorePriceAlert,
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -661,6 +665,7 @@ export async function importCatalogProductsAction(
               minStock: row.unlimitedStock ? 0 : row.minStock,
               unlimitedStock: row.unlimitedStock,
               isBulk: row.isBulk,
+              ignorePriceAlert: row.ignorePriceAlert,
               isActive: true,
             }))
           )
@@ -674,6 +679,7 @@ export async function importCatalogProductsAction(
               salePriceGross: sql`excluded.sale_price_gross`,
               unlimitedStock: sql`excluded.unlimited_stock`,
               isBulk: sql`excluded.is_bulk`,
+              ignorePriceAlert: sql`excluded.ignore_price_alert OR ${products.ignorePriceAlert}`,
               minStock: sql`CASE WHEN excluded.unlimited_stock THEN 0 ELSE ${products.minStock} END`,
               isActive: true,
               stock:
@@ -736,6 +742,7 @@ export async function importCatalogProductsAction(
               minStock: row.unlimitedStock ? 0 : row.minStock,
               unlimitedStock: row.unlimitedStock,
               isBulk: row.isBulk,
+              ignorePriceAlert: row.ignorePriceAlert,
               isActive: true,
             }))
           )
@@ -791,7 +798,7 @@ export async function importCatalogProductsAction(
             });
           }
 
-          return sql`(${productId}::bigint, ${row.name}::text, ${row.department}::text, ${row.familyGroup}::text, ${nextBarcode}::text, ${row.costNet}::int, ${row.salePriceGross}::int, ${row.unlimitedStock}::boolean, ${row.isBulk}::boolean, ${addStock}::int)`;
+          return sql`(${productId}::bigint, ${row.name}::text, ${row.department}::text, ${row.familyGroup}::text, ${nextBarcode}::text, ${row.costNet}::int, ${row.salePriceGross}::int, ${row.unlimitedStock}::boolean, ${row.isBulk}::boolean, ${row.ignorePriceAlert}::boolean, ${addStock}::int)`;
         });
 
         const updatedRes = await tx.execute<{
@@ -810,6 +817,7 @@ export async function importCatalogProductsAction(
             sale_price_gross = v.sale_price_gross,
             unlimited_stock = v.unlimited_stock,
             is_bulk = v.is_bulk,
+            ignore_price_alert = v.ignore_price_alert OR p.ignore_price_alert,
             min_stock = CASE WHEN v.unlimited_stock THEN 0 ELSE p.min_stock END,
             is_active = true,
             stock = CASE
@@ -828,6 +836,7 @@ export async function importCatalogProductsAction(
             sale_price_gross,
             unlimited_stock,
             is_bulk,
+            ignore_price_alert,
             add_stock
           )
           WHERE p.id = v.id
@@ -1152,6 +1161,51 @@ export async function bulkUpdateQuickPricesAction(
       ok: false,
       error:
         "No fue posible guardar los precios en Neon. Verifica tu conexión.",
+    };
+  }
+}
+
+/**
+ * Marca o desmarca ignore_price_alert en un grupo de productos (familia) para
+ * silenciar alertas de nivelación de precios cuando la diferencia sea intencional.
+ */
+export async function setFamilyPriceAlertIgnoredAction(
+  input: SetFamilyPriceAlertIgnoredInput
+): Promise<ActionResult<{ updatedCount: number }>> {
+  const parsed = setFamilyPriceAlertIgnoredSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Datos inválidos al ignorar alerta de familia.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const uniqueIds = Array.from(new Set(parsed.data.productIds)).sort(
+      (a, b) => a - b
+    );
+
+    const updated = await db
+      .update(products)
+      .set({
+        ignorePriceAlert: parsed.data.ignore,
+        updatedAt: sql`now()`,
+      })
+      .where(
+        and(eq(products.storeId, store.id), inArray(products.id, uniqueIds))
+      )
+      .returning({ id: products.id });
+
+    revalidatePath("/inventario");
+    return { ok: true, data: { updatedCount: updated.length } };
+  } catch (err) {
+    console.error("[setFamilyPriceAlertIgnoredAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible ignorar la alerta de precio en Neon.",
     };
   }
 }

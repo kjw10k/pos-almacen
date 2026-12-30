@@ -49,6 +49,7 @@ export async function GET(request: NextRequest) {
           minStock: products.minStock,
           unlimitedStock: products.unlimitedStock,
           isBulk: products.isBulk,
+          ignorePriceAlert: products.ignorePriceAlert,
           isActive: products.isActive,
           updatedAt: products.updatedAt,
         })

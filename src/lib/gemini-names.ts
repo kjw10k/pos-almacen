@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
+import { enforceStrictFamilyGroup } from "@/lib/family-pricing";
 
 // Según skill gemini-api-dev: gemini-helium es el modelo principal rápido actual
 // (reemplaza a los modelos legados gemini-2.5-* y al anterior gemini-4-hydrogen).
@@ -158,14 +159,25 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
    - Gramos: "g" minúscula ("gr", "grs", "G" -> "g", ej. "400g" -> "400 g")
    - Kilogramos: "kg" minúscula ("k", "kl", "kilo", "KG" -> "kg", ej. "1kg" -> "1 kg")
 
-2) family_group (REGLA ESTRICTA: [Marca] + [Tipo/Línea] + [Gramaje/Volumen], SIN sabor ni variedad):
-   Asigna EXACTAMENTE el mismo nombre de familia para que TODAS las variantes de sabor, relleno o variedad de una misma línea y gramaje/volumen queden agrupadas bajo la misma familia.
-   - QUITA EXPLÍCITAMENTE cualquier sabor, relleno, cobertura o variedad de family_group:
-     Bocado, Chirimoya, Frutilla, Helado, Vainilla, Chocolate, Chocolate Blanco, Limón, Naranja, Durazno, Manzana, Piña, Mora, Lúcuma, Plátano, Clásica, Clásico, Clásicas, Zero, Original, Light, Sin Gas, Con Gas, Sin Azúcar, Entera, Semidescremada, Descremada, Natural, etc.
-   - CONSERVA en family_group la Marca + el Tipo/Línea del producto + el Gramaje/Volumen exacto (ej. "Alteza Oblea 140 g", "Galleta Kuky Chipers 190 g", "Yogurt Soprole Batido 120 g").
-   - Distintos gramajes o volúmenes SIEMPRE son familias distintas ("Galleta Kuky Chipers 190 g" ≠ "Galleta Kuky Chipers 120 g"; "Agua Benedictino 500 ml" ≠ "Agua Benedictino 1.5 L"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
+2) family_group (REGLA ESTRICTA: MISMA MARCA + MISMO PRODUCTO/LÍNEA + MISMO TAMAÑO/UNIDAD EXACTOS, variando SOLO sabor o variedad):
+   ÚNICAMENTE agrupa bajo el mismo family_group productos que cumplan TODAS estas condiciones a la vez:
+   a) MISMA MARCA OBLIGATORIA: Incluye SIEMPRE la marca exacta en family_group. NUNCA juntes marcas distintas aunque sea el mismo tipo de producto y mismo peso.
+      - Ejemplo: "Surtido de Mariscos San Remo 400 g" -> family_group: "Surtido de Mariscos San Remo 400 g"
+      - Ejemplo: "Surtido de Mariscos Robinson Crusoe 400 g" -> family_group: "Surtido de Mariscos Robinson Crusoe 400 g" (NUNCA los pongas en "Surtido de Mariscos 400 g").
+   b) MISMO GRAMAJE, LITRAJE Y UNIDAD EXACTOS: NUNCA juntes tamaños ni unidades distintas aunque sea la misma marca y línea.
+      - Ejemplo: "Endulzante Iansa Cero K 300 g" -> family_group: "Endulzante Iansa Cero K 300 g"
+      - Ejemplo: "Endulzante Iansa Cero K 780 ml" -> family_group: "Endulzante Iansa Cero K 780 ml" (NUNCA los juntes bajo "Endulzante Iansa Cero K").
+      - Distintos gramajes o volúmenes SIEMPRE son familias distintas ("Galleta Kuky Chipers 190 g" ≠ "Galleta Kuky Chipers 120 g"; "Agua Benedictino 500 ml" ≠ "Agua Benedictino 1.5 L"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
+   c) SOLO VARIAR SABOR O VARIEDAD: Quita únicamente sabores, rellenos, coberturas o variedades (Bocado, Chirimoya, Frutilla, Helado, Vainilla, Chocolate, Chocolate Blanco, Limón, Naranja, Durazno, Manzana, Piña, Mora, Lúcuma, Plátano, Clásica, Clásico, Zero, Original, Light, Sin Gas, Con Gas, Sin Azúcar, Entera, Semidescremada, Descremada, Natural, etc.).
+      - Ejemplo: "Oreo Original 108 g" y "Oreo Vainilla 108 g" -> AMBAS family_group: "Galleta Oreo 108 g".
 
 EJEMPLOS OBLIGATORIOS (síguelos al pie de la letra):
+- "Oreo Original 108g" -> standardized_name: "Galleta Oreo Original 108 g", family_group: "Galleta Oreo 108 g"
+- "Oreo Vainilla 108g" -> standardized_name: "Galleta Oreo Vainilla 108 g", family_group: "Galleta Oreo 108 g"
+- "Surtido de Mariscos San Remo 400g" -> standardized_name: "Surtido de Mariscos San Remo 400 g", family_group: "Surtido de Mariscos San Remo 400 g"
+- "Surtido de Mariscos Robinson Crusoe 400g" -> standardized_name: "Surtido de Mariscos Robinson Crusoe 400 g", family_group: "Surtido de Mariscos Robinson Crusoe 400 g"
+- "Endulzante Iansa Cero K 300g" -> standardized_name: "Endulzante Iansa Cero K 300 g", family_group: "Endulzante Iansa Cero K 300 g"
+- "Endulzante Iansa Cero K 780ml" -> standardized_name: "Endulzante Iansa Cero K 780 ml", family_group: "Endulzante Iansa Cero K 780 ml"
 - "Alteza Oblea Bocado 140g" -> standardized_name: "Alteza Oblea Bocado 140 g", family_group: "Alteza Oblea 140 g"
 - "Alteza Oblea Chirimoya Clásica 140g" -> standardized_name: "Alteza Oblea Chirimoya Clásica 140 g", family_group: "Alteza Oblea 140 g"
 - "Alteza Oblea Frutilla Clásica 140g" -> standardized_name: "Alteza Oblea Frutilla Clásica 140 g", family_group: "Alteza Oblea 140 g"
@@ -326,11 +338,12 @@ export async function standardizeProductNamesWithGemini(
 
   const results: NameStandardizeResultItem[] = items.map((input) => {
     const match = byId.get(input.id);
+    const cleanName = match?.name ?? input.rawName;
     return {
       id: input.id,
       originalName: input.rawName,
-      standardizedName: match?.name ?? input.rawName,
-      familyGroup: match?.familyGroup ?? null,
+      standardizedName: cleanName,
+      familyGroup: enforceStrictFamilyGroup(cleanName, match?.familyGroup),
     };
   });
 

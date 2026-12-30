@@ -5,15 +5,19 @@ import {
   ArrowDownCircle,
   ArrowUpCircle,
   CheckCircle2,
+  EyeOff,
   Layers,
   Loader2,
   X,
 } from "lucide-react";
 import { useState } from "react";
-import { bulkUpdatePricesAction } from "@/actions/inventory";
+import {
+  bulkUpdatePricesAction,
+  setFamilyPriceAlertIgnoredAction,
+} from "@/actions/inventory";
 import { formatCLP } from "@/lib/currency";
 import type { FamilyPriceMismatch } from "@/lib/family-pricing";
-import type { LocalProduct } from "@/lib/offline/db";
+import { posDb, type LocalProduct } from "@/lib/offline/db";
 import { pullCatalogDelta } from "@/lib/offline/sync-engine";
 
 interface FamilyMismatchModalProps {
@@ -73,6 +77,42 @@ export function FamilyMismatchModal({
       await pullCatalogDelta();
       onLeveled(
         `Familia "${mismatch.familyName}" nivelada a ${formatCLP(targetPrice)} (${mismatch.items.length} variantes).`
+      );
+    } finally {
+      setBusyFamilyKey(null);
+    }
+  }
+
+  async function ignoreSingleFamily(
+    mismatch: FamilyPriceMismatch<LocalProduct>
+  ) {
+    if (!isOnline) {
+      setError("Requiere conexión a internet para guardar alertas ignoradas en Neon.");
+      return;
+    }
+
+    setError(null);
+    setBusyFamilyKey(mismatch.familyKey);
+    try {
+      const ids = mismatch.items.map((p) => p.id);
+      const res = await setFamilyPriceAlertIgnoredAction({
+        productIds: ids,
+        ignore: true,
+      });
+
+      if (!res.ok) {
+        setError(res.error ?? "No se pudo ignorar la alerta de esta familia.");
+        return;
+      }
+
+      // Actualizar Dexie al instante y sincronizar
+      await posDb.products.bulkPut(
+        mismatch.items.map((p) => ({ ...p, ignorePriceAlert: true }))
+      );
+      void pullCatalogDelta();
+
+      onLeveled(
+        `Alerta ignorada para "${mismatch.familyName}" (la diferencia de precio se mantendrá sin avisos).`
       );
     } finally {
       setBusyFamilyKey(null);
@@ -222,6 +262,17 @@ export function FamilyMismatchModal({
                         {formatCLP(mismatch.maxPrice)})
                       </span>
                     </div>
+
+                    <button
+                      type="button"
+                      disabled={!isOnline || isBusy}
+                      onClick={() => void ignoreSingleFamily(mismatch)}
+                      title="Ocultar permanentemente esta alerta de diferencia de precio"
+                      className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-2.5 py-1 text-xs font-bold text-slate-600 hover:border-slate-400 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                    >
+                      <EyeOff className="h-3.5 w-3.5" />
+                      Ignorar
+                    </button>
                   </div>
 
                   {/* Variantes dentro de la familia */}

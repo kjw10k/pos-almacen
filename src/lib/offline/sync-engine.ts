@@ -610,7 +610,8 @@ async function pullCatalogDeltaInternal(): Promise<void> {
       localProductsSample[0].familyGroup === undefined ||
       localProductsSample[0].department === undefined ||
       localProductsSample[0].unlimitedStock === undefined ||
-      localProductsSample[0].isBulk === undefined);
+      localProductsSample[0].isBulk === undefined ||
+      localProductsSample[0].ignorePriceAlert === undefined);
   const since =
     localProductsSample.length > 0 && !needsSchemaBackfill && lastMeta?.value
       ? lastMeta.value

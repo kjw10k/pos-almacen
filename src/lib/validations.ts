@@ -489,6 +489,7 @@ export const importCatalogProductRowSchema = z.object({
   minStock: z.number().int().min(0).default(5),
   unlimitedStock: z.boolean().default(false),
   isBulk: z.boolean().default(false),
+  ignorePriceAlert: z.boolean().default(false),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z.number().int().min(0).max(500).default(30),
 });
@@ -616,6 +617,18 @@ export const bulkUpdateQuickPricesSchema = z.object({
 
 export type BulkUpdateQuickPricesInput = z.infer<
   typeof bulkUpdateQuickPricesSchema
+>;
+
+export const setFamilyPriceAlertIgnoredSchema = z.object({
+  productIds: z
+    .array(z.number().int().positive())
+    .min(1, "Selecciona al menos 1 producto.")
+    .max(5000, "Máximo 5.000 productos."),
+  ignore: z.boolean().default(true),
+});
+
+export type SetFamilyPriceAlertIgnoredInput = z.infer<
+  typeof setFamilyPriceAlertIgnoredSchema
 >;
 
 export const createCreditCustomerSchema = z.object({

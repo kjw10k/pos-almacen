@@ -2,6 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getActiveStore, StoreAuthError } from "@/db/store";
+import { enforceStrictFamilyGroup } from "@/lib/family-pricing";
 import { sanitizeText, toSafeClientErrorMessage } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
@@ -67,15 +68,23 @@ Reglas cleanName ([Marca/Producto] [Variante/Sabor] [Tamaño: ml, L, g, kg, un])
 - Expande abreviaturas chilenas: s/g->"Sin Gas", c/g->"Con Gas", s/a->"Sin Azúcar", coca->"Coca-Cola", normal->"Original" (en bebidas), benedictino/cachantun/vital->"Agua ...".
 - Unidades con 1 espacio: ml, L (mayúscula), g, kg (ej. "500ml"->"500 ml", "1.5l"->"1.5 L", "3l"->"3 L", "140g"->"140 g").
 
-Reglas familyGroup ([Marca]+[Tipo/Línea]+[Tamaño], SIN sabor/variedad):
-- Quita sabores/variedades (Zero, Original, Sin Gas, Con Gas, Bocado, Chirimoya, Frutilla, Helado, Vainilla, Clásica, Chocolate Blanco, Entera, etc.).
-- Ejemplos:
+Reglas ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Línea + MISMO Tamaño/Unidad exactos, variando SOLO sabor/variedad):
+- MISMA MARCA OBLIGATORIA: incluye SIEMPRE la marca en familyGroup. NUNCA juntes marcas distintas aunque sea el mismo tipo y peso (ej. "Surtido de Mariscos San Remo 400 g" ≠ "Surtido de Mariscos Robinson Crusoe 400 g").
+- MISMO TAMAÑO Y UNIDAD EXACTOS: NUNCA juntes gramajes, litrajes ni unidades distintas aunque sea la misma marca (ej. "Endulzante Iansa Cero K 300 g" ≠ "Endulzante Iansa Cero K 780 ml").
+- SOLO variar sabor o variedad (Zero, Original, Sin Gas, Con Gas, Vainilla, Frutilla, Bocado, Chirimoya, Helado, Clásica, Chocolate Blanco, Entera, etc.).
+- Ejemplos obligatorios:
+  "Oreo Original 108g" -> cleanName:"Galleta Oreo Original 108 g", familyGroup:"Galleta Oreo 108 g"
+  "Oreo Vainilla 108g" -> cleanName:"Galleta Oreo Vainilla 108 g", familyGroup:"Galleta Oreo 108 g"
+  "Surtido de Mariscos San Remo 400g" -> cleanName:"Surtido de Mariscos San Remo 400 g", familyGroup:"Surtido de Mariscos San Remo 400 g"
+  "Surtido de Mariscos Robinson Crusoe 400g" -> cleanName:"Surtido de Mariscos Robinson Crusoe 400 g", familyGroup:"Surtido de Mariscos Robinson Crusoe 400 g"
+  "Endulzante Iansa Cero K 300g" -> cleanName:"Endulzante Iansa Cero K 300 g", familyGroup:"Endulzante Iansa Cero K 300 g"
+  "Endulzante Iansa Cero K 780ml" -> cleanName:"Endulzante Iansa Cero K 780 ml", familyGroup:"Endulzante Iansa Cero K 780 ml"
   "coca zero 3l" -> cleanName:"Coca-Cola Zero 3 L", familyGroup:"Coca-Cola 3 L"
   "coca normal 3l" -> cleanName:"Coca-Cola Original 3 L", familyGroup:"Coca-Cola 3 L"
   "benedictino s/g 500ml" -> cleanName:"Agua Benedictino Sin Gas 500 ml", familyGroup:"Agua Benedictino 500 ml"
   "Alteza Oblea Frutilla 140g" -> cleanName:"Alteza Oblea Frutilla 140 g", familyGroup:"Alteza Oblea 140 g"
   "Galleta Chip Kuky Chipers 190g" -> cleanName:"Galleta Kuky Chipers Clásica 190 g", familyGroup:"Galleta Kuky Chipers 190 g"
-- Si es perecible/granel sin tamaño fijo (ej. Pan Marraqueta, Palta, Cilantro), familyGroup: null.`;
+- Si es perecible/granel sin marca o tamaño fijo (ej. Pan Marraqueta, Palta, Cilantro), familyGroup: null.`;
 
 interface FastAttempt {
   mode: "generateContent_zero_thinking" | "interactions_minimal";
@@ -265,10 +274,11 @@ export async function POST(request: NextRequest) {
     const byIdx = new Map(validated.data.items.map((it) => [it.idx, it]));
     const items = inputItems.map((src) => {
       const hit = byIdx.get(src.idx);
+      const cleanName = hit?.cleanName ?? src.rawName;
       return {
         idx: src.idx,
-        cleanName: hit?.cleanName ?? src.rawName,
-        familyGroup: hit?.familyGroup ?? null,
+        cleanName,
+        familyGroup: enforceStrictFamilyGroup(cleanName, hit?.familyGroup),
       };
     });
 
