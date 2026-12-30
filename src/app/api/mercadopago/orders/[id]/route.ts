@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import {
-  decryptMpAccessToken,
   getMercadoPagoPointOrder,
   MercadoPagoApiError,
+  resolveStoreMpAccessToken,
   type MercadoPagoOrderApiMode,
 } from "@/lib/mercadopago-point";
 
@@ -33,7 +33,7 @@ export async function GET(
 
   try {
     const store = await getActiveStore();
-    const accessToken = decryptMpAccessToken(store.mpAccessToken);
+    const accessToken = resolveStoreMpAccessToken(store);
 
     if (!accessToken) {
       return NextResponse.json(

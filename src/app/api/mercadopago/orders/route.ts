@@ -4,8 +4,8 @@ import { z } from "zod";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import {
   createMercadoPagoPointOrder,
-  decryptMpAccessToken,
   MercadoPagoApiError,
+  resolveStoreMpAccessToken,
 } from "@/lib/mercadopago-point";
 import { sanitizeOptionalText } from "@/lib/sanitize";
 
@@ -55,7 +55,7 @@ export async function POST(request: NextRequest) {
 
   try {
     const store = await getActiveStore();
-    const accessToken = decryptMpAccessToken(store.mpAccessToken);
+    const accessToken = resolveStoreMpAccessToken(store);
 
     if (!accessToken || !store.mpTerminalId) {
       return NextResponse.json(

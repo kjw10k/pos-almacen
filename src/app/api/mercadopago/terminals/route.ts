@@ -6,10 +6,11 @@ import { db } from "@/db";
 import { stores } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import {
-  decryptMpAccessToken,
   encryptMpAccessToken,
   listMercadoPagoTerminals,
   MercadoPagoApiError,
+  normalizeMpAccessTokenInput,
+  resolveStoreMpAccessToken,
   setupMercadoPagoTerminalMode,
 } from "@/lib/mercadopago-point";
 import { sanitizeOptionalText, sanitizeText } from "@/lib/sanitize";
@@ -60,15 +61,16 @@ export async function POST(request: NextRequest) {
 
   try {
     const store = await getActiveStore();
-    const providedToken = parsed.data.accessToken;
-    const resolvedToken =
-      providedToken || decryptMpAccessToken(store.mpAccessToken);
+    // Si accessToken llega vacío, null o enmascarado (***), usar siempre el token guardado en Neon
+    const providedToken = normalizeMpAccessTokenInput(parsed.data.accessToken);
+    const resolvedToken = providedToken || resolveStoreMpAccessToken(store);
 
     if (!resolvedToken) {
       return NextResponse.json(
         {
           error:
             "Pega tu Access Token de Producción de Mercado Pago para buscar tus máquinas Point.",
+          code: "missing_access_token",
         },
         { status: 400 }
       );
@@ -88,14 +90,25 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     if (err instanceof StoreAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
     if (err instanceof MercadoPagoApiError) {
       return NextResponse.json(
-        { error: err.message },
-        { status: err.statusCode >= 400 && err.statusCode < 500 ? 400 : 502 }
+        {
+          error: err.message,
+          httpStatus: err.statusCode,
+          code: err.mpCode ?? `http_${err.statusCode}`,
+          rawDetail: err.rawDetail,
+        },
+        {
+          status:
+            err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 502,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
     console.error("[POST /api/mercadopago/terminals] Error:", err);
@@ -133,17 +146,19 @@ export async function PATCH(request: NextRequest) {
 
   try {
     const store = await getActiveStore();
-    const { terminalId, operatingMode, accessToken: providedToken } =
+    const { terminalId, operatingMode, accessToken: rawProvidedToken } =
       parsed.data;
 
-    const resolvedToken =
-      providedToken || decryptMpAccessToken(store.mpAccessToken);
+    // Nunca sobrescribir mp_access_token si viene vacío, null o enmascarado (*** / •••)
+    const providedToken = normalizeMpAccessTokenInput(rawProvidedToken);
+    const resolvedToken = providedToken || resolveStoreMpAccessToken(store);
 
     if (!resolvedToken) {
       return NextResponse.json(
         {
           error:
             "Ingresa tu Access Token de Mercado Pago antes de activar la máquina Point.",
+          code: "missing_access_token",
         },
         { status: 400 }
       );
@@ -156,15 +171,13 @@ export async function PATCH(request: NextRequest) {
       operatingMode,
     });
 
-    // 2° Guardar credenciales encriptadas y terminal_id aislados por store_id en Neon
-    const encryptedToken = providedToken
-      ? encryptMpAccessToken(providedToken)
-      : store.mpAccessToken;
-
+    // 2° Guardar terminal_id y modo operativo; solo reemplazar mp_access_token si llegó un token real nuevo
     await db
       .update(stores)
       .set({
-        mpAccessToken: encryptedToken,
+        ...(providedToken
+          ? { mpAccessToken: encryptMpAccessToken(providedToken) }
+          : {}),
         mpTerminalId: terminalId,
         mpOperatingMode: operatingMode,
       })
@@ -185,14 +198,25 @@ export async function PATCH(request: NextRequest) {
   } catch (err) {
     if (err instanceof StoreAuthError) {
       return NextResponse.json(
-        { error: err.message },
+        { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
     if (err instanceof MercadoPagoApiError) {
       return NextResponse.json(
-        { error: err.message },
-        { status: err.statusCode >= 400 && err.statusCode < 500 ? 400 : 502 }
+        {
+          error: err.message,
+          httpStatus: err.statusCode,
+          code: err.mpCode ?? `http_${err.statusCode}`,
+          rawDetail: err.rawDetail,
+        },
+        {
+          status:
+            err.statusCode >= 400 && err.statusCode < 600
+              ? err.statusCode
+              : 502,
+          headers: { "Cache-Control": "no-store" },
+        }
       );
     }
     console.error("[PATCH /api/mercadopago/terminals] Error:", err);
@@ -211,7 +235,7 @@ export async function PATCH(request: NextRequest) {
 export async function DELETE() {
   try {
     const store = await getActiveStore();
-    const resolvedToken = decryptMpAccessToken(store.mpAccessToken);
+    const resolvedToken = resolveStoreMpAccessToken(store);
 
     if (resolvedToken && store.mpTerminalId) {
       try {

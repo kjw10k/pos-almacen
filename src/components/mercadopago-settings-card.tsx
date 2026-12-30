@@ -23,6 +23,13 @@ interface TerminalListItem {
   storeId: string | null;
   externalPosId: string | null;
   operatingMode: string;
+  status?: string | null;
+}
+
+interface MpFeedback {
+  type: "success" | "error";
+  text: string;
+  detail?: string | null;
 }
 
 interface MercadoPagoSettingsCardProps {
@@ -52,12 +59,19 @@ export function MercadoPagoSettingsCard({
     "PDV" | "STANDALONE" | null
   >(null);
   const [disconnecting, setDisconnecting] = useState(false);
-  const [feedback, setFeedback] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const [feedback, setFeedback] = useState<MpFeedback | null>(null);
 
   const showTokenInput = !hasSavedToken || replacingToken;
+
+  function getSanitizedNewToken(): string | null {
+    const cleaned = tokenInput
+      .replace(/[\r\n\t]+/g, "")
+      .trim()
+      .replace(/^Bearer\s+/i, "")
+      .trim();
+    if (!cleaned || /[*•]/.test(cleaned)) return null;
+    return cleaned;
+  }
 
   async function syncStoreFieldsLocally(fields: {
     mpHasAccessToken: boolean;
@@ -87,7 +101,7 @@ export function MercadoPagoSettingsCard({
       return;
     }
 
-    const cleanToken = tokenInput.trim();
+    const cleanToken = getSanitizedNewToken();
     if (showTokenInput && !cleanToken && !hasSavedToken) {
       setFeedback({
         type: "error",
@@ -104,15 +118,31 @@ export function MercadoPagoSettingsCard({
         body: JSON.stringify(cleanToken ? { accessToken: cleanToken } : {}),
       });
       const data = (await res.json().catch(() => null)) as
-        | { terminals?: TerminalListItem[]; error?: string }
+        | {
+            terminals?: TerminalListItem[];
+            error?: string;
+            httpStatus?: number;
+            code?: string;
+            rawDetail?: string;
+          }
         | null;
 
       if (!res.ok || !data || !Array.isArray(data.terminals)) {
+        const meta = [
+          data?.httpStatus ? `HTTP ${data.httpStatus}` : `HTTP ${res.status}`,
+          data?.code ? `Código: ${data.code}` : null,
+          data?.rawDetail && data.rawDetail !== data.error
+            ? data.rawDetail
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         setFeedback({
           type: "error",
           text:
             data?.error ??
             "No fue posible obtener tus máquinas Point desde Mercado Pago.",
+          detail: meta || null,
         });
         return;
       }
@@ -168,7 +198,7 @@ export function MercadoPagoSettingsCard({
 
     setActivatingMode(mode);
     try {
-      const cleanToken = tokenInput.trim();
+      const cleanToken = getSanitizedNewToken();
       const res = await fetch("/api/mercadopago/terminals", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -186,15 +216,28 @@ export function MercadoPagoSettingsCard({
             mpTerminalId?: string | null;
             mpOperatingMode?: "PDV" | "STANDALONE" | null;
             error?: string;
+            httpStatus?: number;
+            code?: string;
+            rawDetail?: string;
           }
         | null;
 
       if (!res.ok || !data?.ok) {
+        const meta = [
+          data?.httpStatus ? `HTTP ${data.httpStatus}` : `HTTP ${res.status}`,
+          data?.code ? `Código: ${data.code}` : null,
+          data?.rawDetail && data.rawDetail !== data.error
+            ? data.rawDetail
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ");
         setFeedback({
           type: "error",
           text:
             data?.error ??
             "No fue posible actualizar el modo de operación en Mercado Pago.",
+          detail: meta || null,
         });
         return;
       }
@@ -338,7 +381,14 @@ export function MercadoPagoSettingsCard({
           ) : (
             <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
           )}
-          <span>{feedback.text}</span>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div>{feedback.text}</div>
+            {feedback.detail && (
+              <div className="rounded-lg bg-white/80 px-2.5 py-1.5 font-mono text-[11px] font-medium break-words text-red-950">
+                {feedback.detail}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -454,8 +504,9 @@ export function MercadoPagoSettingsCard({
           <div className="space-y-2">
             <input
               id="mp-access-token"
+              name="mp-prod-token-field"
               type="password"
-              autoComplete="off"
+              autoComplete="new-password"
               spellCheck={false}
               value={tokenInput}
               onChange={(e) => setTokenInput(e.target.value)}
@@ -540,15 +591,30 @@ export function MercadoPagoSettingsCard({
                     </div>
                   </div>
 
-                  <span
-                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
-                      term.operatingMode === "PDV"
-                        ? "bg-emerald-100 text-emerald-900"
-                        : "bg-slate-100 text-slate-700"
-                    }`}
-                  >
-                    Modo actual: {term.operatingMode}
-                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {term.status && (
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
+                          term.status.toUpperCase() === "ON"
+                            ? "bg-emerald-100 text-emerald-900"
+                            : "bg-amber-100 text-amber-900"
+                        }`}
+                      >
+                        {term.status.toUpperCase() === "ON"
+                          ? "En línea"
+                          : `Estado: ${term.status}`}
+                      </span>
+                    )}
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-extrabold ${
+                        term.operatingMode === "PDV"
+                          ? "bg-emerald-100 text-emerald-900"
+                          : "bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      Modo actual: {term.operatingMode}
+                    </span>
+                  </div>
                 </label>
               );
             })}

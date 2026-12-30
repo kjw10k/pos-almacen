@@ -14,6 +14,7 @@ export interface MercadoPagoTerminalItem {
   storeId: string | null;
   externalPosId: string | null;
   operatingMode: string;
+  status: string | null;
 }
 
 export interface MercadoPagoPointOrderSnapshot {
@@ -56,19 +57,40 @@ function getTokenEncryptionKey(): Buffer {
 }
 
 /**
+ * Limpia y normaliza un Access Token de Mercado Pago recibido del usuario o leído de BD:
+ * - Si viene vacío, null, undefined o enmascarado con asteriscos/viñetas (*** / •••), devuelve null
+ *   para jamás sobrescribir ni enviar un token corrupto.
+ * - Elimina espacios, saltos de línea y cualquier prefijo accidental "Bearer ".
+ */
+export function normalizeMpAccessTokenInput(
+  raw: string | null | undefined
+): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw
+    .replace(/[\r\n\t]+/g, "")
+    .trim()
+    .replace(/^Bearer\s+/i, "")
+    .trim();
+  if (!trimmed) return null;
+  if (/[*•]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+/**
  * Encripta el Access Token de Mercado Pago con AES-256-GCM antes de guardarlo en Neon.
+ * Aplica limpieza (.trim() y remoción de prefijo Bearer) antes de cifrar.
  * Jamás se devuelve en texto plano al navegador.
  */
 export function encryptMpAccessToken(plainToken: string): string {
-  const trimmed = plainToken.trim();
-  if (!trimmed) {
-    throw new Error("El Access Token de Mercado Pago no puede estar vacío.");
+  const cleaned = normalizeMpAccessTokenInput(plainToken);
+  if (!cleaned) {
+    throw new Error("El Access Token de Mercado Pago no puede estar vacío ni enmascarado.");
   }
   const key = getTokenEncryptionKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([
-    cipher.update(trimmed, "utf8"),
+    cipher.update(cleaned, "utf8"),
     cipher.final(),
   ]);
   const tag = cipher.getAuthTag();
@@ -76,7 +98,7 @@ export function encryptMpAccessToken(plainToken: string): string {
 }
 
 /**
- * Desencripta el Access Token almacenado en Neon solo dentro del servidor.
+ * Desencripta y limpia (.trim()) el Access Token almacenado en Neon solo dentro del servidor.
  */
 export function decryptMpAccessToken(
   storedValue: string | null | undefined
@@ -86,7 +108,7 @@ export function decryptMpAccessToken(
   if (!trimmed) return null;
 
   if (!trimmed.startsWith(TOKEN_ENC_PREFIX)) {
-    return trimmed;
+    return normalizeMpAccessTokenInput(trimmed);
   }
 
   const rest = trimmed.slice(TOKEN_ENC_PREFIX.length);
@@ -109,7 +131,16 @@ export function decryptMpAccessToken(
     decipher.update(Buffer.from(dataHex, "hex")),
     decipher.final(),
   ]);
-  return decrypted.toString("utf8").trim();
+  return normalizeMpAccessTokenInput(decrypted.toString("utf8"));
+}
+
+/**
+ * Helper único para leer y limpiar el Access Token de una tienda desde Neon (stores.mp_access_token).
+ */
+export function resolveStoreMpAccessToken(store: {
+  mpAccessToken: string | null | undefined;
+}): string | null {
+  return decryptMpAccessToken(store.mpAccessToken);
 }
 
 function parseMpErrorPayload(body: unknown): {
@@ -121,90 +152,101 @@ function parseMpErrorPayload(body: unknown): {
     return { code: null, message: null, detail: null };
   }
   const obj = body as Record<string, unknown>;
+  const parts: string[] = [];
+  let code: string | null = null;
+  let primaryMessage: string | null = null;
+
+  if (typeof obj.error === "string" && obj.error.trim()) {
+    code = obj.error.trim();
+  } else if (typeof obj.code === "string" && obj.code.trim()) {
+    code = obj.code.trim();
+  }
+
+  if (typeof obj.message === "string" && obj.message.trim()) {
+    primaryMessage = obj.message.trim();
+    parts.push(`message: ${primaryMessage}`);
+  }
 
   if (Array.isArray(obj.errors) && obj.errors.length > 0) {
-    const first = obj.errors[0] as Record<string, unknown>;
-    const code = typeof first.code === "string" ? first.code : null;
-    const msg = typeof first.message === "string" ? first.message : null;
-    const detailsArr = Array.isArray(first.details)
-      ? first.details.filter((d): d is string => typeof d === "string")
-      : [];
-    const detail = [msg, ...detailsArr].filter(Boolean).join(" — ") || null;
-    return { code, message: msg, detail };
+    const errSummaries = obj.errors
+      .map((entry) => {
+        if (!entry || typeof entry !== "object") return null;
+        const e = entry as Record<string, unknown>;
+        const eCode = typeof e.code === "string" ? e.code : null;
+        const eMsg = typeof e.message === "string" ? e.message : null;
+        const eDetails = Array.isArray(e.details)
+          ? e.details.filter((d): d is string => typeof d === "string")
+          : [];
+        if (!code && eCode) code = eCode;
+        if (!primaryMessage && eMsg) primaryMessage = eMsg;
+        return [eCode, eMsg, ...eDetails].filter(Boolean).join(" - ");
+      })
+      .filter((s): s is string => Boolean(s));
+    if (errSummaries.length > 0) {
+      parts.push(`errors: ${errSummaries.join("; ")}`);
+    }
   }
 
   if (Array.isArray(obj.cause) && obj.cause.length > 0) {
-    const first = obj.cause[0] as Record<string, unknown>;
-    const code =
-      first.code !== undefined && first.code !== null
-        ? String(first.code)
-        : typeof obj.error === "string"
-          ? obj.error
-          : null;
-    const desc =
-      typeof first.description === "string"
-        ? first.description
-        : typeof obj.message === "string"
-          ? obj.message
-          : null;
-    return { code, message: desc, detail: desc };
+    const causeSummaries = obj.cause
+      .map((entry) => {
+        if (!entry || typeof entry !== "object") return String(entry);
+        const c = entry as Record<string, unknown>;
+        const cCode =
+          c.code !== undefined && c.code !== null ? String(c.code) : null;
+        const cDesc =
+          typeof c.description === "string"
+            ? c.description
+            : typeof c.message === "string"
+              ? c.message
+              : null;
+        if (!code && cCode) code = cCode;
+        if (!primaryMessage && cDesc) primaryMessage = cDesc;
+        return [cCode, cDesc].filter(Boolean).join(" - ");
+      })
+      .filter((s): s is string => Boolean(s));
+    if (causeSummaries.length > 0) {
+      parts.push(`cause: ${causeSummaries.join("; ")}`);
+    }
   }
 
-  const code =
-    typeof obj.error === "string"
-      ? obj.error
-      : typeof obj.code === "string"
-        ? obj.code
-        : null;
-  const message = typeof obj.message === "string" ? obj.message : null;
-  return { code, message, detail: message };
+  const detail = parts.length > 0 ? parts.join(" | ") : primaryMessage;
+  return { code, message: primaryMessage, detail };
 }
 
 function mapMercadoPagoErrorToSpanish(
   status: number,
   code: string | null,
-  rawMessage: string | null
+  rawDetail: string | null
 ): string {
-  const combined = `${code ?? ""} ${rawMessage ?? ""}`.toLowerCase();
+  const combined = `${code ?? ""} ${rawDetail ?? ""}`.toLowerCase();
+  const detailSuffix = rawDetail ? ` — ${rawDetail}` : "";
 
-  if (
-    status === 401 ||
-    status === 403 ||
-    combined.includes("unauthorized") ||
-    combined.includes("invalid_token")
-  ) {
-    return "Access Token de Mercado Pago inválido o sin permisos para Point. Verifica tus credenciales de Producción.";
-  }
   if (
     combined.includes("already_queued_order_on_terminal") ||
     combined.includes("already has an order") ||
     combined.includes("queued") ||
     status === 409
   ) {
-    return "La máquina Point ya tiene un cobro pendiente en pantalla. Cancélalo en la terminal e intenta nuevamente.";
+    return `La máquina Point ya tiene un cobro pendiente en pantalla (HTTP ${status}${detailSuffix}).`;
   }
   if (
     combined.includes("operating_mode") ||
     combined.includes("not in pdv") ||
     combined.includes("standalone")
   ) {
-    return "La máquina Point no está en modo PDV. Actívala en Configuración > Terminal Mercado Pago Point.";
+    return `La máquina Point no está en Modo PDV (HTTP ${status}${detailSuffix}). Actívala en Configuración > Terminal Mercado Pago Point.`;
   }
-  if (
-    combined.includes("terminal") &&
-    (status === 404 ||
-      combined.includes("not_found") ||
-      combined.includes("invalid"))
-  ) {
-    return "No se encontró la terminal Point configurada en tu cuenta de Mercado Pago.";
+  if (status === 401) {
+    return `Mercado Pago rechazó la autenticación (HTTP 401${code ? ` · ${code}` : ""})${detailSuffix}`;
+  }
+  if (status === 403) {
+    return `Mercado Pago denegó el permiso para esta operación (HTTP 403${code ? ` · ${code}` : ""})${detailSuffix}`;
   }
   if (status === 429) {
-    return "Mercado Pago limitó temporalmente las peticiones. Espera unos segundos e intenta nuevamente.";
+    return `Mercado Pago limitó temporalmente las peticiones (HTTP 429)${detailSuffix}`;
   }
-  if (rawMessage && rawMessage.length <= 240) {
-    return `Mercado Pago (HTTP ${status}${code ? ` · ${code}` : ""}): ${rawMessage}`;
-  }
-  return `Error de Mercado Pago (HTTP ${status}${code ? ` · ${code}` : ""}). Verifica la conexión y la máquina Point.`;
+  return `Mercado Pago respondió HTTP ${status}${code ? ` (${code})` : ""}${detailSuffix}`;
 }
 
 async function mpFetchJson(
@@ -217,6 +259,15 @@ async function mpFetchJson(
     timeoutMs?: number;
   }
 ): Promise<{ status: number; data: unknown }> {
+  const cleanToken = normalizeMpAccessTokenInput(options.accessToken);
+  if (!cleanToken) {
+    throw new MercadoPagoApiError(
+      "El Access Token de Mercado Pago está vacío o enmascarado. Ingrésalo nuevamente en /configuracion.",
+      400,
+      "empty_access_token"
+    );
+  }
+
   const controller = new AbortController();
   const timeoutMs = options.timeoutMs ?? MP_DEFAULT_TIMEOUT_MS;
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -225,7 +276,7 @@ async function mpFetchJson(
     const res = await fetch(`${MP_API_BASE}${path}`, {
       method: options.method,
       headers: {
-        Authorization: `Bearer ${options.accessToken}`,
+        Authorization: `Bearer ${cleanToken}`,
         Accept: "application/json",
         ...(options.body ? { "Content-Type": "application/json" } : {}),
         ...(options.extraHeaders ?? {}),
@@ -334,6 +385,7 @@ export async function listMercadoPagoTerminals(
         typeof row.operating_mode === "string"
           ? row.operating_mode
           : "STANDALONE",
+      status: typeof row.status === "string" ? row.status : null,
     });
   }
 

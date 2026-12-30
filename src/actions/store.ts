@@ -82,6 +82,7 @@ export async function updateStoreSettingsAction(
     const active = await getActiveStore();
     const data = parsed.data;
 
+    // Esta acción actualiza solo datos generales/visuales y jamás sobrescribe mp_access_token ni mp_terminal_id.
     const [updated] = await db
       .update(stores)
       .set({
