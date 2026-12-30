@@ -21,6 +21,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  Scale,
   Search,
   Smartphone,
   Sparkles,
@@ -85,6 +86,7 @@ interface InvoiceScannerModalProps {
 }
 
 type ScannerStep = "choose" | "qr_waiting" | "analyzing" | "review" | "success";
+type InvoiceEntryMode = "unit" | "unpack" | "bulk_kg";
 
 interface EditableReviewRow {
   tempId: string;
@@ -92,6 +94,13 @@ interface EditableReviewRow {
   rawCode: string | null;
   rawDescription: string;
   cleanUnitName: string;
+  /** Modo de ingreso elegido por el usuario: Unidad, Desglosar Pack/Caja o Por Kilo (Granel) */
+  entryMode: InvoiceEntryMode;
+  /** Kilos facturados (decimal, ej. 11.2) cuando entryMode === 'bulk_kg' */
+  weightKg: number;
+  weightKgInput: string;
+  /** Total neto de la línea en CLP cuando entryMode === 'bulk_kg' */
+  bulkLineTotalNet: number;
   /** Valores base de la factura (por caja/display cerrado) para desglose reversible */
   packQuantity: number;
   packUnitCostNet: number;
@@ -132,6 +141,80 @@ interface QrSessionInfo {
 function parseIntField(val: string): number {
   const digits = val.replace(/[^\d]/g, "");
   return digits ? Number.parseInt(digits, 10) : 0;
+}
+
+function parseDecimalKg(val: string): number {
+  const normalized = val.replace(",", ".").replace(/[^0-9.]/g, "");
+  const parts = normalized.split(".");
+  const clean =
+    parts.length > 2 ? `${parts[0]}.${parts.slice(1).join("")}` : normalized;
+  const num = Number.parseFloat(clean);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return Math.round(num * 1000) / 1000;
+}
+
+function getRowFinancials(row: EditableReviewRow): {
+  lineTotalNet: number;
+  effectiveUnitCost: number;
+} {
+  if (row.entryMode === "bulk_kg") {
+    const lineTotalNet = Math.max(0, row.bulkLineTotalNet);
+    const effectiveUnitCost =
+      row.weightKg > 0 ? Math.max(0, Math.round(lineTotalNet / row.weightKg)) : 0;
+    return { lineTotalNet, effectiveUnitCost };
+  }
+  const lineTotalNet = Math.max(0, row.quantity * row.unitCostNet - row.discountNet);
+  const effectiveUnitCost =
+    row.quantity > 0 ? Math.round(lineTotalNet / row.quantity) : row.unitCostNet;
+  return { lineTotalNet, effectiveUnitCost };
+}
+
+function applyBulkKgToRow(
+  row: EditableReviewRow,
+  nextWeightKg: number,
+  nextWeightKgInput: string,
+  nextBulkLineTotalNet: number,
+  matchedProd: LocalProduct | null
+): EditableReviewRow {
+  const safeTotalNet = Math.max(0, nextBulkLineTotalNet);
+  const costPerKg =
+    nextWeightKg > 0 ? Math.max(0, Math.round(safeTotalNet / nextWeightKg)) : 0;
+
+  const nextNewSalePrice =
+    row.newPricingMode === "margin" && costPerKg > 0
+      ? calculateSuggestedGrossFromMarginCLP(costPerKg, row.newTargetMarginPercent)
+      : row.newSalePriceGross;
+
+  let nextUpdateExisting = row.updateExistingSalePrice;
+  let nextExistingSalePrice = row.existingSalePriceGross;
+  if (matchedProd && row.mode === "match_existing") {
+    const prodMode = matchedProd.pricingMode ?? "margin";
+    const prodMargin = matchedProd.targetMarginPercent ?? 30;
+    if (prodMode === "margin" && costPerKg > 0) {
+      const suggested = calculateSuggestedGrossFromMarginCLP(
+        costPerKg,
+        prodMargin
+      );
+      const changed =
+        costPerKg !== matchedProd.costNet &&
+        suggested !== matchedProd.salePriceGross;
+      nextUpdateExisting = changed;
+      nextExistingSalePrice = changed ? suggested : matchedProd.salePriceGross;
+    }
+  }
+
+  return {
+    ...row,
+    entryMode: "bulk_kg",
+    unpackToUnits: false,
+    weightKg: nextWeightKg,
+    weightKgInput: nextWeightKgInput,
+    bulkLineTotalNet: safeTotalNet,
+    unitCostNet: costPerKg,
+    newSalePriceGross: nextNewSalePrice,
+    updateExistingSalePrice: nextUpdateExisting,
+    existingSalePriceGross: nextExistingSalePrice,
+  };
 }
 
 const MARGIN_PRESETS = [
@@ -209,10 +292,12 @@ function applyPackUnpackToRow(
 
   return {
     ...row,
+    entryMode: nextUnpack ? "unpack" : "unit",
     unitsPerPack: safeUnits,
     unpackToUnits: nextUnpack,
     quantity: nextQuantity,
     unitCostNet: nextUnitCostNet,
+    bulkLineTotalNet: lineNet,
     newSalePriceGross: nextNewSalePrice,
     newProductName: nextNewProductName,
     updateExistingSalePrice: nextUpdateExisting,
@@ -430,10 +515,19 @@ export function InvoiceScannerModal({
               ? productsById.get(item.suggestedProductId) ?? null
               : null;
 
-          const unitsPerPack = Math.max(1, item.unitsPerPack ?? 1);
-          const unpackToUnits = Boolean(
-            item.suggestedUnpackToUnits && unitsPerPack > 1
+          const isBulkKg = Boolean(
+            item.isBulkKg && item.weightKg && item.weightKg > 0
           );
+          const unitsPerPack = isBulkKg ? 1 : Math.max(1, item.unitsPerPack ?? 1);
+          const unpackToUnits = Boolean(
+            !isBulkKg && item.suggestedUnpackToUnits && unitsPerPack > 1
+          );
+          const entryMode: InvoiceEntryMode = isBulkKg
+            ? "bulk_kg"
+            : unpackToUnits
+              ? "unpack"
+              : "unit";
+          const weightKg = isBulkKg && item.weightKg ? item.weightKg : 1;
           const finalQty = unpackToUnits
             ? item.quantity * unitsPerPack
             : item.quantity;
@@ -441,12 +535,20 @@ export function InvoiceScannerModal({
             ? Math.round(item.unitCostNet / unitsPerPack)
             : item.unitCostNet;
 
-          const lineNet = Math.max(
-            0,
-            finalQty * finalUnitCostNet - item.discountNet
-          );
+          const bulkLineTotalNet =
+            item.lineTotalNet > 0
+              ? item.lineTotalNet
+              : Math.max(0, finalQty * finalUnitCostNet - item.discountNet);
+
+          const lineNet = isBulkKg
+            ? bulkLineTotalNet
+            : Math.max(0, finalQty * finalUnitCostNet - item.discountNet);
           const effectiveUnitCost =
-            finalQty > 0 ? Math.round(lineNet / finalQty) : finalUnitCostNet;
+            isBulkKg && weightKg > 0
+              ? Math.max(0, Math.round(lineNet / weightKg))
+              : finalQty > 0
+                ? Math.round(lineNet / finalQty)
+                : finalUnitCostNet;
 
           const prodPricingMode: PricingMode =
             matchedProd?.pricingMode ?? "margin";
@@ -474,11 +576,15 @@ export function InvoiceScannerModal({
             rawCode: item.rawCode,
             rawDescription: item.rawDescription,
             cleanUnitName,
+            entryMode,
+            weightKg,
+            weightKgInput: String(weightKg),
+            bulkLineTotalNet,
             packQuantity: item.quantity,
             packUnitCostNet: item.unitCostNet,
             unitsPerPack,
             unpackToUnits,
-            unpackFromMemory: Boolean(item.unpackFromMemory),
+            unpackFromMemory: !isBulkKg && Boolean(item.unpackFromMemory),
             hasSupplierAlias: Boolean(item.hasSupplierAlias),
             mode:
               item.suggestedAction === "match_existing" && matchedProd
@@ -486,7 +592,8 @@ export function InvoiceScannerModal({
                 : "create_new",
             productId: matchedProd ? matchedProd.id : null,
             existingBarcode: matchedProd?.barcode ?? "",
-            newProductName: unpackToUnits ? cleanUnitName : item.rawDescription,
+            newProductName:
+              unpackToUnits || isBulkKg ? cleanUnitName : item.rawDescription,
             newBarcode: item.rawCode ?? "",
             newSalePriceGross: calculateSuggestedGrossFromMarginCLP(
               effectiveUnitCost,
@@ -494,7 +601,7 @@ export function InvoiceScannerModal({
             ),
             newPricingMode: "margin",
             newTargetMarginPercent: 30,
-            newMinStock: 5,
+            newMinStock: isBulkKg ? 0 : 5,
             updateExistingSalePrice: shouldAutoSuggestPrice,
             existingSalePriceGross: shouldAutoSuggestPrice
               ? suggestedMarginGross
@@ -502,8 +609,8 @@ export function InvoiceScannerModal({
                 ? matchedProd.salePriceGross
                 : item.suggestedSalePriceGross,
             quantity: finalQty,
-            unitCostNet: finalUnitCostNet,
-            discountNet: item.discountNet,
+            unitCostNet: isBulkKg ? effectiveUnitCost : finalUnitCostNet,
+            discountNet: isBulkKg ? 0 : item.discountNet,
             matchConfidence: item.matchConfidence,
             matchReason: item.matchReason,
             candidates: item.candidates,
@@ -809,6 +916,10 @@ export function InvoiceScannerModal({
         rawCode: null,
         rawDescription: "Producto ingresado manualmente",
         cleanUnitName: "",
+        entryMode: "unit",
+        weightKg: 1,
+        weightKgInput: "1",
+        bulkLineTotalNet: 0,
         packQuantity: 1,
         packUnitCostNet: 0,
         unitsPerPack: 1,
@@ -841,12 +952,7 @@ export function InvoiceScannerModal({
 
   function selectExistingProductForRow(tempId: string, product: LocalProduct) {
     updateRow(tempId, (row) => {
-      const lineNet = Math.max(
-        0,
-        row.quantity * row.unitCostNet - row.discountNet
-      );
-      const effectiveUnitCost =
-        row.quantity > 0 ? Math.round(lineNet / row.quantity) : row.unitCostNet;
+      const { effectiveUnitCost } = getRowFinancials(row);
       const pricingMode: PricingMode = product.pricingMode ?? "margin";
       const targetMargin = product.targetMarginPercent ?? 30;
       const costChanged = effectiveUnitCost !== product.costNet;
@@ -886,12 +992,7 @@ export function InvoiceScannerModal({
       }
       const prod = productsById.get(row.productId);
       if (!prod) continue;
-      const lineNet = Math.max(
-        0,
-        row.quantity * row.unitCostNet - row.discountNet
-      );
-      const effectiveUnitCost =
-        row.quantity > 0 ? Math.round(lineNet / row.quantity) : row.unitCostNet;
+      const { effectiveUnitCost } = getRowFinancials(row);
       if (effectiveUnitCost !== prod.costNet) {
         map.set(prod.id, prod);
       }
@@ -908,9 +1009,12 @@ export function InvoiceScannerModal({
     let newCount = 0;
 
     for (const row of includedRows) {
-      const lineNet = Math.max(0, row.quantity * row.unitCostNet - row.discountNet);
-      netTotal += lineNet;
-      totalUnits += row.quantity;
+      const { lineTotalNet } = getRowFinancials(row);
+      netTotal += lineTotalNet;
+      totalUnits +=
+        row.entryMode === "bulk_kg"
+          ? Math.max(1, Math.round(row.weightKg))
+          : row.quantity;
       if (row.mode === "match_existing") existingCount += 1;
       else newCount += 1;
     }
@@ -946,10 +1050,26 @@ export function InvoiceScannerModal({
 
     for (let i = 0; i < includedRows.length; i++) {
       const row = includedRows[i];
-      if (row.quantity <= 0) {
+      const isBulkKg = row.entryMode === "bulk_kg";
+      const { lineTotalNet, effectiveUnitCost } = getRowFinancials(row);
+
+      if (isBulkKg) {
+        if (row.weightKg <= 0) {
+          setError(
+            `La fila #${i + 1} ("${row.rawDescription}") está en modo Por Kilo: ingresa los kilos facturados mayores a 0.`
+          );
+          return;
+        }
+      } else if (row.quantity <= 0) {
         setError(`La fila #${i + 1} debe tener cantidad mayor a 0.`);
         return;
       }
+
+      const sendQuantity = isBulkKg
+        ? Math.max(1, Math.round(row.weightKg))
+        : row.quantity;
+      const sendUnitCostNet = isBulkKg ? effectiveUnitCost : row.unitCostNet;
+      const sendDiscountNet = isBulkKg ? 0 : row.discountNet;
 
       if (row.mode === "match_existing") {
         if (!row.productId) {
@@ -969,11 +1089,18 @@ export function InvoiceScannerModal({
           productId: row.productId,
           rawCode: row.rawCode,
           rawDescription: row.rawDescription,
-          quantity: row.quantity,
-          unitCostNet: row.unitCostNet,
-          discountNet: row.discountNet,
-          unitsPerPack: row.unitsPerPack,
-          unpackToUnits: row.unpackToUnits,
+          quantity: sendQuantity,
+          unitCostNet: sendUnitCostNet,
+          discountNet: sendDiscountNet,
+          unitsPerPack: isBulkKg ? 1 : row.unitsPerPack,
+          unpackToUnits: isBulkKg ? false : row.unpackToUnits,
+          ...(isBulkKg
+            ? {
+                isBulkKg: true,
+                weightKg: row.weightKg,
+                lineTotalNetOverride: lineTotalNet,
+              }
+            : {}),
           ...(barcodeChanged ? { newBarcode: trimmedExistingBarcode } : {}),
           ...(row.updateExistingSalePrice
             ? { newSalePriceGross: row.existingSalePriceGross }
@@ -1002,12 +1129,19 @@ export function InvoiceScannerModal({
           newSalePriceGross: row.newSalePriceGross,
           newPricingMode: row.newPricingMode,
           newTargetMarginPercent: row.newTargetMarginPercent,
-          newMinStock: row.newMinStock,
-          quantity: row.quantity,
-          unitCostNet: row.unitCostNet,
-          discountNet: row.discountNet,
-          unitsPerPack: row.unitsPerPack,
-          unpackToUnits: row.unpackToUnits,
+          newMinStock: isBulkKg ? 0 : row.newMinStock,
+          quantity: sendQuantity,
+          unitCostNet: sendUnitCostNet,
+          discountNet: sendDiscountNet,
+          unitsPerPack: isBulkKg ? 1 : row.unitsPerPack,
+          unpackToUnits: isBulkKg ? false : row.unpackToUnits,
+          ...(isBulkKg
+            ? {
+                isBulkKg: true,
+                weightKg: row.weightKg,
+                lineTotalNetOverride: lineTotalNet,
+              }
+            : {}),
         });
       }
     }
@@ -1699,14 +1833,9 @@ export function InvoiceScannerModal({
                 ) : (
                   <div className="space-y-3">
                     {rows.map((row, idx) => {
-                      const lineTotalNet = Math.max(
-                        0,
-                        row.quantity * row.unitCostNet - row.discountNet
-                      );
-                      const effectiveUnitCost =
-                        row.quantity > 0
-                          ? Math.round(lineTotalNet / row.quantity)
-                          : row.unitCostNet;
+                      const { lineTotalNet, effectiveUnitCost } =
+                        getRowFinancials(row);
+                      const isBulkKg = row.entryMode === "bulk_kg";
                       const linkedProduct =
                         row.productId !== null
                           ? productsById.get(row.productId) ?? null
@@ -1846,9 +1975,10 @@ export function InvoiceScannerModal({
                             </div>
                           </div>
 
-                          {/* Conmutador Display / Caja vs Unidad suelta (siempre disponible; alerta amarilla inteligente) */}
+                          {/* Conmutador de 3 modos: 📦 Unidad | 🎁 Desglosar Pack/Caja | ⚖️ Por Kilo (Granel) */}
                           {(() => {
                             const showYellowPackAlert =
+                              !isBulkKg &&
                               shouldShowPackUnpackAlert({
                                 unitsPerPack: row.unitsPerPack,
                                 unpackToUnits: row.unpackToUnits,
@@ -1865,18 +1995,20 @@ export function InvoiceScannerModal({
                             return (
                               <div
                                 className={`mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-xs ${
-                                  row.unpackToUnits
-                                    ? "border-indigo-300 bg-indigo-50/70"
-                                    : showYellowPackAlert
-                                      ? "border-amber-300 bg-amber-50/80"
-                                      : "border-slate-200 bg-slate-50/70"
+                                  isBulkKg
+                                    ? "border-teal-300 bg-teal-50/80"
+                                    : row.unpackToUnits
+                                      ? "border-indigo-300 bg-indigo-50/70"
+                                      : showYellowPackAlert
+                                        ? "border-amber-300 bg-amber-50/80"
+                                        : "border-slate-200 bg-slate-50/70"
                                 }`}
                               >
                                 <div className="flex flex-wrap items-center gap-2">
                                   <span className="font-extrabold text-slate-700">
-                                    Vender por:
+                                    Modo ingreso:
                                   </span>
-                                  <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
+                                  <div className="inline-flex flex-wrap rounded-lg border border-slate-300 bg-white p-0.5">
                                     <button
                                       type="button"
                                       onClick={() =>
@@ -1890,13 +2022,13 @@ export function InvoiceScannerModal({
                                         )
                                       }
                                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-extrabold transition-colors ${
-                                        !row.unpackToUnits
+                                        row.entryMode === "unit"
                                           ? "bg-slate-900 text-white"
                                           : "text-slate-600 hover:text-slate-900"
                                       }`}
                                     >
                                       <Box className="h-3.5 w-3.5" />
-                                      Caja / Display
+                                      📦 Unidad
                                     </button>
                                     <button
                                       type="button"
@@ -1907,49 +2039,88 @@ export function InvoiceScannerModal({
                                             true,
                                             r.unitsPerPack > 1
                                               ? r.unitsPerPack
-                                              : 12,
+                                              : 6,
                                             linkedProduct
                                           )
                                         )
                                       }
                                       className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-extrabold transition-colors ${
-                                        row.unpackToUnits
+                                        row.entryMode === "unpack"
                                           ? "bg-indigo-600 text-white"
                                           : "text-slate-600 hover:text-slate-900"
                                       }`}
                                     >
                                       <Layers className="h-3.5 w-3.5" />
-                                      Desglosar por unidad
+                                      🎁 Desglosar Pack/Caja
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        updateRow(row.tempId, (r) => {
+                                          const initKg =
+                                            r.weightKg > 0
+                                              ? r.weightKg
+                                              : r.packQuantity > 0
+                                                ? r.packQuantity
+                                                : 1;
+                                          const currentLineNet =
+                                            r.bulkLineTotalNet > 0
+                                              ? r.bulkLineTotalNet
+                                              : Math.max(
+                                                  0,
+                                                  r.packQuantity *
+                                                    r.packUnitCostNet -
+                                                    r.discountNet
+                                                );
+                                          return applyBulkKgToRow(
+                                            r,
+                                            initKg,
+                                            String(initKg),
+                                            currentLineNet,
+                                            linkedProduct
+                                          );
+                                        })
+                                      }
+                                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-extrabold transition-colors ${
+                                        row.entryMode === "bulk_kg"
+                                          ? "bg-teal-600 text-white"
+                                          : "text-slate-600 hover:text-slate-900"
+                                      }`}
+                                    >
+                                      <Scale className="h-3.5 w-3.5" />
+                                      ⚖️ Por Kilo (Granel)
                                     </button>
                                   </div>
 
-                                  <div className="flex items-center gap-1.5">
-                                    <label className="text-[11px] font-bold text-slate-600">
-                                      Unid. por caja/display:
-                                    </label>
-                                    <input
-                                      type="text"
-                                      inputMode="numeric"
-                                      value={String(row.unitsPerPack)}
-                                      onChange={(e) => {
-                                        const nextUnits = Math.max(
-                                          1,
-                                          parseIntField(e.target.value) || 1
-                                        );
-                                        updateRow(row.tempId, (r) =>
-                                          r.unpackToUnits
-                                            ? applyPackUnpackToRow(
-                                                r,
-                                                true,
-                                                nextUnits,
-                                                linkedProduct
-                                              )
-                                            : { ...r, unitsPerPack: nextUnits }
-                                        );
-                                      }}
-                                      className="h-7 w-16 rounded-lg border border-slate-300 bg-white text-center text-xs font-black text-slate-900 tabular-nums focus:border-indigo-600 focus:outline-none"
-                                    />
-                                  </div>
+                                  {!isBulkKg && (
+                                    <div className="flex items-center gap-1.5">
+                                      <label className="text-[11px] font-bold text-slate-600">
+                                        Unid. por caja/pack:
+                                      </label>
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={String(row.unitsPerPack)}
+                                        onChange={(e) => {
+                                          const nextUnits = Math.max(
+                                            1,
+                                            parseIntField(e.target.value) || 1
+                                          );
+                                          updateRow(row.tempId, (r) =>
+                                            r.unpackToUnits
+                                              ? applyPackUnpackToRow(
+                                                  r,
+                                                  true,
+                                                  nextUnits,
+                                                  linkedProduct
+                                                )
+                                              : { ...r, unitsPerPack: nextUnits }
+                                          );
+                                        }}
+                                        className="h-7 w-16 rounded-lg border border-slate-300 bg-white text-center text-xs font-black text-slate-900 tabular-nums focus:border-indigo-600 focus:outline-none"
+                                      />
+                                    </div>
+                                  )}
                                 </div>
 
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
@@ -1958,7 +2129,16 @@ export function InvoiceScannerModal({
                                       Recordado del proveedor
                                     </span>
                                   )}
-                                  {row.unpackToUnits ? (
+                                  {isBulkKg ? (
+                                    <span className="font-bold text-teal-900 tabular-nums">
+                                      {row.weightKg} kg por{" "}
+                                      {formatCLP(row.bulkLineTotalNet)} ={" "}
+                                      <strong>
+                                        {formatCLP(effectiveUnitCost)} / kg neto
+                                      </strong>{" "}
+                                      • Se marcará Por Kilo + ∞ Ilimitado
+                                    </span>
+                                  ) : row.unpackToUnits ? (
                                     <span className="font-bold text-indigo-900 tabular-nums">
                                       {row.packQuantity} caja
                                       {row.packQuantity > 1 ? "s" : ""} ×{" "}
@@ -1978,12 +2158,12 @@ export function InvoiceScannerModal({
                                           row.packUnitCostNet / row.unitsPerPack
                                         )
                                       )}{" "}
-                                      c/u aprox.) — activa &ldquo;Desglosar por
-                                      unidad&rdquo; si vendes suelto
+                                      c/u aprox.) — activa &ldquo;Desglosar
+                                      Pack/Caja&rdquo; si vendes suelto
                                     </span>
                                   ) : (
                                     <span className="text-slate-500">
-                                      Ingresa tal cual viene en factura
+                                      Ingresa por unidad tal cual viene en factura
                                     </span>
                                   )}
                                 </div>
@@ -1991,7 +2171,99 @@ export function InvoiceScannerModal({
                             );
                           })()}
 
-                          {/* Fila media: Cantidades + Costo Unitario Neto + Descuento + Subtotal */}
+                          {/* Fila media: Por Kilo (Granel) vs Cantidad/Costo Unitario */}
+                          {isBulkKg ? (
+                            <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
+                              {/* Kilos facturados */}
+                              <div className="lg:col-span-3">
+                                <label className="mb-1 block text-[11px] font-bold uppercase text-teal-800">
+                                  Kilos Facturados (kg) *
+                                </label>
+                                <div className="relative">
+                                  <input
+                                    type="text"
+                                    inputMode="decimal"
+                                    value={row.weightKgInput}
+                                    onChange={(e) => {
+                                      const raw = e.target.value;
+                                      const parsedKg = parseDecimalKg(raw);
+                                      updateRow(row.tempId, (r) =>
+                                        applyBulkKgToRow(
+                                          r,
+                                          parsedKg,
+                                          raw,
+                                          r.bulkLineTotalNet,
+                                          linkedProduct
+                                        )
+                                      );
+                                    }}
+                                    placeholder="Ej. 11.2"
+                                    className="h-10 w-full rounded-lg border-2 border-teal-400 bg-white pr-10 pl-3 text-right text-base font-black text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none"
+                                  />
+                                  <span className="pointer-events-none absolute top-1/2 right-3 -translate-y-1/2 text-xs font-extrabold text-teal-700">
+                                    kg
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Total Neto de la Línea */}
+                              <div className="lg:col-span-3">
+                                <label className="mb-1 block text-[11px] font-bold uppercase text-teal-800">
+                                  Total Neto Línea (CLP) *
+                                </label>
+                                <div className="relative">
+                                  <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-bold text-slate-400">
+                                    $
+                                  </span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={String(row.bulkLineTotalNet)}
+                                    onChange={(e) => {
+                                      const nextTotal = parseIntField(
+                                        e.target.value
+                                      );
+                                      updateRow(row.tempId, (r) =>
+                                        applyBulkKgToRow(
+                                          r,
+                                          r.weightKg,
+                                          r.weightKgInput,
+                                          nextTotal,
+                                          linkedProduct
+                                        )
+                                      );
+                                    }}
+                                    className="h-10 w-full rounded-lg border-2 border-teal-400 bg-white pr-3 pl-7 text-right text-sm font-black text-slate-900 tabular-nums focus:border-teal-600 focus:outline-none"
+                                  />
+                                </div>
+                              </div>
+
+                              {/* Costo Neto por Kilo calculado automáticamente */}
+                              <div className="lg:col-span-3">
+                                <label className="mb-1 block text-[11px] font-bold uppercase text-teal-800">
+                                  Costo Neto por Kilo (auto)
+                                </label>
+                                <div className="flex h-10 items-center justify-between rounded-lg border border-teal-300 bg-teal-50 px-3">
+                                  <span className="text-[11px] font-bold text-teal-700">
+                                    ÷ {row.weightKg || 0} kg
+                                  </span>
+                                  <span className="text-sm font-black text-teal-950 tabular-nums">
+                                    {formatCLP(effectiveUnitCost)} / kg
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Estado Granel + Ilimitado */}
+                              <div className="lg:col-span-3">
+                                <label className="mb-1 block text-[11px] font-bold uppercase text-slate-500">
+                                  Configuración en Catálogo
+                                </label>
+                                <div className="flex h-10 items-center justify-center rounded-lg border border-sky-200 bg-sky-50 px-2.5 text-center text-[11px] font-extrabold text-sky-900">
+                                  ⚖️ Por Kilo + ∞ Stock Ilimitado
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
                           <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-12">
                             {/* Cantidad */}
                             <div className="lg:col-span-3">
@@ -2012,6 +2284,10 @@ export function InvoiceScannerModal({
                                       return {
                                         ...r,
                                         quantity: nextQty,
+                                        bulkLineTotalNet: Math.max(
+                                          0,
+                                          nextQty * r.unitCostNet - r.discountNet
+                                        ),
                                         ...(!r.unpackToUnits
                                           ? { packQuantity: nextQty }
                                           : {}),
@@ -2034,6 +2310,10 @@ export function InvoiceScannerModal({
                                     updateRow(row.tempId, (r) => ({
                                       ...r,
                                       quantity: nextQty,
+                                      bulkLineTotalNet: Math.max(
+                                        0,
+                                        nextQty * r.unitCostNet - r.discountNet
+                                      ),
                                       ...(!r.unpackToUnits
                                         ? { packQuantity: nextQty }
                                         : {}),
@@ -2049,6 +2329,10 @@ export function InvoiceScannerModal({
                                       return {
                                         ...r,
                                         quantity: nextQty,
+                                        bulkLineTotalNet: Math.max(
+                                          0,
+                                          nextQty * r.unitCostNet - r.discountNet
+                                        ),
                                         ...(!r.unpackToUnits
                                           ? { packQuantity: nextQty }
                                           : {}),
@@ -2094,6 +2378,10 @@ export function InvoiceScannerModal({
                                       return {
                                         ...r,
                                         unitCostNet: nextCost,
+                                        bulkLineTotalNet: Math.max(
+                                          0,
+                                          r.quantity * nextCost - r.discountNet
+                                        ),
                                         ...(!r.unpackToUnits
                                           ? { packUnitCostNet: nextCost }
                                           : {}),
@@ -2126,6 +2414,10 @@ export function InvoiceScannerModal({
                                     updateRow(row.tempId, (r) => ({
                                       ...r,
                                       discountNet: nextDisc,
+                                      bulkLineTotalNet: Math.max(
+                                        0,
+                                        r.quantity * r.unitCostNet - nextDisc
+                                      ),
                                     }));
                                   }}
                                   className="h-10 w-full rounded-lg border border-slate-300 bg-white pr-3 pl-7 text-right text-sm font-bold text-slate-800 tabular-nums focus:border-emerald-600 focus:outline-none"
@@ -2148,6 +2440,7 @@ export function InvoiceScannerModal({
                               </div>
                             </div>
                           </div>
+                          )}
 
                           {/* Fila inferior: Destino en el catálogo (Existente vs Nuevo) */}
                           <div className="mt-3 border-t border-slate-200/80 pt-3">
@@ -2162,17 +2455,25 @@ export function InvoiceScannerModal({
                                       <span className="rounded-lg bg-emerald-100 px-2.5 py-1 text-sm font-black text-emerald-950">
                                         {linkedProduct.name}
                                       </span>
-                                      <span className="text-slate-600 tabular-nums">
-                                        Stock: {linkedProduct.stock} →{" "}
-                                        <strong className="text-emerald-700">
-                                          {linkedProduct.stock + row.quantity} un.
-                                        </strong>
-                                      </span>
+                                      {isBulkKg ? (
+                                        <span className="rounded-full bg-teal-100 px-2 py-0.5 font-extrabold text-teal-900">
+                                          ⚖️ Por Kilo (∞ Ilimitado)
+                                        </span>
+                                      ) : (
+                                        <span className="text-slate-600 tabular-nums">
+                                          Stock: {linkedProduct.stock} →{" "}
+                                          <strong className="text-emerald-700">
+                                            {linkedProduct.stock + row.quantity}{" "}
+                                            un.
+                                          </strong>
+                                        </span>
+                                      )}
                                       <span className="text-slate-500 tabular-nums">
                                         Costo: {formatCLP(linkedProduct.costNet)}{" "}
                                         →{" "}
                                         <strong className="text-slate-900">
                                           {formatCLP(effectiveUnitCost)}
+                                          {isBulkKg ? "/kg" : ""}
                                         </strong>
                                       </span>
                                       <span className="text-slate-500 tabular-nums">

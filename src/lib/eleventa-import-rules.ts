@@ -1,16 +1,16 @@
 /**
- * Reglas de limpieza, deduplicación por precio mayor y clasificación exacta de
- * Perecibles (Stock Ilimitado / Granel por Kilo vs Unidad Entera) para el
+ * Reglas de limpieza, deduplicación por precio mayor y clasificación por
+ * Sentido Común Comercial (Por Kilo en balanza vs Unidad Entera) para el
  * importador Excel / CSV de eleventa.
+ *
+ * IMPORTANTE: Nunca asume que un producto es Por Kilo solo porque su código
+ * contenga letras o no sea EAN numérico.
  */
 
 export interface PerishableClassification {
   unlimitedStock: boolean;
   isBulk: boolean;
-  categoryLabel:
-    | "granel_kilo"
-    | "perecible_unidad"
-    | "regular";
+  categoryLabel: "granel_kilo" | "perecible_unidad" | "regular";
 }
 
 export interface RawEleventaRow {
@@ -86,7 +86,12 @@ export function fixChileanCatalogTypos(normalizedText: string): string {
     .replace(/\brabanitos\b/g, "rabano")
     .replace(/\bespinacas\b/g, "espinaca")
     .replace(/\bhuevos\b/g, "huevo")
-    .replace(/\bcebollines\b/g, "cebollin");
+    .replace(/\bcebollines\b/g, "cebollin")
+    .replace(/\bempanadas\b/g, "empanada")
+    .replace(/\bsopaipillas\b/g, "sopaipilla")
+    .replace(/\bcuchuflis\b/g, "cuchufli")
+    .replace(/\bcuchufli(es)?\b/g, "cuchufli")
+    .replace(/\bhelados\b/g, "helado");
 }
 
 /**
@@ -95,8 +100,11 @@ export function fixChileanCatalogTypos(normalizedText: string): string {
  *    - Descripciones que contengan 'TRASLADO'
  */
 export function isEleventaJunkRow(barcode: string, rawName: string): boolean {
-  const cleanCode = barcode.trim().replace(/^0+/, (m) => (m.length === barcode.trim().length ? "0" : ""));
   const rawCode = barcode.trim();
+  const cleanCode = rawCode.replace(
+    /^0+/,
+    (m) => (m.length === rawCode.length ? "0" : "")
+  );
   if (JUNK_BARCODES.has(rawCode) || JUNK_BARCODES.has(cleanCode)) {
     return true;
   }
@@ -109,29 +117,38 @@ export function isEleventaJunkRow(barcode: string, rawName: string): boolean {
 }
 
 /**
- * Detecta si una descripción corresponde claramente a un snack/envasado industrial
- * (ej. "Papas Fritas Lays 140 g", "Jugo Mango Watts 1.5 L", "Salsa Tomate Carozzi 200 g")
- * para no confundirlo con fruta/verdura fresca o pan a granel.
+ * Productos que SIEMPRE se venden por unidad entera (nunca en balanza),
+ * aunque tengan código con letras o menciones de formato.
  */
-function isPackagedIndustrialFood(fixedNorm: string): boolean {
-  // Bebidas, jugos, néctares, yogurts, galletas, dulces, salsas, conservas, snacks
+function isStrictlyNonBulkUnitProduct(fixedNorm: string): boolean {
+  // Farmacia, aseo, bazar, confitería, helados, abarrotes envasados
   if (
-    /\b(jugo|nectar|bebida|yogurt|yogur|galleta|chicle|caramelo|helado|salsa|ketchup|mayonesa|mermelada|compota|conserva|tarro|lata|pure|sopa|caldo|crema|te|infusion|cafe|cereal|snack|frita|fritas|kryzpo|lays|pringles|marco polo|evercrisp|doritos|cheetos|tika|molde|ideal|bimbo|castano|fuchs|cena|watt|watts|andina|soprole|colun|loncoleche|nestle|carozzi|lucchetti|malloa|pomarola|tucapel|miraflores|banquete|traverso)\b/.test(
+    /\b(eno|sal\s+de\s+fruta|escobillon|escoba|trapero|mopa|cloro|detergente|lavaloza|suavizante|desinfectante|poett|lysoform|jabon|shampoo|acondicionador|balsamo|crema\s+dental|pasta\s+dental|cepillo|papel\s+higienico|confort|nova|toalla|servilleta|panal|encendedor|fosforo|pila|ampolleta|bolsa\s+basura|paracetamol|ibuprofeno|aspirina|tapsin|nastizol|mentholatum|curita|algodon|alcohol|agua\s+oxigenada|cuchufli|helado|paleta|barquillo|chocolito|centella|chirimoya\s+alegre|crazy|mega|dank|savory|trendy|bresler|fruna|alfajor|queque|berlin|dona|donut|pastel|kuchen|torta|pie\s+de|muffin|brownie|medialuna|croissant|super\s*8|chocman|prestigio|sahne|bon\s*o\s*bon|chupete|koyak|cigarro|cigarros|tabaco)\b/.test(
       fixedNorm
     )
   ) {
     return true;
   }
 
-  // Envase con volumen (ml, cc, litros) casi nunca es perecible fresco por kilo/unidad
+  // Bebidas, jugos, néctares, yogurts, galletas, dulces, salsas, conservas, snacks, pan envasado
+  if (
+    /\b(jugo|nectar|bebida|coca\s*cola|fanta|sprite|pepsi|bilz|pap|kem|watts|andina|yogurt|yogur|leche|mantequilla|margarina|galleta|chicle|caramelo|gomita|salsa|ketchup|mayonesa|mostaza|mermelada|manjar|compota|conserva|tarro|lata|pure|sopa|caldo|crema|te|infusion|cafe|cereal|snack|frita|fritas|kryzpo|lays|pringles|marco\s+polo|evercrisp|doritos|cheetos|tika|molde|ideal|bimbo|castano|fuchs|cena|soprole|colun|loncoleche|nestle|carozzi|lucchetti|malloa|pomarola|tucapel|miraflores|banquete|traverso|pf\s+envasado|vienesa|salchicha\s+paquete)\b/.test(
+      fixedNorm
+    )
+  ) {
+    return true;
+  }
+
+  // Envase líquido con volumen (ml, cc, litros) jamás se pesa en balanza
   if (/\b\d+(?:[.,]\d+)?\s*(ml|cc|l|lt|lts|litros)\b/.test(fixedNorm)) {
     return true;
   }
 
-  // Envase pequeño con gramaje fijo (ej. "150 g", "200g") que NO menciona granel/kilo/laminado
+  // Envase industrial con gramaje pequeño fijo (ej. "150 g", "200g", "90 g")
+  // que NO menciona explícitamente granel/kilo/laminado
   if (
     /\b\d+(?:[.,]\d+)?\s*(g|gr|grs)\b/.test(fixedNorm) &&
-    !/\b(granel|kilo|kg|laminado|fresco|porcion|bandeja)\b/.test(fixedNorm)
+    !/\b(granel|kilo|x\s*kg|por\s*kg|laminado)\b/.test(fixedNorm)
   ) {
     return true;
   }
@@ -140,14 +157,28 @@ function isPackagedIndustrialFood(fixedNorm: string): boolean {
 }
 
 /**
- * 3. Clasificación exacta de Perecibles:
- *    - Por Unidad Entera (isBulk = false, unlimitedStock = true):
- *      Melón Tuna, Pepino Ensalada, Lechuga, Brócoli, Choclo Entero, Cilantro,
- *      Albahaca, Cebollín, Ajo, Betarraga, Rábano, Zapallo Italiano, Espinaca, Huevos.
- *    - Por Kilo (isBulk = true, unlimitedStock = true):
- *      Pan a granel, frutas/verduras por kilo (Ají Verde, Palta, Tomate, Limón, Papa,
- *      Cebolla, Zanahoria, Zapallo, Poroto Verde, Morrón, Mango, Kiwi, Uva, Mandarina,
- *      Plátano, Aceitunas) y carnes/fiambres/quesos a granel.
+ * Clasificación por Sentido Común Comercial (ignora si el código tiene letras):
+ *
+ * 1. Por Unidad Entera + Stock Ilimitado (isBulk = false, unlimitedStock = true):
+ *    Perecibles frescos que se venden por unidad:
+ *    - Panadería artesanal por unidad: Empanadas, Sopaipillas
+ *    - Frutas y verduras por unidad: Melón Tuna, Pepino Ensalada, Lechuga, Brócoli,
+ *      Choclo Entero, Cilantro, Albahaca, Cebollín, Ajo, Betarraga, Rábano,
+ *      Zapallo Italiano, Espinaca
+ *    - Huevos
+ *
+ * 2. Por Kilo / Balanza + Stock Ilimitado (isBulk = true, unlimitedStock = true):
+ *    ÚNICAMENTE productos pesables en balanza:
+ *    - Pan a granel (Marraqueta, Hallulla, Amasado, Coliza, Dobladita, Batido, etc.)
+ *    - Carnes, pollo, fiambres y quesos a granel
+ *    - Frutas y verduras pesables (Tomate, Palta, Papa, Cebolla, Limón, Ají Verde,
+ *      Zanahoria, Zapallo, Poroto Verde, Morrón, Mango, Kiwi, Uva, Mandarina,
+ *      Plátano, Aceitunas, Fruta Surtida)
+ *    - Comida de mascotas a granel
+ *
+ * 3. Por Unidad Entera + Stock Normal (isBulk = false, unlimitedStock = false):
+ *    Todos los demás productos (Cuchuflí, Helados, abarrotes, limpieza, farmacia
+ *    como Eno o Escobillón, bebidas, snacks, etc.).
  */
 export function classifyEleventaProduct(
   rawName: string
@@ -157,14 +188,11 @@ export function classifyEleventaProduct(
     return { unlimitedStock: false, isBulk: false, categoryLabel: "regular" };
   }
 
-  // Evitar falsos positivos en snacks, salsas, bebidas sabor fruta o pan de molde envasado
-  if (isPackagedIndustrialFood(fixed)) {
-    return { unlimitedStock: false, isBulk: false, categoryLabel: "regular" };
-  }
-
-  // PRIORIDAD 1: Perecibles por UNIDAD ENTERA (is_bulk = false, unlimited_stock = true)
-  // (Se evalúan primero para que "Zapallo Italiano" y "Cebollín" no caigan en "Zapallo"/"Cebolla")
-  const unitPerishablePatterns: RegExp[] = [
+  // PRIORIDAD 1: Perecibles frescos por UNIDAD ENTERA (is_bulk = false, unlimited_stock = true)
+  // Evaluar antes de filtros genéricos y antes de Por Kilo (Zapallo Italiano ≠ Zapallo, Cebollín ≠ Cebolla)
+  const freshUnitPerishablePatterns: RegExp[] = [
+    /\bempanada\b/,
+    /\bsopaipilla\b/,
     /\bmelon(\s+tuna)?\b/,
     /\bpepino(\s+ensalada)?\b/,
     /\blechuga\b/,
@@ -182,22 +210,35 @@ export function classifyEleventaProduct(
     /\bhuevo\b/,
   ];
 
-  for (const rx of unitPerishablePatterns) {
-    if (rx.test(fixed)) {
+  // Proteger falsos positivos como "Sopa de Choclo", "Jugo Melón", "Galleta Ajo", "Helado"
+  if (!isStrictlyNonBulkUnitProduct(fixed)) {
+    for (const rx of freshUnitPerishablePatterns) {
+      if (rx.test(fixed)) {
+        return {
+          unlimitedStock: true,
+          isBulk: false,
+          categoryLabel: "perecible_unidad",
+        };
+      }
+    }
+  } else {
+    // Excepción: Empanada y Sopaipilla siempre son panadería artesanal por unidad (unlimited_stock = true)
+    if (/\b(empanada|sopaipilla)\b/.test(fixed) && !/\b(masa|tapas|disco)\b/.test(fixed)) {
       return {
         unlimitedStock: true,
         isBulk: false,
         categoryLabel: "perecible_unidad",
       };
     }
+    return { unlimitedStock: false, isBulk: false, categoryLabel: "regular" };
   }
 
-  // PRIORIDAD 2: Perecibles POR KILO (is_bulk = true, unlimited_stock = true)
+  // PRIORIDAD 2: Productos PESABLES EN BALANZA (is_bulk = true, unlimited_stock = true)
 
   // 2a. Pan a granel
   if (
     /\bpan\b/.test(fixed) &&
-    !/\b(molde|rallado|pita|tostado|dulce|pascua|completo\s+bolsa|hamburguesa\s+bolsa)\b/.test(
+    !/\b(molde|rallado|pita|tostado|dulce|pascua|completo\s+bolsa|hamburguesa\s+bolsa|unidad|un)\b/.test(
       fixed
     )
   ) {
@@ -222,8 +263,9 @@ export function classifyEleventaProduct(
     };
   }
 
-  // 2b. Frutas y verduras por kilo (lista exacta solicitada)
+  // 2b. Frutas y verduras pesables en balanza (lista comercial exacta + Fruta Surtida)
   const bulkProducePatterns: RegExp[] = [
+    /\bfruta\s+surtida\b/,
     /\baji(\s+verde)?\b/,
     /\bpalta\b/,
     /\btomate\b/,
@@ -252,27 +294,41 @@ export function classifyEleventaProduct(
     }
   }
 
-  // 2c. Carnes, fiambres y quesos a granel
+  // 2c. Carnes, pollo, fiambres y quesos a granel
   const bulkDeliPatterns: RegExp[] = [
     /\b(jamon|jamonada|salame|mortadela|salchichon|longaniza|choricillo|chorizo|prieta|arrollado|costillar|chuleta|pechuga|trutro|posta|molida|vacuno|cerdo|pollo|pavo|lomo|asiento|plateada|sobrecostilla|bistec|carne)\b/,
     /\bqueso\b/,
   ];
 
-  for (const rx of bulkDeliPatterns) {
-    if (rx.test(fixed)) {
-      return {
-        unlimitedStock: true,
-        isBulk: true,
-        categoryLabel: "granel_kilo",
-      };
+  // Evitar clasificar paquetes cerrados de queso rallado/crema o caldos sabor pollo/carne
+  const isPackagedDeli =
+    /\b(rallado|crema|untar|sobres|sobre|caldo|sopa|cubito|instantaneo|nugget|hamburguesa\s+caja|patitas|empanada)\b/.test(
+      fixed
+    );
+  if (!isPackagedDeli) {
+    for (const rx of bulkDeliPatterns) {
+      if (rx.test(fixed)) {
+        return {
+          unlimitedStock: true,
+          isBulk: true,
+          categoryLabel: "granel_kilo",
+        };
+      }
     }
   }
 
-  // 2d. Cualquier otro producto que explícitamente diga "granel" o "kilo" / "x kg"
-  if (
-    /\b(a\s+granel|granel|por\s+kilo|x\s*kg|x\s*kilo)\b/.test(fixed) &&
-    !/\b\d+\s*kg\b/.test(fixed)
-  ) {
+  // 2d. Comida de mascotas a granel (sin envase sellado de peso fijo como "3 kg", "15 kg", "85 g")
+  const isPetFood =
+    /\b(comida\s+(de\s+)?(perro|gato|mascota)|alimento\s+(de\s+)?(perro|gato|mascota)|master\s*dog|master\s*cat|dog\s*chow|cat\s*chow|champion\s*(dog|cat)?|pedigree|whiskas|cachupin|cannes|sabrokan|sabrocat|fit\s*formula|doko|gati|felix|purina)\b/.test(
+      fixed
+    );
+  const hasSealedBagWeight =
+    /\b\d+(?:[.,]\d+)?\s*(kg|kilos?|g|gr|grs|ml)\b/.test(fixed) &&
+    !/\b(1\s*kg|kilo|x\s*kg|granel)\b/.test(fixed);
+  const isPouchOrCan = /\b(sobre|sachet|pouch|lata|humedo|pat[eé]|snack|hueso|collar|arena)\b/.test(
+    fixed
+  );
+  if (isPetFood && !hasSealedBagWeight && !isPouchOrCan) {
     return {
       unlimitedStock: true,
       isBulk: true,
@@ -280,6 +336,7 @@ export function classifyEleventaProduct(
     };
   }
 
+  // Todo lo demás: Por Unidad Entera con stock normal (NUNCA inferir Por Kilo por código con letras)
   return { unlimitedStock: false, isBulk: false, categoryLabel: "regular" };
 }
 
@@ -363,7 +420,7 @@ function scoreNameQuality(name: string): number {
 /**
  * Ejecuta limpieza y deduplicación completa sobre las filas crudas del CSV de eleventa:
  * 1) Descarta filas basura (códigos 150250, 150280 o 'TRASLADO').
- * 2) Clasifica automáticamente Perecibles Por Kilo vs Por Unidad Entera.
+ * 2) Clasifica automáticamente por Sentido Común Comercial (Por Kilo vs Unidad Entera).
  * 3) Unifica duplicados (por clave canónica de perecible, código o nombre) conservando
  *    siempre el precio de venta MAYOR.
  */
@@ -412,7 +469,6 @@ export function cleanAndDeduplicateEleventaRows(
     const higherPrice = Math.max(existing.salePriceGross, row.salePriceGross);
     const higherCost = Math.max(existing.costNet, row.costNet);
 
-    // Elegir el nombre más limpio (priorizando sin typos y luego el del precio mayor)
     const existingScore =
       scoreNameQuality(existing.originalName) +
       (existing.salePriceGross >= row.salePriceGross ? 5 : 0);
@@ -426,7 +482,6 @@ export function cleanAndDeduplicateEleventaRows(
       ? `${existing.originalName} ($${existing.salePriceGross.toLocaleString("es-CL")})`
       : `${row.originalName} ($${row.salePriceGross.toLocaleString("es-CL")})`;
 
-    // Conservar código de barras real (EAN >= 8 dígitos) si alguno lo tiene
     const existingIsEan = /^\d{8,}$/.test(existing.barcode.trim());
     const incomingIsEan = /^\d{8,}$/.test(row.barcode.trim());
     const winnerBarcode = existingIsEan
@@ -435,11 +490,9 @@ export function cleanAndDeduplicateEleventaRows(
         ? row.barcode
         : existing.barcode || row.barcode;
 
-    // Si alguno fue clasificado como perecible, mantener la clasificación más específica
-    const winnerClassification =
-      existing.classification.unlimitedStock
-        ? existing.classification
-        : classification;
+    const winnerClassification = existing.classification.unlimitedStock
+      ? existing.classification
+      : classification;
 
     byKey.set(dedupKey, {
       ...existing,

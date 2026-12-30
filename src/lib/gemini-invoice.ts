@@ -2,12 +2,12 @@ import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 import { calculateGrossFromNetCLP } from "./currency";
 
-// Según skill gemini-api-dev: gemini-helium es el modelo rápido actual que reemplaza a gemini-4-hydrogen
-export const GEMINI_INVOICE_MODEL = "gemini-helium" as const;
+export const GEMINI_INVOICE_MODEL = "gemini-4-hydrogen" as const;
 
 const INVOICE_MODEL_ATTEMPTS = [
-  { model: "gemini-helium" as const, thinkingLevel: "minimal" as const, maxMs: 40_000 },
-  { model: "gemini-3.5-flash-lite" as const, thinkingLevel: null, maxMs: 20_000 },
+  { model: "gemini-4-hydrogen" as const, thinkingLevel: "low" as const, maxMs: 38_000 },
+  { model: "gemini-3.5-flash-lite" as const, thinkingLevel: "minimal" as const, maxMs: 22_000 },
+  { model: "gemini-helium" as const, thinkingLevel: "minimal" as const, maxMs: 18_000 },
 ] as const;
 
 const TOTAL_EXTRACTION_BUDGET_MS = 60_000;
@@ -16,6 +16,10 @@ function isTransientOrTimeoutError(err: unknown): boolean {
   const msg =
     err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return (
+    msg.includes("429") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("quota") ||
+    msg.includes("rate limit") ||
     msg.includes("503") ||
     msg.includes("service_unavailable") ||
     msg.includes("high demand") ||
@@ -106,17 +110,27 @@ const invoiceExtractionJsonSchema = {
           units_per_pack: {
             type: "integer",
             description:
-              "Cantidad de unidades sueltas contenidas en cada caja, display, pack o bolsa de dulces según la descripción (ej. '(16x35g)' -> 16, 'DP 24U' -> 24, 'CJ 12' -> 12, 'BOLSA 100U' / '100 CHUPETES' -> 100, 'PACK 6' -> 6). Si es un producto unitario simple, devolver 1.",
+              "Cantidad de unidades/formatos vendibles contenidos en cada caja, display, pack o bolsa según la descripción (ej. '(16x35g)' -> 16, 'DP 24U' -> 24, 'CJ 12' -> 12, 'BOLSA 100U' / '100 CHUPETES' -> 100, 'PACK 6' -> 6). En formatos compuestos como 'CAJA HUEVOS 6x30' (6 bandejas de 30 huevos) devolver el multiplicador de empaques vendibles: 6 (NO 180). Si es unidad simple o cobrado por KG a granel, devolver 1.",
+          },
+          is_bulk_kg: {
+            type: "boolean",
+            description:
+              "true ÚNICAMENTE si la línea se factura por peso en kilogramos (unidad KG/KILOS, ej. 11.2 kg de pollo, 4.85 kg queso gauda, 15.5 kg pan). false en todos los productos por unidad o caja.",
+          },
+          weight_kg: {
+            type: ["number", "null"],
+            description:
+              "Kilos facturados con decimales (ej. 11.2, 4.85) cuando is_bulk_kg es true; null cuando is_bulk_kg es false.",
           },
           quantity: {
             type: "integer",
             description:
-              "Cantidad entera comprada (en unidades o paquetes según se facture, mínimo 1).",
+              "Cantidad entera comprada (en unidades o paquetes según se facture, mínimo 1). Si is_bulk_kg es true, devolver 1 (el peso exacto va en weight_kg).",
           },
           unit_cost_net: {
             type: "integer",
             description:
-              "Precio/costo unitario NETO (sin IVA) en pesos chilenos CLP como número entero.",
+              "Precio/costo unitario NETO (sin IVA) en pesos chilenos CLP como número entero. Si is_bulk_kg es true, corresponde al costo neto por 1 KILO.",
           },
           discount_net: {
             type: "integer",
@@ -126,7 +140,7 @@ const invoiceExtractionJsonSchema = {
           line_total_net: {
             type: "integer",
             description:
-              "Total neto de esta línea en pesos chilenos CLP (cantidad * unit_cost_net - discount_net).",
+              "Total neto de esta línea en pesos chilenos CLP (cantidad * unit_cost_net - discount_net, o weight_kg * unit_cost_net - discount_net si es por KG).",
           },
         },
         required: [
@@ -134,6 +148,8 @@ const invoiceExtractionJsonSchema = {
           "description",
           "clean_unit_name",
           "units_per_pack",
+          "is_bulk_kg",
+          "weight_kg",
           "quantity",
           "unit_cost_net",
           "discount_net",
@@ -174,9 +190,19 @@ const rawExtractedItemSchema = z.object({
     .optional()
     .default(1)
     .transform((n) => (Number.isFinite(n) ? Math.max(1, Math.round(n)) : 1)),
+  is_bulk_kg: z.boolean().optional().default(false),
+  weight_kg: z.coerce
+    .number()
+    .nullable()
+    .optional()
+    .transform((v) =>
+      v !== null && v !== undefined && Number.isFinite(v) && v > 0
+        ? Math.round(v * 1000) / 1000
+        : null
+    ),
   quantity: z.coerce
     .number()
-    .transform((n) => Math.max(1, Math.round(n))),
+    .transform((n) => (Number.isFinite(n) ? Math.max(1, Math.round(n)) : 1)),
   unit_cost_net: z.coerce
     .number()
     .transform((n) => Math.max(0, Math.round(n))),
@@ -263,11 +289,19 @@ Reglas estrictas de extracción:
 5. CANTIDADES: Deben ser enteros positivos (>= 1).
 6. CÓDIGOS: Extrae el código de barras (EAN/UPC) o SKU del producto si figura en la columna Código/SKU; si no existe, devuelve null.
 7. FECHA: Formatea "invoice_date" como YYYY-MM-DD (ej. 2026-12-29) si es legible.
-8. DISPLAYS, CAJAS, PACKS Y BOLSAS DE DULCES (units_per_pack y clean_unit_name):
+8. DISPLAYS, CAJAS, PACKS, FORMATOS COMPUESTOS Y BOLSAS DE DULCES (units_per_pack y clean_unit_name):
    - En facturas chilenas de confites, dulces, galletas, bebidas y abarrotes, los proveedores facturan por Display, Caja, Pack o Bolsa de dulces (ej. "(16x35g)", "DP 24U", "DISP 18", "CJ 12", "12X126G", "PACK 6", "BOLSA 100 CHUPETES", "BOLS 50U", "X100").
-   - Extrae el número de unidades por empaque en "units_per_pack" (ej. "(16x35g)" -> 16, "DP 24U" -> 24, "CJ 12" -> 12, "BOLSA 100 CHUPETES" -> 100). Si el producto ya viene por unidad simple, devuelve 1.
-   - En "clean_unit_name", entrega el nombre limpio y comercial de 1 unidad suelta SIN el prefijo mayorista ni la cantidad de la caja/bolsa, conservando el gramaje/tamaño unitario si aparece (ej. "DP CHOCOLATE PRESTIGIO (16x35g)" -> "Chocolate Prestigio Barra 35 g"; "BOLSA 100 CHUPETES KOYAK" -> "Chupete Koyak"; "CJ GALLETA TRITON VAINILLA 12x126g" -> "Galletas Tritón Vainilla 126 g").
-9. NO INVENTES PRODUCTOS: Extrae únicamente las líneas reales de productos visibles en el documento. Si un dato de cabecera no es legible, usa null.`;
+   - Extrae el número de unidades vendibles por empaque en "units_per_pack" (ej. "(16x35g)" -> 16, "DP 24U" -> 24, "CJ 12" -> 12, "BOLSA 100 CHUPETES" -> 100). Si el producto ya viene por unidad simple, devuelve 1.
+   - FORMATOS COMPUESTOS (ej. "6x30", "CAJA HUEVOS 6x30", "CAJA 6 BANDEJAS 30 HUEVOS", "4x6"): detecta el multiplicador de unidades/bandejas vendibles (el PRIMER número: 6 bandejas de 30 huevos -> units_per_pack: 6, NO 180; clean_unit_name: "Bandeja 30 Huevos"). Nunca multipliques 6 * 30 = 180.
+   - En "clean_unit_name", entrega el nombre limpio y comercial de 1 unidad o bandeja suelta SIN el prefijo mayorista ni la cantidad de la caja/bolsa, conservando el gramaje/tamaño unitario si aparece (ej. "DP CHOCOLATE PRESTIGIO (16x35g)" -> "Chocolate Prestigio Barra 35 g"; "BOLSA 100 CHUPETES KOYAK" -> "Chupete Koyak"; "CJ GALLETA TRITON VAINILLA 12x126g" -> "Galletas Tritón Vainilla 126 g"; "CAJA HUEVO BLANCO 6x30" -> "Bandeja 30 Huevos Blancos").
+9. PRODUCTOS FACTURADOS POR KILO / GRANEL (is_bulk_kg y weight_kg):
+   - Cuando una línea venga facturada por kilogramos (unidad "KG", "KILOS", "KGS", peso decimal como "11.2 KG TRUTRO POLLO", "4.85 KG QUESO GAUDA", "18.5 KG PAN MARRAQUETA"):
+     * Marca "is_bulk_kg": true
+     * Coloca el peso exacto con decimales en "weight_kg" (ej. 11.2)
+     * Deja "units_per_pack": 1 y "quantity": 1
+     * Coloca en "line_total_net" el total neto exacto de la línea en CLP, y en "unit_cost_net" el costo neto por 1 KILO (Math.round(line_total_net / weight_kg)).
+   - Si el producto NO se factura por kilos a granel, devuelve "is_bulk_kg": false y "weight_kg": null.
+10. NO INVENTES PRODUCTOS: Extrae únicamente las líneas reales de productos visibles en el documento. Si un dato de cabecera no es legible, usa null.`;
 
 export class InvoiceExtractionTimeoutError extends Error {
   constructor(message: string) {
@@ -424,9 +458,13 @@ export async function extractInvoiceWithGemini(params: {
 
   // Normalizar totales de líneas y cabecera en CLP enteros
   const computedItemsNet = parsed.items.reduce((sum, item) => {
+    const qtyOrWeight =
+      item.is_bulk_kg && item.weight_kg && item.weight_kg > 0
+        ? item.weight_kg
+        : item.quantity;
     const expectedLine = Math.max(
       0,
-      item.quantity * item.unit_cost_net - item.discount_net
+      Math.round(qtyOrWeight * item.unit_cost_net - item.discount_net)
     );
     const effectiveLine =
       item.line_total_net > 0 ? item.line_total_net : expectedLine;

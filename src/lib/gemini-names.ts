@@ -155,19 +155,21 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
    - Gramos: "g" minúscula ("gr", "grs", "G" -> "g", ej. "400g" -> "400 g")
    - Kilogramos: "kg" minúscula ("k", "kl", "kilo", "KG" -> "kg", ej. "1kg" -> "1 kg")
 
-2) family_group (REGLA ESTRICTA: MISMA MARCA + MISMO PRODUCTO/LÍNEA + MISMO TAMAÑO/UNIDAD EXACTOS, variando SOLO sabor o variedad):
-   ÚNICAMENTE agrupa bajo el mismo family_group productos que cumplan TODAS estas condiciones a la vez:
-   a) MISMA MARCA OBLIGATORIA: Incluye SIEMPRE la marca exacta en family_group. NUNCA juntes marcas distintas aunque sea el mismo tipo de producto y mismo peso.
-      - Ejemplo: "Surtido de Mariscos San Remo 400 g" -> family_group: "Surtido de Mariscos San Remo 400 g"
-      - Ejemplo: "Surtido de Mariscos Robinson Crusoe 400 g" -> family_group: "Surtido de Mariscos Robinson Crusoe 400 g" (NUNCA los pongas en "Surtido de Mariscos 400 g").
-   b) MISMO GRAMAJE, LITRAJE Y UNIDAD EXACTOS: NUNCA juntes tamaños ni unidades distintas aunque sea la misma marca y línea.
-      - Ejemplo: "Endulzante Iansa Cero K 300 g" -> family_group: "Endulzante Iansa Cero K 300 g"
-      - Ejemplo: "Endulzante Iansa Cero K 780 ml" -> family_group: "Endulzante Iansa Cero K 780 ml" (NUNCA los juntes bajo "Endulzante Iansa Cero K").
-      - Distintos gramajes o volúmenes SIEMPRE son familias distintas ("Galleta Kuky Chipers 190 g" ≠ "Galleta Kuky Chipers 120 g"; "Agua Benedictino 500 ml" ≠ "Agua Benedictino 1.5 L"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
-   c) SOLO VARIAR SABOR O VARIEDAD: Quita únicamente sabores, rellenos, coberturas o variedades (Bocado, Chirimoya, Frutilla, Helado, Vainilla, Chocolate, Chocolate Blanco, Limón, Naranja, Durazno, Manzana, Piña, Mora, Lúcuma, Plátano, Clásica, Clásico, Zero, Original, Light, Sin Gas, Con Gas, Sin Azúcar, Entera, Semidescremada, Descremada, Natural, etc.).
-      - Ejemplo: "Oreo Original 108 g" y "Oreo Vainilla 108 g" -> AMBAS family_group: "Galleta Oreo 108 g".
+2) family_group (REGLA ULTRA ESTRICTA: MISMA MARCA + MISMO PRODUCTO/MATERIAL + MISMA CANTIDAD DE UNIDADES + MISMAS MEDIDAS/TAMAÑO/UNIDAD EXACTOS):
+   ÚNICAMENTE agrupa bajo el mismo family_group productos que cumplan TODAS estas condiciones a la vez (solo variando sabor, aroma o variedad):
+   a) MISMA MARCA OBLIGATORIA: Incluye SIEMPRE la marca exacta en family_group. NUNCA juntes un producto sin marca con uno de marca (ej. "Jabón sin marca" vs "Jabón Le Sancy"), ni marcas distintas (ej. "Surtido de Mariscos San Remo 400 g" ≠ "Surtido de Mariscos Robinson Crusoe 400 g"). Si un producto NO tiene marca clara, usa family_group: null.
+   b) MISMA CANTIDAD DE UNIDADES EXACTA: NUNCA juntes bandejas o packs con distinta cantidad de unidades (ej. "Bandeja 16 Huevos" ≠ "Bandeja 30 Huevos"; "Pack 6" ≠ "Pack 12").
+   c) MISMAS MEDIDAS Y GRAMAJE/LITRAJE/UNIDAD EXACTOS: NUNCA juntes medidas distintas ("Bolsa Basura 50x70" ≠ "Bolsa Basura 80x120") ni pesos/unidades distintas ("Endulzante Iansa Cero K 300 g" ≠ "Endulzante Iansa Cero K 780 ml"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
+   d) MISMO MATERIAL Y TIPO FUNCIONAL: NUNCA juntes materiales o tipos distintos (ej. "Encendedor Recargable" ≠ "Encendedor Metálico"; "Detergente Líquido" ≠ "Detergente Polvo").
+   e) SOLO VARIAR SABOR, AROMA O VARIEDAD: Ej. "Oreo Original 108 g" y "Oreo Vainilla 108 g" -> AMBAS family_group: "Galleta Oreo 108 g"; "Jabón Le Sancy Avena 90 g" y "Jabón Le Sancy Almendra 90 g" -> AMBAS family_group: "Jabón Le Sancy 90 g".
 
 EJEMPLOS OBLIGATORIOS (síguelos al pie de la letra):
+- "Jabón Tocador 90g" (sin marca) -> family_group: null
+- "Jabón Le Sancy Avena 90g" -> family_group: "Jabón Le Sancy 90 g"
+- "Bandeja 16 Huevos" -> family_group: null (o "Bandeja 16 Huevos", JAMÁS igual a "Bandeja 30 Huevos")
+- "Bandeja 30 Huevos" -> family_group: null (o "Bandeja 30 Huevos")
+- "Bolsa Basura 50x70" -> family_group: null (JAMÁS igual a "Bolsa Basura 80x120")
+- "Encendedor Recargable" -> family_group: null (JAMÁS igual a "Encendedor Metálico")
 - "Oreo Original 108g" -> standardized_name: "Galleta Oreo Original 108 g", family_group: "Galleta Oreo 108 g"
 - "Oreo Vainilla 108g" -> standardized_name: "Galleta Oreo Vainilla 108 g", family_group: "Galleta Oreo 108 g"
 - "Surtido de Mariscos San Remo 400g" -> standardized_name: "Surtido de Mariscos San Remo 400 g", family_group: "Surtido de Mariscos San Remo 400 g"

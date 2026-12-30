@@ -69,13 +69,21 @@ export async function POST(request: NextRequest) {
     const normalizedRut = normalizeSupplierRut(payload.supplierRut);
 
     // Calcular totales reales CLP enteros desde las líneas validadas por el humano
-    const netTotal = payload.items.reduce((sum, item) => {
-      const lineNet = Math.max(
-        0,
-        item.quantity * item.unitCostNet - item.discountNet
-      );
-      return sum + lineNet;
-    }, 0);
+    const resolveItemLineNet = (item: (typeof payload.items)[number]) => {
+      if (item.isBulkKg) {
+        if (typeof item.lineTotalNetOverride === "number") {
+          return Math.max(0, item.lineTotalNetOverride);
+        }
+        const kg = item.weightKg && item.weightKg > 0 ? item.weightKg : item.quantity;
+        return Math.max(0, Math.round(kg * item.unitCostNet - item.discountNet));
+      }
+      return Math.max(0, item.quantity * item.unitCostNet - item.discountNet);
+    };
+
+    const netTotal = payload.items.reduce(
+      (sum, item) => sum + resolveItemLineNet(item),
+      0
+    );
     const { taxAmount: taxTotal, grossAmount: grossTotal } =
       calculateGrossFromNetCLP(netTotal);
 
@@ -109,6 +117,8 @@ export async function POST(request: NextRequest) {
         number,
         {
           totalQty: number;
+          isBulkKg: boolean;
+          bulkKgTotal: number;
           latestEffectiveUnitCostNet: number;
           newSalePriceGross?: number;
           newBarcode?: string;
@@ -147,15 +157,18 @@ export async function POST(request: NextRequest) {
       }> = [];
 
       for (const item of payload.items) {
-        const lineTotalNet = Math.max(
-          0,
-          item.quantity * item.unitCostNet - item.discountNet
-        );
-        const effectiveUnitCostNet = Math.max(
-          0,
-          Math.round(lineTotalNet / item.quantity)
-        );
-        totalUnitsAdded += item.quantity;
+        const lineTotalNet = resolveItemLineNet(item);
+        const isBulkKg = Boolean(item.isBulkKg && item.weightKg && item.weightKg > 0);
+        const weightKg = isBulkKg && item.weightKg ? item.weightKg : null;
+        const effectiveUnitCostNet =
+          isBulkKg && weightKg
+            ? Math.max(0, Math.round(lineTotalNet / weightKg))
+            : Math.max(0, Math.round(lineTotalNet / item.quantity));
+        const recordedQtyInt =
+          isBulkKg && weightKg
+            ? Math.max(1, Math.round(weightKg))
+            : item.quantity;
+        totalUnitsAdded += recordedQtyInt;
 
         if (item.mode === "create_new") {
           const [createdProduct] = await tx
@@ -168,8 +181,10 @@ export async function POST(request: NextRequest) {
               salePriceGross: item.newSalePriceGross,
               pricingMode: item.newPricingMode,
               targetMarginPercent: item.newTargetMarginPercent,
-              stock: item.quantity,
-              minStock: item.newMinStock,
+              stock: isBulkKg ? 0 : item.quantity,
+              minStock: isBulkKg ? 0 : item.newMinStock,
+              unlimitedStock: isBulkKg,
+              isBulk: isBulkKg,
               isActive: true,
             })
             .returning({
@@ -184,8 +199,8 @@ export async function POST(request: NextRequest) {
             productId: createdProduct.id,
             rawCode: item.rawCode,
             rawDescription: item.rawDescription,
-            quantity: item.quantity,
-            unitCostNet: item.unitCostNet,
+            quantity: recordedQtyInt,
+            unitCostNet: isBulkKg ? effectiveUnitCostNet : item.unitCostNet,
             discountNet: item.discountNet,
             lineTotalNet,
           });
@@ -194,20 +209,22 @@ export async function POST(request: NextRequest) {
             supplierSku: normalizeSupplierSku(item.rawCode),
             supplierDescription: item.rawDescription.trim(),
             productId: createdProduct.id,
-            unitsPerPack: Math.max(1, item.unitsPerPack),
-            unpackToUnits: Boolean(item.unpackToUnits),
+            unitsPerPack: isBulkKg ? 1 : Math.max(1, item.unitsPerPack),
+            unpackToUnits: isBulkKg ? false : Boolean(item.unpackToUnits),
           });
 
           newProductMovements.push({
             storeId: store.id,
             productId: createdProduct.id,
             movementType: "invoice_entry",
-            quantityDelta: item.quantity,
+            quantityDelta: recordedQtyInt,
             stockAfter: createdProduct.stock,
             unitCostNet: effectiveUnitCostNet,
             referenceType: "supplier_invoice",
             referenceId: insertedInvoice.id,
-            note: `${noteLabel} (Producto nuevo)`,
+            note: isBulkKg && weightKg
+              ? `${noteLabel} (Producto nuevo granel — ${weightKg} kg)`
+              : `${noteLabel} (Producto nuevo)`,
           });
         } else {
           const cleanNewBarcode =
@@ -217,7 +234,12 @@ export async function POST(request: NextRequest) {
 
           const prev = existingAgg.get(item.productId);
           if (prev) {
-            prev.totalQty += item.quantity;
+            if (isBulkKg && weightKg) {
+              prev.isBulkKg = true;
+              prev.bulkKgTotal = Math.round((prev.bulkKgTotal + weightKg) * 1000) / 1000;
+            } else {
+              prev.totalQty += item.quantity;
+            }
             prev.latestEffectiveUnitCostNet = effectiveUnitCostNet;
             if (typeof item.newSalePriceGross === "number") {
               prev.newSalePriceGross = item.newSalePriceGross;
@@ -227,7 +249,9 @@ export async function POST(request: NextRequest) {
             }
           } else {
             existingAgg.set(item.productId, {
-              totalQty: item.quantity,
+              totalQty: isBulkKg ? 0 : item.quantity,
+              isBulkKg,
+              bulkKgTotal: isBulkKg && weightKg ? weightKg : 0,
               latestEffectiveUnitCostNet: effectiveUnitCostNet,
               ...(typeof item.newSalePriceGross === "number"
                 ? { newSalePriceGross: item.newSalePriceGross }
@@ -241,8 +265,8 @@ export async function POST(request: NextRequest) {
             productId: item.productId,
             rawCode: item.rawCode,
             rawDescription: item.rawDescription,
-            quantity: item.quantity,
-            unitCostNet: item.unitCostNet,
+            quantity: recordedQtyInt,
+            unitCostNet: isBulkKg ? effectiveUnitCostNet : item.unitCostNet,
             discountNet: item.discountNet,
             lineTotalNet,
           });
@@ -251,8 +275,8 @@ export async function POST(request: NextRequest) {
             supplierSku: normalizeSupplierSku(item.rawCode),
             supplierDescription: item.rawDescription.trim(),
             productId: item.productId,
-            unitsPerPack: Math.max(1, item.unitsPerPack),
-            unpackToUnits: Boolean(item.unpackToUnits),
+            unitsPerPack: isBulkKg ? 1 : Math.max(1, item.unitsPerPack),
+            unpackToUnits: isBulkKg ? false : Boolean(item.unpackToUnits),
           });
         }
       }
@@ -269,7 +293,15 @@ export async function POST(request: NextRequest) {
         const [updated] = await tx
           .update(products)
           .set({
-            stock: sql`${products.stock} + ${entry.totalQty}`,
+            ...(entry.isBulkKg
+              ? {
+                  isBulk: true,
+                  unlimitedStock: true,
+                  minStock: 0,
+                }
+              : {
+                  stock: sql`${products.stock} + ${entry.totalQty}`,
+                }),
             costNet: entry.latestEffectiveUnitCostNet,
             ...(typeof entry.newSalePriceGross === "number"
               ? { salePriceGross: entry.newSalePriceGross }
@@ -294,12 +326,16 @@ export async function POST(request: NextRequest) {
           storeId: store.id,
           productId: updated.id,
           movementType: "invoice_entry",
-          quantityDelta: entry.totalQty,
+          quantityDelta: entry.isBulkKg
+            ? Math.max(1, Math.round(entry.bulkKgTotal || 1))
+            : entry.totalQty,
           stockAfter: updated.stock,
           unitCostNet: entry.latestEffectiveUnitCostNet,
           referenceType: "supplier_invoice",
           referenceId: insertedInvoice.id,
-          note: noteLabel,
+          note: entry.isBulkKg
+            ? `${noteLabel} (${entry.bulkKgTotal} kg granel)`
+            : noteLabel,
         });
       }
 

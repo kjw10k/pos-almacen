@@ -403,10 +403,14 @@ export async function POST(request: NextRequest) {
           best.matchReason === "barcode" ||
           best.similarityScore >= AUTO_MATCH_THRESHOLD);
 
-      const lineTotalNet = Math.max(
-        0,
-        item.quantity * item.unit_cost_net - item.discount_net
-      );
+      const isBulkKg = Boolean(item.is_bulk_kg && item.weight_kg && item.weight_kg > 0);
+      const weightKg = isBulkKg ? item.weight_kg : null;
+
+      const lineTotalNet = isBulkKg && weightKg
+        ? item.line_total_net > 0
+          ? item.line_total_net
+          : Math.max(0, Math.round(weightKg * item.unit_cost_net - item.discount_net))
+        : Math.max(0, item.quantity * item.unit_cost_net - item.discount_net);
 
       // Resolver preferencia de Display/Pack (memoria del proveedor tiene prioridad sobre heurística IA)
       const hasRememberedAlias =
@@ -420,22 +424,25 @@ export async function POST(request: NextRequest) {
         ? Boolean(bestAliasRow.unpack_to_units)
         : false;
 
-      const resolvedUnitsPerPack =
-        hasRememberedAlias && rememberedUnpack && rememberedUnits > 1
+      const resolvedUnitsPerPack = isBulkKg
+        ? 1
+        : hasRememberedAlias && rememberedUnpack && rememberedUnits > 1
           ? rememberedUnits
           : Math.max(1, item.units_per_pack, rememberedUnits);
       const suggestedUnpackToUnits =
-        rememberedUnpack && resolvedUnitsPerPack > 1;
+        !isBulkKg && rememberedUnpack && resolvedUnitsPerPack > 1;
 
       const effectiveUnitCost =
-        item.quantity > 0
-          ? Math.round(
-              lineTotalNet /
-                (suggestedUnpackToUnits
-                  ? item.quantity * resolvedUnitsPerPack
-                  : item.quantity)
-            )
-          : item.unit_cost_net;
+        isBulkKg && weightKg && weightKg > 0
+          ? Math.max(0, Math.round(lineTotalNet / weightKg))
+          : item.quantity > 0
+            ? Math.round(
+                lineTotalNet /
+                  (suggestedUnpackToUnits
+                    ? item.quantity * resolvedUnitsPerPack
+                    : item.quantity)
+              )
+            : item.unit_cost_net;
 
       matchedItems.push({
         tempId: `inv-item-${idx}-${crypto.randomUUID().slice(0, 8)}`,
@@ -444,10 +451,12 @@ export async function POST(request: NextRequest) {
         cleanUnitName,
         unitsPerPack: resolvedUnitsPerPack,
         suggestedUnpackToUnits,
-        unpackFromMemory: hasRememberedAlias && rememberedUnpack,
+        unpackFromMemory: !isBulkKg && hasRememberedAlias && rememberedUnpack,
         hasSupplierAlias: hasRememberedAlias,
+        isBulkKg,
+        weightKg,
         quantity: item.quantity,
-        unitCostNet: item.unit_cost_net,
+        unitCostNet: isBulkKg ? effectiveUnitCost : item.unit_cost_net,
         discountNet: item.discount_net,
         lineTotalNet,
         suggestedAction: shouldAutoMatch ? "match_existing" : "create_new",

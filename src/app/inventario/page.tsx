@@ -33,6 +33,7 @@ import {
   deleteProductsAction,
   getProductMovementsAction,
   registerStockEntryAction,
+  toggleProductBulkModeAction,
   updateProductAction,
   type ProductMovementView,
 } from "@/actions/inventory";
@@ -143,6 +144,7 @@ export default function InventarioPage() {
     {}
   );
   const [savingQuickPrices, setSavingQuickPrices] = useState(false);
+  const [togglingBulkId, setTogglingBulkId] = useState<number | null>(null);
 
   // Selección múltiple y Edición Masiva de Precios en Lote
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -921,6 +923,55 @@ export default function InventarioPage() {
       );
     } finally {
       setFormSaving(false);
+    }
+  }
+
+  async function handleToggleBulkMode(product: LocalProduct) {
+    if (togglingBulkId !== null) return;
+    const nextIsBulk = !Boolean(product.isBulk);
+    const nextUnlimited = nextIsBulk ? true : Boolean(product.unlimitedStock);
+    setTogglingBulkId(product.id);
+    try {
+      if (!isEffectivelyOffline && product.id > 0) {
+        const res = await toggleProductBulkModeAction({
+          id: product.id,
+          isBulk: nextIsBulk,
+        });
+        if (!res.ok || !res.data) {
+          setToast({
+            type: "error",
+            text: res.error ?? "No se pudo cambiar el modo de venta.",
+          });
+          return;
+        }
+        await posDb.products.put(res.data);
+        void pullCatalogDelta();
+      } else {
+        await updateProductOffline({
+          id: product.id,
+          payload: {
+            barcode: product.barcode,
+            name: product.name,
+            department: product.department ?? null,
+            familyGroup: product.familyGroup ?? null,
+            costNet: product.costNet,
+            salePriceGross: product.salePriceGross,
+            pricingMode: product.pricingMode ?? "margin",
+            targetMarginPercent: product.targetMarginPercent ?? 30,
+            minStock: nextUnlimited ? 0 : product.minStock,
+            unlimitedStock: nextUnlimited,
+            isBulk: nextIsBulk,
+            isActive: product.isActive,
+          },
+        });
+      }
+
+      setToast({
+        type: "success",
+        text: `"${product.name}" cambiado a ${nextIsBulk ? "⚖️ Por Kilo (kg)" : "1u Por Unidad Entera"}.`,
+      });
+    } finally {
+      setTogglingBulkId(null);
     }
   }
 
@@ -1921,12 +1972,30 @@ export default function InventarioPage() {
                               Recargo +{targetMargin}%
                             </span>
                           )}
-                          {product.isBulk && (
-                            <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900">
-                              <Scale className="h-2.5 w-2.5" />
-                              Por Kilo (kg)
-                            </span>
-                          )}
+                          <button
+                            type="button"
+                            disabled={togglingBulkId === product.id}
+                            onClick={() => void handleToggleBulkMode(product)}
+                            title={
+                              product.isBulk
+                                ? "Clic para cambiar a venta Por Unidad Entera"
+                                : "Clic para cambiar a venta Por Kilo (Granel / Balanza)"
+                            }
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold transition-colors disabled:opacity-50 ${
+                              product.isBulk
+                                ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900"
+                            }`}
+                          >
+                            {product.isBulk ? (
+                              <>
+                                <Scale className="h-2.5 w-2.5" />
+                                Por Kilo (kg)
+                              </>
+                            ) : (
+                              <>1u Por Unidad</>
+                            )}
+                          </button>
                           {product.department && (
                             <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-900">
                               <Tag className="h-2.5 w-2.5" />

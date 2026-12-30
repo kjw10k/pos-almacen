@@ -32,6 +32,10 @@ export interface ExtractedInvoiceItemDraft {
   unpackFromMemory: boolean;
   /** true si ya existe un alias guardado en supplier_product_aliases para este producto/proveedor */
   hasSupplierAlias: boolean;
+  /** true si la factura cobra esta línea por peso en kilogramos (ej. 11.2 kg de pollo) */
+  isBulkKg: boolean;
+  /** Kilos facturados (decimal, ej. 11.2) cuando isBulkKg = true */
+  weightKg: number | null;
   quantity: number;
   unitCostNet: number;
   discountNet: number;
@@ -69,6 +73,12 @@ export interface ConfirmInvoiceItemExisting {
   /** Preferencia de empaque para recordar en supplier_product_aliases */
   unitsPerPack: number;
   unpackToUnits: boolean;
+  /** true si el ítem se ingresa como producto Por Kilo / Granel (marca is_bulk=true y unlimited_stock=true) */
+  isBulkKg?: boolean;
+  /** Kilos facturados (decimal, ej. 11.2) cuando isBulkKg = true */
+  weightKg?: number;
+  /** Total neto exacto de la línea en CLP cuando isBulkKg = true */
+  lineTotalNetOverride?: number;
   /** Opcional: asignar o actualizar el código de barras físico del producto existente */
   newBarcode?: string | null;
   /** Opcional: actualizar precio de venta con IVA al mismo tiempo */
@@ -91,6 +101,12 @@ export interface ConfirmInvoiceItemNew {
   /** Preferencia de empaque para recordar en supplier_product_aliases */
   unitsPerPack: number;
   unpackToUnits: boolean;
+  /** true si el ítem se crea como producto Por Kilo / Granel (marca is_bulk=true y unlimited_stock=true) */
+  isBulkKg?: boolean;
+  /** Kilos facturados (decimal, ej. 11.2) cuando isBulkKg = true */
+  weightKg?: number;
+  /** Total neto exacto de la línea en CLP cuando isBulkKg = true */
+  lineTotalNetOverride?: number;
 }
 
 export type ConfirmInvoiceItemInput =

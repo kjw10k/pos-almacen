@@ -68,11 +68,12 @@ Reglas cleanName ([Marca/Producto] [Variante/Sabor] [Tamaño: ml, L, g, kg, un])
 - Expande abreviaturas chilenas: s/g->"Sin Gas", c/g->"Con Gas", s/a->"Sin Azúcar", coca->"Coca-Cola", normal->"Original" (en bebidas), benedictino/cachantun/vital->"Agua ...".
 - Unidades con 1 espacio: ml, L (mayúscula), g, kg (ej. "500ml"->"500 ml", "1.5l"->"1.5 L", "3l"->"3 L", "140g"->"140 g").
 
-Reglas ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Línea + MISMO Tamaño/Unidad exactos, variando SOLO sabor/variedad):
-- MISMA MARCA OBLIGATORIA: incluye SIEMPRE la marca en familyGroup. NUNCA juntes marcas distintas aunque sea el mismo tipo y peso (ej. "Surtido de Mariscos San Remo 400 g" ≠ "Surtido de Mariscos Robinson Crusoe 400 g").
-- MISMO TAMAÑO Y UNIDAD EXACTOS: NUNCA juntes gramajes, litrajes ni unidades distintas aunque sea la misma marca (ej. "Endulzante Iansa Cero K 300 g" ≠ "Endulzante Iansa Cero K 780 ml").
-- SOLO variar sabor o variedad (Zero, Original, Sin Gas, Con Gas, Vainilla, Frutilla, Bocado, Chirimoya, Helado, Clásica, Chocolate Blanco, Entera, etc.).
-- Ejemplos obligatorios:
+Reglas ULTRA ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Material + MISMA Cantidad de Unidades + MISMAS Medidas/Tamaño/Unidad exactos):
+- MISMA MARCA OBLIGATORIA: incluye SIEMPRE la marca exacta. NUNCA juntes producto sin marca con marca (ej. jabón sin marca vs "Jabón Le Sancy") ni marcas distintas ("San Remo 400 g" ≠ "Robinson Crusoe 400 g"). Si no tiene marca clara, familyGroup: null.
+- MISMA CANTIDAD DE UNIDADES: NUNCA juntes "Bandeja 16 Huevos" con "Bandeja 30 Huevos", ni "Pack 6" con "Pack 12".
+- MISMAS MEDIDAS Y GRAMAJE/UNIDAD: NUNCA juntes "Bolsa 50x70" con "Bolsa 80x120", ni "Endulzante Iansa Cero K 300 g" con "Endulzante Iansa Cero K 780 ml".
+- MISMO MATERIAL O TIPO: NUNCA juntes "Encendedor Recargable" con "Encendedor Metálico", ni líquido con polvo.
+- SOLO variar sabor/aroma/variedad del mismo formato exacto:
   "Oreo Original 108g" -> cleanName:"Galleta Oreo Original 108 g", familyGroup:"Galleta Oreo 108 g"
   "Oreo Vainilla 108g" -> cleanName:"Galleta Oreo Vainilla 108 g", familyGroup:"Galleta Oreo 108 g"
   "Surtido de Mariscos San Remo 400g" -> cleanName:"Surtido de Mariscos San Remo 400 g", familyGroup:"Surtido de Mariscos San Remo 400 g"
@@ -84,7 +85,7 @@ Reglas ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Línea + MISMO Tam
   "benedictino s/g 500ml" -> cleanName:"Agua Benedictino Sin Gas 500 ml", familyGroup:"Agua Benedictino 500 ml"
   "Alteza Oblea Frutilla 140g" -> cleanName:"Alteza Oblea Frutilla 140 g", familyGroup:"Alteza Oblea 140 g"
   "Galleta Chip Kuky Chipers 190g" -> cleanName:"Galleta Kuky Chipers Clásica 190 g", familyGroup:"Galleta Kuky Chipers 190 g"
-- Si es perecible/granel sin marca o tamaño fijo (ej. Pan Marraqueta, Palta, Cilantro), familyGroup: null.`;
+- Si es perecible/granel o sin marca/formato claro (ej. Pan Marraqueta, Palta, Cilantro, Jabón sin marca, Encendedor, Bolsa Basura), familyGroup: null.`;
 
 interface FastAttempt {
   mode:

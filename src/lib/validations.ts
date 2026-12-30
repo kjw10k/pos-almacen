@@ -425,39 +425,65 @@ export type UpdateStoreSettingsInput = z.infer<
   typeof updateStoreSettingsSchema
 >;
 
-const confirmInvoiceItemExistingSchema = z.object({
-  mode: z.literal("match_existing"),
-  productId: z.number().int().positive(),
-  rawCode: optionalBarcodeSchema,
-  rawDescription: requiredSanitizedText(240, "Descripción de producto requerida"),
-  quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
-  unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
-  discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
-  unitsPerPack: z.number().int().min(1).max(10000).default(1),
-  unpackToUnits: z.boolean().default(false),
-  newBarcode: optionalBarcodeSchema,
-  newSalePriceGross: z.number().int().min(1, "Precio de venta debe ser mayor o igual a $1 CLP").optional(),
-});
+const confirmInvoiceItemExistingSchema = z
+  .object({
+    mode: z.literal("match_existing"),
+    productId: z.number().int().positive(),
+    rawCode: optionalBarcodeSchema,
+    rawDescription: requiredSanitizedText(240, "Descripción de producto requerida"),
+    quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
+    unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
+    discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
+    unitsPerPack: z.number().int().min(1).max(10000).default(1),
+    unpackToUnits: z.boolean().default(false),
+    isBulkKg: z.boolean().default(false),
+    weightKg: z.number().positive("Kilos debe ser mayor a 0").max(100000).optional(),
+    lineTotalNetOverride: z.number().int("Total neto debe ser entero CLP").min(0).optional(),
+    newBarcode: optionalBarcodeSchema,
+    newSalePriceGross: z.number().int().min(1, "Precio de venta debe ser mayor o igual a $1 CLP").optional(),
+  })
+  .superRefine((item, ctx) => {
+    if (item.isBulkKg && (!item.weightKg || item.weightKg <= 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Ingresa los kilos facturados (> 0) para ítems Por Kilo.",
+        path: ["weightKg"],
+      });
+    }
+  });
 
-const confirmInvoiceItemNewSchema = z.object({
-  mode: z.literal("create_new"),
-  rawCode: optionalBarcodeSchema,
-  rawDescription: requiredSanitizedText(240, "Descripción de producto requerida"),
-  newProductName: requiredSanitizedText(160, "El nombre del nuevo producto es obligatorio"),
-  newBarcode: optionalBarcodeSchema,
-  newSalePriceGross: z
-    .number()
-    .int("Precio de venta debe ser entero CLP")
-    .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
-  newPricingMode: pricingModeSchema.default("margin"),
-  newTargetMarginPercent: z.number().int().min(0).max(500).default(30),
-  newMinStock: z.number().int().min(0).default(5),
-  quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
-  unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
-  discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
-  unitsPerPack: z.number().int().min(1).max(10000).default(1),
-  unpackToUnits: z.boolean().default(false),
-});
+const confirmInvoiceItemNewSchema = z
+  .object({
+    mode: z.literal("create_new"),
+    rawCode: optionalBarcodeSchema,
+    rawDescription: requiredSanitizedText(240, "Descripción de producto requerida"),
+    newProductName: requiredSanitizedText(160, "El nombre del nuevo producto es obligatorio"),
+    newBarcode: optionalBarcodeSchema,
+    newSalePriceGross: z
+      .number()
+      .int("Precio de venta debe ser entero CLP")
+      .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
+    newPricingMode: pricingModeSchema.default("margin"),
+    newTargetMarginPercent: z.number().int().min(0).max(500).default(30),
+    newMinStock: z.number().int().min(0).default(5),
+    quantity: z.number().int("Cantidad debe ser entera").positive("Cantidad debe ser mayor a 0"),
+    unitCostNet: z.number().int("Costo neto debe ser entero CLP").min(0),
+    discountNet: z.number().int("Descuento debe ser entero CLP").min(0).default(0),
+    unitsPerPack: z.number().int().min(1).max(10000).default(1),
+    unpackToUnits: z.boolean().default(false),
+    isBulkKg: z.boolean().default(false),
+    weightKg: z.number().positive("Kilos debe ser mayor a 0").max(100000).optional(),
+    lineTotalNetOverride: z.number().int("Total neto debe ser entero CLP").min(0).optional(),
+  })
+  .superRefine((item, ctx) => {
+    if (item.isBulkKg && (!item.weightKg || item.weightKg <= 0)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Ingresa los kilos facturados (> 0) para ítems Por Kilo.",
+        path: ["weightKg"],
+      });
+    }
+  });
 
 export const confirmInvoicePayloadSchema = z.object({
   supplierName: requiredSanitizedText(160, "El nombre del proveedor es obligatorio"),
@@ -629,6 +655,15 @@ export const setFamilyPriceAlertIgnoredSchema = z.object({
 
 export type SetFamilyPriceAlertIgnoredInput = z.infer<
   typeof setFamilyPriceAlertIgnoredSchema
+>;
+
+export const toggleProductBulkModeSchema = z.object({
+  id: z.number().int().positive(),
+  isBulk: z.boolean(),
+});
+
+export type ToggleProductBulkModeInput = z.infer<
+  typeof toggleProductBulkModeSchema
 >;
 
 export const createCreditCustomerSchema = z.object({

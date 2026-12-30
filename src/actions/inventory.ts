@@ -22,6 +22,7 @@ import {
   importCatalogProductsSchema,
   registerStockEntrySchema,
   setFamilyPriceAlertIgnoredSchema,
+  toggleProductBulkModeSchema,
   updateProductSchema,
   type BulkRenameProductsInput,
   type BulkUpdatePricesInput,
@@ -32,6 +33,7 @@ import {
   type ImportCatalogProductsInput,
   type RegisterStockEntryInput,
   type SetFamilyPriceAlertIgnoredInput,
+  type ToggleProductBulkModeInput,
   type UpdateProductInput,
 } from "@/lib/validations";
 
@@ -1206,6 +1208,51 @@ export async function setFamilyPriceAlertIgnoredAction(
     return {
       ok: false,
       error: "No fue posible ignorar la alerta de precio en Neon.",
+    };
+  }
+}
+
+/**
+ * Alterna con 1 clic el modo de venta Por Kilo (is_bulk = true) vs Por Unidad Entera
+ * (is_bulk = false) directamente desde la tabla de /inventario.
+ */
+export async function toggleProductBulkModeAction(
+  input: ToggleProductBulkModeInput
+): Promise<ActionResult<LocalProduct>> {
+  const parsed = toggleProductBulkModeSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Datos inválidos al cambiar modo de venta.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const { id, isBulk } = parsed.data;
+
+    const [updated] = await db
+      .update(products)
+      .set({
+        isBulk,
+        ...(isBulk ? { unlimitedStock: true, minStock: 0 } : {}),
+        updatedAt: sql`now()`,
+      })
+      .where(and(eq(products.id, id), eq(products.storeId, store.id)))
+      .returning();
+
+    if (!updated) {
+      return { ok: false, error: "Producto no encontrado en tu almacén." };
+    }
+
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: serializeProduct(updated) };
+  } catch (err) {
+    console.error("[toggleProductBulkModeAction] Error:", err);
+    return {
+      ok: false,
+      error: "No fue posible cambiar el modo de venta en Neon.",
     };
   }
 }
