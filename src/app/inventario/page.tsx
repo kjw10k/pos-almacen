@@ -25,7 +25,9 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  clearStoreInventoryAction,
   createProductAction,
+  deleteProductsAction,
   getProductMovementsAction,
   registerStockEntryAction,
   updateProductAction,
@@ -204,6 +206,21 @@ export default function InventarioPage() {
   );
   const [kardexLoading, setKardexLoading] = useState(false);
   const [kardexError, setKardexError] = useState<string | null>(null);
+
+  // Modal Doble-Check: Eliminar producto individual o en lote
+  const [deleteTargets, setDeleteTargets] = useState<LocalProduct[] | null>(
+    null
+  );
+  const [deleteCheckboxChecked, setDeleteCheckboxChecked] = useState(false);
+  const [deletingProducts, setDeletingProducts] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  // Modal Doble-Check reforzado: Vaciar Inventario Completo
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [clearCheckboxChecked, setClearCheckboxChecked] = useState(false);
+  const [clearWordInput, setClearWordInput] = useState("");
+  const [clearingInventory, setClearingInventory] = useState(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -403,6 +420,196 @@ export default function InventarioPage() {
     setStockNewCostNet(String(product.costNet));
     setStockNote("");
     setStockError(null);
+  }
+
+  function openDeleteModal(targets: LocalProduct[]) {
+    if (targets.length === 0) return;
+    setDeleteTargets(targets);
+    setDeleteCheckboxChecked(false);
+    setDeleteError(null);
+  }
+
+  function openClearInventoryModal() {
+    setClearModalOpen(true);
+    setClearCheckboxChecked(false);
+    setClearWordInput("");
+    setClearError(null);
+  }
+
+  async function applyLocalCleanupAfterDelete(params: {
+    deletedIds: number[];
+    deactivatedIds: number[];
+    tempLocalIds: number[];
+  }) {
+    const allDeleted = [...params.deletedIds, ...params.tempLocalIds];
+    await posDb.transaction(
+      "rw",
+      posDb.products,
+      posDb.inventoryOutbox,
+      async () => {
+        if (allDeleted.length > 0) {
+          await posDb.products.bulkDelete(allDeleted);
+        }
+        if (params.tempLocalIds.length > 0) {
+          const tempSet = new Set(params.tempLocalIds);
+          const pendingMut = await posDb.inventoryOutbox.toArray();
+          const toRemove = pendingMut
+            .filter((m) => tempSet.has(m.productId))
+            .map((m) => m.clientMutationId);
+          if (toRemove.length > 0) {
+            await posDb.inventoryOutbox.bulkDelete(toRemove);
+          }
+        }
+        if (params.deactivatedIds.length > 0) {
+          const existing = await posDb.products.bulkGet(params.deactivatedIds);
+          const updated: LocalProduct[] = [];
+          const nowIso = new Date().toISOString();
+          for (const row of existing) {
+            if (row) {
+              updated.push({
+                ...row,
+                isActive: false,
+                barcode: null,
+                updatedAt: nowIso,
+              });
+            }
+          }
+          if (updated.length > 0) {
+            await posDb.products.bulkPut(updated);
+          }
+        }
+      }
+    );
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTargets || deleteTargets.length === 0 || !deleteCheckboxChecked) {
+      return;
+    }
+
+    const tempLocalIds = deleteTargets
+      .filter((p) => p.id < 0)
+      .map((p) => p.id);
+    const serverIds = deleteTargets
+      .filter((p) => p.id > 0)
+      .map((p) => p.id);
+
+    if (serverIds.length > 0 && isEffectivelyOffline) {
+      setDeleteError(
+        "Se requiere conexión a internet para eliminar productos sincronizados en Neon."
+      );
+      return;
+    }
+
+    setDeletingProducts(true);
+    setDeleteError(null);
+
+    try {
+      let deletedIds: number[] = [];
+      let deactivatedIds: number[] = [];
+
+      if (serverIds.length > 0) {
+        const res = await deleteProductsAction({ productIds: serverIds });
+        if (!res.ok || !res.data) {
+          setDeleteError(res.error ?? "No fue posible eliminar los productos.");
+          return;
+        }
+        deletedIds = res.data.deletedIds;
+        deactivatedIds = res.data.deactivatedIds;
+      }
+
+      await applyLocalCleanupAfterDelete({
+        deletedIds,
+        deactivatedIds,
+        tempLocalIds,
+      });
+
+      if (serverIds.length > 0) {
+        await pullCatalogDelta();
+      }
+
+      const removedSet = new Set(deleteTargets.map((p) => p.id));
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of removedSet) next.delete(id);
+        return next;
+      });
+
+      const hardCount = deletedIds.length + tempLocalIds.length;
+      const softCount = deactivatedIds.length;
+      const targetSummary =
+        deleteTargets.length === 1
+          ? `"${deleteTargets[0].name}"`
+          : `${deleteTargets.length} productos`;
+
+      const detailParts: string[] = [];
+      if (hardCount > 0) {
+        detailParts.push(
+          `${hardCount} ${hardCount === 1 ? "borrado" : "borrados"}`
+        );
+      }
+      if (softCount > 0) {
+        detailParts.push(
+          `${softCount} ${softCount === 1 ? "ocultado" : "ocultados"} (is_active=false para conservar historial de ventas)`
+        );
+      }
+
+      setDeleteTargets(null);
+      setToast({
+        type: "success",
+        text: `Eliminación completada (${targetSummary}): ${detailParts.join(" • ")}.`,
+      });
+    } finally {
+      setDeletingProducts(false);
+    }
+  }
+
+  async function handleConfirmClearInventory() {
+    if (!clearCheckboxChecked || clearWordInput.trim() !== "VACIAR") {
+      return;
+    }
+    if (isEffectivelyOffline) {
+      setClearError(
+        "Se requiere conexión a internet para vaciar el inventario en Neon."
+      );
+      return;
+    }
+
+    setClearingInventory(true);
+    setClearError(null);
+
+    try {
+      const res = await clearStoreInventoryAction({
+        confirmationWord: "VACIAR",
+      });
+      if (!res.ok || !res.data) {
+        setClearError(res.error ?? "No fue posible vaciar el inventario.");
+        return;
+      }
+
+      const tempLocalIds = (products ?? [])
+        .filter((p) => p.id < 0)
+        .map((p) => p.id);
+
+      await applyLocalCleanupAfterDelete({
+        deletedIds: res.data.deletedIds,
+        deactivatedIds: res.data.deactivatedIds,
+        tempLocalIds,
+      });
+
+      await pullCatalogDelta();
+      setSelectedIds(new Set());
+      setClearModalOpen(false);
+
+      const hardCount = res.data.deletedIds.length + tempLocalIds.length;
+      const softCount = res.data.deactivatedIds.length;
+      setToast({
+        type: "success",
+        text: `Inventario vaciado: ${hardCount} borrados definitivamente y ${softCount} marcados inactivos para proteger el historial contable de /ventas.`,
+      });
+    } finally {
+      setClearingInventory(false);
+    }
   }
 
   async function openKardexModal(product: LocalProduct) {
@@ -1002,7 +1209,7 @@ export default function InventarioPage() {
           />
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
               { id: "active", label: "Activos" },
@@ -1023,6 +1230,23 @@ export default function InventarioPage() {
               {tab.label}
             </button>
           ))}
+
+          {kpis.activeCount > 0 && (
+            <button
+              type="button"
+              disabled={!isOnline}
+              onClick={openClearInventoryModal}
+              title={
+                isOnline
+                  ? "Vaciar todo el inventario activo de esta tienda (requiere doble confirmación)"
+                  : "Requiere conexión a internet para vaciar inventario"
+              }
+              className="ml-1 inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-200 bg-white px-3 py-2.5 text-xs font-bold text-rose-700 transition-colors hover:border-rose-300 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Vaciar Inventario
+            </button>
+          )}
         </div>
       </div>
 
@@ -1243,6 +1467,21 @@ export default function InventarioPage() {
                             className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100"
                           >
                             <History className="h-3.5 w-3.5" />
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={product.id > 0 && isEffectivelyOffline}
+                            onClick={() => openDeleteModal([product])}
+                            title={
+                              product.id > 0 && isEffectivelyOffline
+                                ? "Requiere conexión a internet para eliminar"
+                                : "Eliminar producto (con doble confirmación)"
+                            }
+                            aria-label={`Eliminar ${product.name}`}
+                            className="inline-flex cursor-pointer items-center justify-center rounded-lg border border-rose-200 bg-white px-2 py-1.5 text-xs font-semibold text-rose-600 hover:border-rose-300 hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </td>
@@ -2024,6 +2263,235 @@ export default function InventarioPage() {
               <Tag className="h-4 w-4" />
               Cambiar Precio en Lote
             </button>
+
+            <button
+              type="button"
+              disabled={
+                selectedProducts.some((p) => p.id > 0) && isEffectivelyOffline
+              }
+              onClick={() => openDeleteModal(selectedProducts)}
+              title="Eliminar todos los productos seleccionados (con doble confirmación)"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-rose-400/50 bg-rose-600 px-4 py-2.5 text-sm font-black text-white shadow-sm hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <Trash2 className="h-4 w-4" />
+              Eliminar seleccionados
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 10: Doble-Check de Eliminación (Individual o en Lote) */}
+      {deleteTargets && deleteTargets.length > 0 && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-rose-200 bg-rose-600 px-5 py-4 text-white">
+              <div className="flex items-center gap-2.5">
+                <Trash2 className="h-5 w-5" />
+                <h2 className="text-base font-black">
+                  {deleteTargets.length === 1
+                    ? "Confirmar Eliminación de Producto"
+                    : `Confirmar Eliminación (${deleteTargets.length} productos)`}
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={deletingProducts}
+                onClick={() => setDeleteTargets(null)}
+                className="cursor-pointer rounded-lg p-1 text-rose-100 hover:bg-rose-700 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {deleteError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-800">
+                  {deleteError}
+                </div>
+              )}
+
+              {deleteTargets.length === 1 ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="text-xs font-bold uppercase tracking-wide text-slate-500">
+                    Producto a eliminar
+                  </div>
+                  <div className="mt-1 text-base font-black text-slate-950">
+                    {deleteTargets[0].name}
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                    Stock actual: {deleteTargets[0].stock} un. • Venta:{" "}
+                    {formatCLP(deleteTargets[0].salePriceGross)}
+                  </div>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                  <div className="text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    Se eliminarán {deleteTargets.length} productos seleccionados:
+                  </div>
+                  <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto text-xs font-semibold text-slate-800">
+                    {deleteTargets.slice(0, 12).map((p) => (
+                      <li key={p.id} className="truncate">
+                        • {p.name}
+                      </li>
+                    ))}
+                    {deleteTargets.length > 12 && (
+                      <li className="font-bold text-slate-500">
+                        ... y {deleteTargets.length - 12} productos más
+                      </li>
+                    )}
+                  </ul>
+                </div>
+              )}
+
+              <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-950">
+                <strong>Protección contable:</strong> Si un producto ya tiene
+                ventas, facturas o movimientos de stock, se marcará como{" "}
+                <strong>inactivo</strong> para desaparecer de Caja e Inventario
+                sin dañar tu historial de <strong>/ventas</strong>. Si nunca tuvo
+                movimientos, se borrará definitivamente.
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border-2 border-rose-200 bg-rose-50/60 p-3 text-sm font-bold text-rose-950">
+                <input
+                  type="checkbox"
+                  checked={deleteCheckboxChecked}
+                  onChange={(e) => setDeleteCheckboxChecked(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-rose-600"
+                />
+                <span>
+                  {deleteTargets.length === 1
+                    ? "Sí, confirmo que deseo eliminar este producto"
+                    : `Sí, confirmo que deseo eliminar estos ${deleteTargets.length} productos`}
+                </span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={deletingProducts}
+                  onClick={() => setDeleteTargets(null)}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={!deleteCheckboxChecked || deletingProducts}
+                  onClick={() => void handleConfirmDelete()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-rose-600 px-5 py-2.5 text-xs font-black text-white shadow-sm hover:bg-rose-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+                >
+                  {deletingProducts && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Confirmar Eliminación
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* MODAL 11: Doble-Check Reforzado para Vaciar Inventario Completo */}
+      {clearModalOpen && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-[2px]">
+          <div className="w-full max-w-lg overflow-hidden rounded-2xl bg-white shadow-2xl">
+            <div className="flex items-center justify-between border-b border-red-200 bg-red-700 px-5 py-4 text-white">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="h-5 w-5" />
+                <h2 className="text-base font-black">
+                  Vaciar Inventario Completo
+                </h2>
+              </div>
+              <button
+                type="button"
+                disabled={clearingInventory}
+                onClick={() => setClearModalOpen(false)}
+                className="cursor-pointer rounded-lg p-1 text-red-100 hover:bg-red-800 hover:text-white"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4 p-5">
+              {clearError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-800">
+                  {clearError}
+                </div>
+              )}
+
+              <div className="rounded-xl border-2 border-red-200 bg-red-50 p-3.5 text-sm text-red-950">
+                <div className="font-black">
+                  Vas a vaciar {kpis.activeCount}{" "}
+                  {kpis.activeCount === 1
+                    ? "producto activo"
+                    : "productos activos"}{" "}
+                  de esta tienda.
+                </div>
+                <p className="mt-1 text-xs text-red-900">
+                  Los productos con ventas o movimientos previos quedarán
+                  inactivos (ocultos en Caja e Inventario, preservando tu
+                  historial de <strong>/ventas</strong>). Los productos sin
+                  historial se borrarán definitivamente de Neon y Dexie.js.
+                </p>
+              </div>
+
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border-2 border-slate-200 bg-slate-50 p-3 text-sm font-bold text-slate-900">
+                <input
+                  type="checkbox"
+                  checked={clearCheckboxChecked}
+                  onChange={(e) => setClearCheckboxChecked(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer accent-red-600"
+                />
+                <span>
+                  Entiendo que se ocultarán/eliminarán todos los productos de
+                  esta tienda
+                </span>
+              </label>
+
+              <div>
+                <label className="mb-1.5 block text-xs font-extrabold text-slate-700">
+                  Paso 2: Escribe la palabra exacta{" "}
+                  <code className="rounded bg-red-100 px-1.5 py-0.5 font-mono text-red-800">
+                    VACIAR
+                  </code>{" "}
+                  para habilitar el botón
+                </label>
+                <input
+                  type="text"
+                  autoComplete="off"
+                  value={clearWordInput}
+                  onChange={(e) => setClearWordInput(e.target.value)}
+                  placeholder="Escribe VACIAR"
+                  className="w-full rounded-xl border-2 border-slate-300 px-3.5 py-2.5 font-mono text-sm font-black uppercase text-slate-900 focus:border-red-600 focus:outline-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={clearingInventory}
+                  onClick={() => setClearModalOpen(false)}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !clearCheckboxChecked ||
+                    clearWordInput.trim() !== "VACIAR" ||
+                    clearingInventory
+                  }
+                  onClick={() => void handleConfirmClearInventory()}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-red-700 px-5 py-2.5 text-xs font-black text-white shadow-sm hover:bg-red-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+                >
+                  {clearingInventory && (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  )}
+                  Confirmar Vaciar Inventario
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

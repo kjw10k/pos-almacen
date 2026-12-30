@@ -2,6 +2,7 @@
 
 import {
   AlertTriangle,
+  ArrowDownCircle,
   ArrowUpCircle,
   CheckCircle2,
   Layers,
@@ -78,7 +79,7 @@ export function FamilyMismatchModal({
     }
   }
 
-  async function levelAllFamiliesToHighest() {
+  async function levelAllFamilies(target: "highest" | "lowest") {
     if (!isOnline || mismatches.length === 0) return;
 
     setError(null);
@@ -86,10 +87,12 @@ export function FamilyMismatchModal({
     try {
       let totalProductsUpdated = 0;
       for (const mismatch of mismatches) {
+        const price =
+          target === "highest" ? mismatch.maxPrice : mismatch.minPrice;
         const res = await bulkUpdatePricesAction({
           mode: "set_exact",
           productIds: mismatch.items.map((p) => p.id),
-          exactPriceGross: mismatch.maxPrice,
+          exactPriceGross: price,
         });
         if (!res.ok) {
           setError(
@@ -103,7 +106,7 @@ export function FamilyMismatchModal({
 
       await pullCatalogDelta();
       onLeveled(
-        `${mismatches.length} ${mismatches.length === 1 ? "familia nivelada" : "familias niveladas"} al precio más alto (${totalProductsUpdated} productos actualizados).`
+        `${mismatches.length} ${mismatches.length === 1 ? "familia nivelada" : "familias niveladas"} al precio más ${target === "highest" ? "alto" : "bajo"} (${totalProductsUpdated} productos actualizados).`
       );
       onClose();
     } finally {
@@ -150,22 +153,36 @@ export function FamilyMismatchModal({
         {mismatches.length > 1 && (
           <div className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-3">
             <span className="text-xs font-bold text-amber-950">
-              ¿Quieres igualar todas las familias automáticamente al precio más
-              alto de cada una?
+              Nivelación masiva para las {mismatches.length} familias desfasadas:
             </span>
-            <button
-              type="button"
-              disabled={!isOnline || busyAll || busyFamilyKey !== null}
-              onClick={() => void levelAllFamiliesToHighest()}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-black text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              {busyAll ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-400" />
-              )}
-              Nivelar TODAS al precio más alto ({mismatches.length})
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={!isOnline || busyAll || busyFamilyKey !== null}
+                onClick={() => void levelAllFamilies("highest")}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-black text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {busyAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowUpCircle className="h-3.5 w-3.5 text-emerald-400" />
+                )}
+                TODAS al más alto
+              </button>
+              <button
+                type="button"
+                disabled={!isOnline || busyAll || busyFamilyKey !== null}
+                onClick={() => void levelAllFamilies("lowest")}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-sky-700 px-3.5 py-2 text-xs font-black text-white hover:bg-sky-800 disabled:opacity-50"
+              >
+                {busyAll ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <ArrowDownCircle className="h-3.5 w-3.5 text-sky-200" />
+                )}
+                TODAS al más bajo
+              </button>
+            </div>
           </div>
         )}
 
@@ -247,21 +264,39 @@ export function FamilyMismatchModal({
 
                   {/* Acciones de nivelación */}
                   <div className="mt-3 flex flex-wrap items-center justify-between gap-2.5">
-                    <button
-                      type="button"
-                      disabled={!isOnline || isBusy}
-                      onClick={() =>
-                        void levelSingleFamily(mismatch, mismatch.maxPrice)
-                      }
-                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-black text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
-                    >
-                      {busyFamilyKey === mismatch.familyKey ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <ArrowUpCircle className="h-4 w-4" />
-                      )}
-                      Nivelar al más alto ({formatCLP(mismatch.maxPrice)})
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!isOnline || isBusy}
+                        onClick={() =>
+                          void levelSingleFamily(mismatch, mismatch.maxPrice)
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-2 text-xs font-black text-white shadow-xs hover:bg-emerald-700 disabled:opacity-50"
+                      >
+                        {busyFamilyKey === mismatch.familyKey ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ArrowUpCircle className="h-4 w-4" />
+                        )}
+                        Nivelar al más alto ({formatCLP(mismatch.maxPrice)})
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={!isOnline || isBusy}
+                        onClick={() =>
+                          void levelSingleFamily(mismatch, mismatch.minPrice)
+                        }
+                        className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-black text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
+                      >
+                        {busyFamilyKey === mismatch.familyKey ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <ArrowDownCircle className="h-4 w-4" />
+                        )}
+                        Nivelar al precio más bajo ({formatCLP(mismatch.minPrice)})
+                      </button>
+                    </div>
 
                     <div className="flex items-center gap-1.5">
                       <span className="text-xs font-semibold text-slate-500">

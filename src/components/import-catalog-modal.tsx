@@ -2,6 +2,7 @@
 
 import {
   AlertTriangle,
+  ArrowDownCircle,
   ArrowRight,
   ArrowUpCircle,
   CheckCircle2,
@@ -1095,7 +1096,24 @@ export function ImportCatalogModal({
                                 className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-black text-white hover:bg-emerald-700 disabled:opacity-50"
                               >
                                 <ArrowUpCircle className="h-3.5 w-3.5" />
-                                Nivelar familia a {formatCLP(mismatch.maxPrice)}
+                                Nivelar al más alto ({formatCLP(mismatch.maxPrice)})
+                              </button>
+
+                              <button
+                                type="button"
+                                disabled={levelingCatalogFamily !== null}
+                                onClick={() =>
+                                  void levelFamilyPrice(
+                                    mismatch.familyKey,
+                                    mismatch.familyName,
+                                    mismatch.minPrice,
+                                    catalogSiblingIds
+                                  )
+                                }
+                                className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-black text-white hover:bg-sky-700 disabled:opacity-50"
+                              >
+                                <ArrowDownCircle className="h-3.5 w-3.5" />
+                                Nivelar al precio más bajo ({formatCLP(mismatch.minPrice)})
                               </button>
 
                               <input

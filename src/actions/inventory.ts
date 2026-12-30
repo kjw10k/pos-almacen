@@ -3,20 +3,29 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { db } from "@/db";
-import { products, stockMovements } from "@/db/schema";
+import {
+  products,
+  saleItems,
+  stockMovements,
+  supplierInvoiceItems,
+} from "@/db/schema";
 import { getActiveStore } from "@/db/store";
 import { roundToTenCLP } from "@/lib/currency";
 import type { LocalProduct } from "@/lib/offline/db";
 import {
   bulkRenameProductsSchema,
   bulkUpdatePricesSchema,
+  clearStoreInventorySchema,
   createProductSchema,
+  deleteProductsSchema,
   importCatalogProductsSchema,
   registerStockEntrySchema,
   updateProductSchema,
   type BulkRenameProductsInput,
   type BulkUpdatePricesInput,
+  type ClearStoreInventoryInput,
   type CreateProductInput,
+  type DeleteProductsInput,
   type ImportCatalogProductsInput,
   type RegisterStockEntryInput,
   type UpdateProductInput,
@@ -719,6 +728,172 @@ export async function bulkRenameProductsAction(
       ok: false,
       error:
         "No fue posible guardar los nombres estandarizados. Verifica tu conexión.",
+    };
+  }
+}
+
+export interface DeleteInventoryResult {
+  deletedIds: number[];
+  deactivatedIds: number[];
+  totalAffected: number;
+}
+
+async function applyAccountingSafeDelete(
+  storeId: string,
+  targetIds: number[]
+): Promise<DeleteInventoryResult> {
+  if (targetIds.length === 0) {
+    return { deletedIds: [], deactivatedIds: [], totalAffected: 0 };
+  }
+
+  return db.transaction(async (tx) => {
+    const ownedRows = await tx
+      .select({ id: products.id })
+      .from(products)
+      .where(
+        and(eq(products.storeId, storeId), inArray(products.id, targetIds))
+      );
+
+    const ownedIds = ownedRows.map((r) => r.id).sort((a, b) => a - b);
+    if (ownedIds.length === 0) {
+      return { deletedIds: [], deactivatedIds: [], totalAffected: 0 };
+    }
+
+    // Verificar integridad contable: productos con ventas, movimientos de Kardex o facturas
+    const [withSales, withMovements, withInvoices] = await Promise.all([
+      tx
+        .selectDistinct({ productId: saleItems.productId })
+        .from(saleItems)
+        .where(inArray(saleItems.productId, ownedIds)),
+      tx
+        .selectDistinct({ productId: stockMovements.productId })
+        .from(stockMovements)
+        .where(
+          and(
+            eq(stockMovements.storeId, storeId),
+            inArray(stockMovements.productId, ownedIds)
+          )
+        ),
+      tx
+        .selectDistinct({ productId: supplierInvoiceItems.productId })
+        .from(supplierInvoiceItems)
+        .where(inArray(supplierInvoiceItems.productId, ownedIds)),
+    ]);
+
+    const protectedSet = new Set<number>([
+      ...withSales.map((r) => r.productId),
+      ...withMovements.map((r) => r.productId),
+      ...withInvoices.map((r) => r.productId),
+    ]);
+
+    const toDeactivate = ownedIds.filter((id) => protectedSet.has(id));
+    const toHardDelete = ownedIds.filter((id) => !protectedSet.has(id));
+
+    if (toDeactivate.length > 0) {
+      // Soft-delete: quita el producto de /caja y de /inventario activo,
+      // libera su código de barras para futuras altas y preserva 100% del historial de /ventas
+      await tx
+        .update(products)
+        .set({
+          isActive: false,
+          barcode: null,
+          updatedAt: sql`now()`,
+        })
+        .where(
+          and(eq(products.storeId, storeId), inArray(products.id, toDeactivate))
+        );
+    }
+
+    if (toHardDelete.length > 0) {
+      await tx
+        .delete(products)
+        .where(
+          and(eq(products.storeId, storeId), inArray(products.id, toHardDelete))
+        );
+    }
+
+    return {
+      deletedIds: toHardDelete,
+      deactivatedIds: toDeactivate,
+      totalAffected: toHardDelete.length + toDeactivate.length,
+    };
+  });
+}
+
+/**
+ * Elimina uno o varios productos respetando la integridad contable:
+ * - Si tiene ventas, movimientos o facturas -> is_active = false (preserva /ventas).
+ * - Si no tiene historial -> DELETE definitivo en Neon.
+ */
+export async function deleteProductsAction(
+  input: DeleteProductsInput
+): Promise<ActionResult<DeleteInventoryResult>> {
+  const parsed = deleteProductsSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Selección de productos inválida para eliminar.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const res = await applyAccountingSafeDelete(
+      store.id,
+      parsed.data.productIds
+    );
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: res };
+  } catch (err) {
+    console.error("[deleteProductsAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible eliminar los productos. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+/**
+ * Vacía el inventario activo completo de la tienda tras doble confirmación reforzada ('VACIAR').
+ * Productos con historial quedan inactivos (is_active = false); sin historial se borran.
+ */
+export async function clearStoreInventoryAction(
+  input: ClearStoreInventoryInput
+): Promise<ActionResult<DeleteInventoryResult>> {
+  const parsed = clearStoreInventorySchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Debes escribir exactamente VACIAR para confirmar.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const activeRows = await db
+      .select({ id: products.id })
+      .from(products)
+      .where(and(eq(products.storeId, store.id), eq(products.isActive, true)));
+
+    const res = await applyAccountingSafeDelete(
+      store.id,
+      activeRows.map((r) => r.id)
+    );
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: res };
+  } catch (err) {
+    console.error("[clearStoreInventoryAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible vaciar el inventario. Verifica tu conexión a internet.",
     };
   }
 }

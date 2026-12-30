@@ -441,3 +441,22 @@ export const syncInventoryMutationSchema = z.discriminatedUnion("mutationType", 
 export type SyncInventoryMutationPayload = z.infer<
   typeof syncInventoryMutationSchema
 >;
+
+export const deleteProductsSchema = z.object({
+  productIds: z
+    .array(z.number().int().positive())
+    .min(1, "Debes seleccionar al menos 1 producto para eliminar.")
+    .max(1000, "Máximo 1.000 productos por operación."),
+});
+
+export type DeleteProductsInput = z.infer<typeof deleteProductsSchema>;
+
+export const clearStoreInventorySchema = z.object({
+  confirmationWord: z.literal("VACIAR", {
+    message: "Debes escribir exactamente la palabra VACIAR para confirmar.",
+  }),
+});
+
+export type ClearStoreInventoryInput = z.infer<
+  typeof clearStoreInventorySchema
+>;
