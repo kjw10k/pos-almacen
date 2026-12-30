@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   ImagePlus,
+  Loader2,
   Palette,
   Printer,
   Save,
@@ -20,9 +21,13 @@ import {
 } from "@/actions/store";
 import { formatCLP } from "@/lib/currency";
 import {
+  getDataUrlBinaryBytes,
+  processStoreLogoFile,
+} from "@/lib/logo-processor";
+import {
   BRAND_COLOR_PRESETS,
+  getContrastTextForHex,
   normalizeHexColor,
-  resizeStoreLogoFile,
 } from "@/lib/logo-resize";
 import {
   getLocalStoreConfig,
@@ -61,6 +66,10 @@ export default function ConfiguracionPage() {
   const hydratedFromDexieRef = useRef(false);
   const userEditedRef = useRef(false);
   const [rutError, setRutError] = useState<string | null>(null);
+  const [processingLogo, setProcessingLogo] = useState(false);
+  const [logoOptimizationNotice, setLogoOptimizationNotice] = useState<
+    string | null
+  >(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{
     type: "success" | "error";
@@ -132,10 +141,15 @@ export default function ConfiguracionPage() {
     e.target.value = "";
     if (!file) return;
     setMessage(null);
+    setLogoOptimizationNotice(null);
+    setProcessingLogo(true);
     try {
-      const resized = await resizeStoreLogoFile(file);
+      const processed = await processStoreLogoFile(file);
       userEditedRef.current = true;
-      setLogoUrl(resized);
+      setLogoUrl(processed.dataUrl);
+      setLogoOptimizationNotice(
+        `Logo optimizado automáticamente (${processed.sizeKB} KB • ${processed.width}×${processed.height}px)`
+      );
     } catch (err) {
       setMessage({
         type: "error",
@@ -144,6 +158,8 @@ export default function ConfiguracionPage() {
             ? err.message
             : "No se pudo procesar la imagen del logo.",
       });
+    } finally {
+      setProcessingLogo(false);
     }
   }
 
@@ -419,57 +435,140 @@ export default function ConfiguracionPage() {
 
           {/* Identidad Visual: Logo del Local y Color de Marca */}
           <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-slate-700">
-              <Palette className="h-4 w-4 text-emerald-600" />
-              Identidad Visual (Logo y Color Principal)
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                <Palette className="h-4 w-4 text-emerald-600" />
+                Identidad Visual (Logo y Color Principal)
+              </div>
+              {logoUrl && !logoOptimizationNotice && (
+                <span className="text-[11px] font-semibold text-slate-500">
+                  Peso actual: {Math.max(1, Math.round(getDataUrlBinaryBytes(logoUrl) / 1024))} KB
+                </span>
+              )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-slate-300 bg-white p-1.5 shadow-2xs">
-                {logoUrl ? (
-                  // eslint-disable-next-line @next/next/no-img-element
-                  <img
-                    src={logoUrl}
-                    alt="Logo del local"
-                    className="max-h-full max-w-full object-contain"
-                  />
+            <div className="flex flex-wrap items-center gap-3">
+              <input
+                ref={logoInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => void handleLogoSelected(e)}
+                className="hidden"
+              />
+              <button
+                type="button"
+                disabled={processingLogo}
+                onClick={() => logoInputRef.current?.click()}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100 disabled:opacity-60"
+              >
+                {processingLogo ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-emerald-600" />
                 ) : (
-                  <Store
-                    className="h-7 w-7"
-                    style={{ color: normalizeHexColor(primaryColor) }}
-                  />
+                  <ImagePlus className="h-4 w-4" />
                 )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  ref={logoInputRef}
-                  type="file"
-                  accept="image/png,image/jpeg,image/webp"
-                  onChange={(e) => void handleLogoSelected(e)}
-                  className="hidden"
-                />
+                {processingLogo
+                  ? "Optimizando logo..."
+                  : logoUrl
+                    ? "Cambiar Logo"
+                    : "Subir Logo (PNG/JPG/WEBP)"}
+              </button>
+              {logoUrl && (
                 <button
                   type="button"
-                  onClick={() => logoInputRef.current?.click()}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                  onClick={() => {
+                    userEditedRef.current = true;
+                    setLogoUrl(null);
+                    setLogoOptimizationNotice(null);
+                  }}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
                 >
-                  <ImagePlus className="h-4 w-4" />
-                  {logoUrl ? "Cambiar Logo" : "Subir Logo (PNG/JPG)"}
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Quitar
                 </button>
-                {logoUrl && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      userEditedRef.current = true;
-                      setLogoUrl(null);
+              )}
+            </div>
+
+            {logoOptimizationNotice && (
+              <div className="flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                <span>{logoOptimizationNotice}</span>
+              </div>
+            )}
+
+            {/* Vista previa dual en vivo: Barra Superior + Ticket Térmico B/N */}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-xl border border-slate-800 bg-slate-950 p-3 text-white">
+                <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Vista en Barra Superior
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    {logoUrl ? (
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-0.5">
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={logoUrl}
+                          alt="Logo barra superior"
+                          className="max-h-full max-w-full object-contain"
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg"
+                        style={{
+                          backgroundColor: normalizeHexColor(primaryColor),
+                          color: getContrastTextForHex(
+                            normalizeHexColor(primaryColor)
+                          ),
+                        }}
+                      >
+                        <Store className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0 leading-tight">
+                      <div className="truncate text-xs font-bold text-white">
+                        {previewStore.name}
+                      </div>
+                      <div className="text-[10px] text-slate-400">
+                        POS Almacén
+                      </div>
+                    </div>
+                  </div>
+                  <span
+                    className="shrink-0 rounded-md px-2 py-1 text-[10px] font-black"
+                    style={{
+                      backgroundColor: normalizeHexColor(primaryColor),
+                      color: getContrastTextForHex(
+                        normalizeHexColor(primaryColor)
+                      ),
                     }}
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Quitar
-                  </button>
-                )}
+                    Caja
+                  </span>
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-300 bg-white p-3 text-slate-900">
+                <div className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Ticket Térmico (Blanco y Negro)
+                </div>
+                <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-slate-300 py-2 text-center">
+                  {logoUrl ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={logoUrl}
+                      alt="Logo ticket blanco y negro"
+                      className="max-h-10 max-w-[110px] object-contain grayscale contrast-150"
+                    />
+                  ) : (
+                    <span className="text-[11px] italic text-slate-400">
+                      Sin logo cargado
+                    </span>
+                  )}
+                  <div className="mt-1 font-mono text-[10px] font-extrabold uppercase text-slate-900">
+                    {previewStore.name}
+                  </div>
+                </div>
               </div>
             </div>
 

@@ -4,7 +4,7 @@
  * validación estricta de logos base64 y blindaje de errores Postgres).
  */
 
-export const MAX_LOGO_BINARY_BYTES = 250 * 1024; // 250 KB reales decodificados
+export const MAX_LOGO_BINARY_BYTES = 150 * 1024; // 150 KB reales decodificados
 
 /**
  * Sanitiza texto plano antes de persistirlo en Neon Postgres:
@@ -187,7 +187,7 @@ const SAFE_LOGO_DATA_URL_REGEX =
 
 /**
  * Valida estrictamente que logo_url sea un data URL base64 de imagen PNG, JPEG o WEBP
- * con tamaño binario real menor a 250 KB. Bloquea SVG, HTML, javascript: y URLs externas.
+ * con tamaño binario real de hasta 150 KB. Bloquea SVG, HTML, javascript: y URLs externas.
  */
 export function validateSafeLogoDataUrl(input: string): {
   ok: boolean;
@@ -200,7 +200,7 @@ export function validateSafeLogoDataUrl(input: string): {
   if (/[\u0000-\u001F\u007F<>]/.test(trimmed)) {
     return {
       ok: false,
-      error: "Formato de logo inválido.",
+      error: "Formato de logo inválido",
     };
   }
 
@@ -208,8 +208,7 @@ export function validateSafeLogoDataUrl(input: string): {
   if (!match) {
     return {
       ok: false,
-      error:
-        "El logo debe ser una imagen PNG, JPG o WEBP válida (no se permiten SVG ni enlaces externos).",
+      error: "Formato de logo inválido (usa PNG, JPG o WEBP)",
     };
   }
 
@@ -217,7 +216,7 @@ export function validateSafeLogoDataUrl(input: string): {
   if (base64Body.length % 4 !== 0) {
     return {
       ok: false,
-      error: "La imagen del logo está corrupta (base64 inválido).",
+      error: "Imagen de logo inválida",
     };
   }
 
@@ -228,11 +227,10 @@ export function validateSafeLogoDataUrl(input: string): {
       : 0;
   const decodedBytes = Math.floor((base64Body.length * 3) / 4) - padding;
 
-  if (decodedBytes <= 0 || decodedBytes >= MAX_LOGO_BINARY_BYTES) {
+  if (decodedBytes <= 0 || decodedBytes > MAX_LOGO_BINARY_BYTES) {
     return {
       ok: false,
-      error:
-        "El logo supera el límite permitido de 250 KB. Sube una imagen más liviana.",
+      error: "El logo supera el límite permitido de 150 KB",
     };
   }
 
