@@ -6,6 +6,7 @@ const TOKEN_ENC_PREFIX = "enc:v1:";
 
 export type MercadoPagoOperatingMode = "PDV" | "STANDALONE";
 export type MercadoPagoOrderApiMode = "order" | "payment_intent";
+export type MercadoPagoPointPaymentType = "card" | "cash";
 
 export interface MercadoPagoTerminalItem {
   id: string;
@@ -476,6 +477,7 @@ function shouldFallbackFromOrdersError(err: MercadoPagoApiError): boolean {
 
 /**
  * Envía un cobro presencial a una máquina Mercado Pago Point Smart (ej. Newland N950 Chile):
+ * - Soporta paymentType: 'card' (cobro con tarjeta) y 'cash' (efectivo con emisión de boleta SII en terminal).
  * 1° Intenta API oficial POST /v1/orders con total_amount y amount con 2 decimales ("500.00").
  * 2° Si devuelve 400 por formato decimal en CLP, reintenta POST /v1/orders con entero ("500").
  * 3° Si v1/orders falla por formato o incompatibilidad con la terminal/cuenta, hace fallback automático
@@ -487,7 +489,8 @@ export async function createMercadoPagoPointOrder(params: {
   amountCLP: number;
   externalReference: string;
   description: string;
-  cardType: "debit" | "credit";
+  paymentType?: MercadoPagoPointPaymentType;
+  cardType?: "debit" | "credit";
 }): Promise<MercadoPagoPointOrderSnapshot> {
   const intAmount = Math.round(params.amountCLP);
   if (!Number.isInteger(intAmount) || intAmount <= 0) {
@@ -498,9 +501,26 @@ export async function createMercadoPagoPointOrder(params: {
     );
   }
 
+  const paymentType: MercadoPagoPointPaymentType =
+    params.paymentType === "cash" ? "cash" : "card";
+  const cardType = params.cardType === "credit" ? "credit" : "debit";
+
   const decimalAmountStr = `${intAmount}.00`;
   const integerAmountStr = String(intAmount);
   const cleanDescription = params.description.slice(0, 120);
+
+  const buildOrderConfig = () => ({
+    point: {
+      terminal_id: params.terminalId,
+    },
+    ...(paymentType === "cash"
+      ? {
+          payment_method: {
+            default_type: "cash",
+          },
+        }
+      : {}),
+  });
 
   const attemptErrors: string[] = [];
   let primaryError: MercadoPagoApiError | null = null;
@@ -527,11 +547,7 @@ export async function createMercadoPagoPointOrder(params: {
             },
           ],
         },
-        config: {
-          point: {
-            terminal_id: params.terminalId,
-          },
-        },
+        config: buildOrderConfig(),
       },
     });
     const snapshot = extractOrderSnapshot(data);
@@ -540,7 +556,7 @@ export async function createMercadoPagoPointOrder(params: {
     if (err instanceof MercadoPagoApiError) {
       primaryError = err;
       attemptErrors.push(
-        `v1/orders (decimal): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
+        `v1/orders (${paymentType}, decimal): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
       );
       if (!shouldFallbackFromOrdersError(err)) {
         throw err;
@@ -551,7 +567,10 @@ export async function createMercadoPagoPointOrder(params: {
   }
 
   // Intento 2: POST /v1/orders con formato entero CLP "500" (si rechazó decimales en MLC)
-  if (primaryError && (primaryError.statusCode === 400 || primaryError.statusCode === 422)) {
+  if (
+    primaryError &&
+    (primaryError.statusCode === 400 || primaryError.statusCode === 422)
+  ) {
     try {
       const { data } = await mpFetchJson("/v1/orders", {
         method: "POST",
@@ -573,11 +592,7 @@ export async function createMercadoPagoPointOrder(params: {
               },
             ],
           },
-          config: {
-            point: {
-              terminal_id: params.terminalId,
-            },
-          },
+          config: buildOrderConfig(),
         },
       });
       const snapshot = extractOrderSnapshot(data);
@@ -585,7 +600,7 @@ export async function createMercadoPagoPointOrder(params: {
     } catch (err) {
       if (err instanceof MercadoPagoApiError) {
         attemptErrors.push(
-          `v1/orders (entero): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
+          `v1/orders (${paymentType}, entero): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
         );
         if (!shouldFallbackFromOrdersError(err)) {
           throw err;
@@ -597,6 +612,14 @@ export async function createMercadoPagoPointOrder(params: {
   // Intento 3 (Fallback automático): Endpoint clásico Point Payment Intents
   // POST https://api.mercadopago.com/point/integration-api/devices/{terminal_id}/payment-intents
   try {
+    const legacyPayment =
+      paymentType === "cash"
+        ? { type: "cash" }
+        : {
+            type: cardType === "credit" ? "credit_card" : "debit_card",
+            ...(cardType === "credit" ? { installments: 1 } : {}),
+          };
+
     const { data } = await mpFetchJson(
       `/point/integration-api/devices/${encodeURIComponent(params.terminalId)}/payment-intents`,
       {
@@ -609,10 +632,7 @@ export async function createMercadoPagoPointOrder(params: {
         body: {
           amount: intAmount,
           description: cleanDescription,
-          payment: {
-            type: params.cardType === "credit" ? "credit_card" : "debit_card",
-            ...(params.cardType === "credit" ? { installments: 1 } : {}),
-          },
+          payment: legacyPayment,
           additional_info: {
             external_reference: params.externalReference,
             print_on_terminal: true,
@@ -628,7 +648,7 @@ export async function createMercadoPagoPointOrder(params: {
   } catch (fallbackErr) {
     if (fallbackErr instanceof MercadoPagoApiError) {
       attemptErrors.push(
-        `payment-intents: HTTP ${fallbackErr.statusCode} [${fallbackErr.mpCode ?? "error"}] ${fallbackErr.rawDetail ?? fallbackErr.message}`
+        `payment-intents (${paymentType}): HTTP ${fallbackErr.statusCode} [${fallbackErr.mpCode ?? "error"}] ${fallbackErr.rawDetail ?? fallbackErr.message}`
       );
       const combinedDetail = attemptErrors.join(" | ");
       throw new MercadoPagoApiError(

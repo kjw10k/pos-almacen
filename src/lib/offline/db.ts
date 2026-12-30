@@ -173,6 +173,8 @@ export interface LocalSaleOutbox {
   taxAmount: number;
   totalAmount: number;
   taxRate: 19;
+  /** true si la venta fue boleteada/emitida en el terminal Mercado Pago Point Smart */
+  mpReceiptIssued?: boolean;
   items: LocalSaleItem[];
 }
 
@@ -431,6 +433,7 @@ export interface OfflineCheckoutParams {
   cashReceived: number | null;
   mixedCashAmount?: number | null;
   creditCustomerId?: string | null;
+  mpReceiptIssued?: boolean;
 }
 
 /**
@@ -685,6 +688,7 @@ export async function checkoutSaleOffline(
         taxAmount: tax.taxAmount,
         totalAmount: tax.totalAmount,
         taxRate: 19,
+        ...(params.mpReceiptIssued ? { mpReceiptIssued: true } : {}),
         items: resolvedItems,
       };
 

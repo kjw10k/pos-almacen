@@ -33,6 +33,7 @@ export interface PrintableTicketSale {
   netAmount: number;
   taxAmount: number;
   totalAmount: number;
+  mpReceiptIssued?: boolean;
   items: PrintableTicketItem[];
 }
 
@@ -236,6 +237,14 @@ export function buildThermalTicketHtml(params: {
       padding-left: 10px;
       color: #222222;
     }
+    .mp-sii-box {
+      border: 1px dashed #000000;
+      padding: 4px 5px;
+      text-align: center;
+      font-weight: 700;
+      font-size: ${widthMm === 58 ? 10 : 11}px;
+      margin: 8px 0 4px;
+    }
     .notice-box {
       border: 1px solid #000000;
       padding: 4px 5px;
@@ -298,6 +307,12 @@ export function buildThermalTicketHtml(params: {
     </div>
 
     ${paymentBreakdownHtml ? `<div class="divider"></div>${paymentBreakdownHtml}` : ""}
+
+    ${
+      sale.mpReceiptIssued
+        ? `<div class="mp-sii-box">Boleta SII emitida en terminal Mercado Pago</div>`
+        : ""
+    }
 
     <div class="notice-box">
       Comprobante interno - No válido como boleta SII
