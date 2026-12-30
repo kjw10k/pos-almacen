@@ -21,10 +21,15 @@ export function calculateSuggestedGrossFromMarginCLP(
   marginPercent: number,
   roundToTen = true
 ): number {
-  const safeCost = Math.max(0, Math.round(costNet));
-  const safeMargin = Math.max(0, marginPercent);
-  if (safeCost === 0) return 0;
+  const safeCost = Number.isFinite(costNet)
+    ? Math.max(0, Math.round(costNet))
+    : 0;
+  const safeMargin = Number.isFinite(marginPercent)
+    ? Math.max(0, Math.min(500, marginPercent))
+    : 0;
+  if (safeCost <= 0) return 0;
   const rawGross = safeCost * (1 + safeMargin / 100) * (1 + IVA_RATE);
+  if (!Number.isFinite(rawGross) || rawGross <= 0) return 0;
   if (!roundToTen) {
     return Math.max(1, Math.round(rawGross));
   }
@@ -70,7 +75,9 @@ export function breakdownGrossCLP(totalGross: number): {
   totalAmount: number;
   taxRate: 19;
 } {
-  const totalAmount = Math.max(0, Math.round(totalGross));
+  const totalAmount = Number.isFinite(totalGross)
+    ? Math.max(0, Math.round(totalGross))
+    : 0;
   const netAmount = Math.round(totalAmount / (1 + IVA_RATE));
   const taxAmount = totalAmount - netAmount;
 
@@ -90,7 +97,9 @@ export function calculateGrossFromNetCLP(netAmountInput: number): {
   taxAmount: number;
   grossAmount: number;
 } {
-  const netAmount = Math.max(0, Math.round(netAmountInput));
+  const netAmount = Number.isFinite(netAmountInput)
+    ? Math.max(0, Math.round(netAmountInput))
+    : 0;
   const taxAmount = Math.round(netAmount * IVA_RATE);
   const grossAmount = netAmount + taxAmount;
 
@@ -144,28 +153,42 @@ export function calculateSurchargeOverGrossCost(
   costGross: number;
   profit: number;
   surchargePercent: number;
+  hasValidCost: boolean;
 } {
   const { grossAmount: costGross } = calculateGrossFromNetCLP(costNet);
-  const safeSale = Math.max(0, Math.round(salePriceGross));
+  const safeSale = Number.isFinite(salePriceGross)
+    ? Math.max(0, Math.round(salePriceGross))
+    : 0;
   const profit = safeSale - costGross;
-  const surchargePercent =
-    costGross > 0 ? Math.round((profit / costGross) * 100) : 0;
+  const hasValidCost = costGross > 0;
+  const surchargePercent = hasValidCost
+    ? Math.round((profit / costGross) * 100)
+    : 0;
 
-  return { costGross, profit, surchargePercent };
+  return {
+    costGross,
+    profit,
+    surchargePercent: Number.isFinite(surchargePercent) ? surchargePercent : 0,
+    hasValidCost,
+  };
 }
 
 /**
  * Etiqueta lista para mostrar: "Recargo +30% (Ganancia $357)".
+ * Si el costo es $0: "Costo $0 — Ingresa precio manual" (nunca NaN ni Infinity).
  * Si el precio queda bajo el costo: "Recargo -5% (Pérdida $60)".
  */
 export function formatSurchargeLabel(
   costNet: number,
   salePriceGross: number
 ): string {
-  const { profit, surchargePercent } = calculateSurchargeOverGrossCost(
-    costNet,
-    salePriceGross
-  );
+  const { profit, surchargePercent, hasValidCost } =
+    calculateSurchargeOverGrossCost(costNet, salePriceGross);
+  if (!hasValidCost) {
+    return salePriceGross > 0
+      ? "Costo $0 — Precio manual"
+      : "Costo $0 — Ingresa precio manual";
+  }
   const sign = surchargePercent >= 0 ? "+" : "";
   const noun = profit >= 0 ? "Ganancia" : "Pérdida";
   return `Recargo ${sign}${surchargePercent}% (${noun} ${formatCLP(Math.abs(profit))})`;

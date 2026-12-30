@@ -638,20 +638,66 @@ export default function InventarioPage() {
 
   async function handleProductSubmit(e: FormEvent) {
     e.preventDefault();
-    setFormSaving(true);
     setFormError(null);
 
-    try {
-      const costNet = parseIntField(formCostNet);
-      const salePriceGross = parseIntField(formSalePriceGross);
-      const minStock = parseIntField(formMinStock);
-      const targetMarginPercent = Math.min(
-        500,
-        parseIntField(formTargetMarginPercent)
+    const cleanName = formName.trim();
+    const cleanBarcode = formBarcode.trim() || null;
+    const cleanFamilyGroup = formFamilyGroup.trim() || null;
+
+    if (!cleanName) {
+      setFormError("El nombre del producto es obligatorio.");
+      return;
+    }
+
+    if (cleanBarcode) {
+      const conflictProd = (products ?? []).find(
+        (p) =>
+          p.barcode !== null &&
+          p.barcode.trim() === cleanBarcode &&
+          p.id !== (editingProduct?.id ?? null)
       );
-      const cleanName = formName.trim();
-      const cleanBarcode = formBarcode.trim() || null;
-      const cleanFamilyGroup = formFamilyGroup.trim() || null;
+      if (conflictProd) {
+        setFormError(
+          `El código de barras ${cleanBarcode} ya está asignado a "${conflictProd.name}".`
+        );
+        return;
+      }
+    }
+
+    const costNet = parseIntField(formCostNet);
+    const salePriceGross = parseIntField(formSalePriceGross);
+    const minStock = parseIntField(formMinStock);
+    const rawMarginPercent = parseIntField(formTargetMarginPercent);
+
+    if (costNet < 0) {
+      setFormError("El costo neto no puede ser negativo.");
+      return;
+    }
+    if (salePriceGross < 1) {
+      setFormError(
+        "El precio de venta con IVA debe ser mayor o igual a $1 CLP."
+      );
+      return;
+    }
+    if (rawMarginPercent < 0 || rawMarginPercent > 500) {
+      setFormError(
+        "El porcentaje de recargo debe estar entre 0% y 500%."
+      );
+      return;
+    }
+    if (minStock < 0) {
+      setFormError("El stock mínimo no puede ser negativo.");
+      return;
+    }
+    if (!editingProduct && parseIntField(formStock) < 0) {
+      setFormError("El stock inicial no puede ser negativo.");
+      return;
+    }
+
+    setFormSaving(true);
+
+    try {
+      const targetMarginPercent = rawMarginPercent;
       const shouldUseOffline =
         isEffectivelyOffline ||
         (editingProduct !== null && editingProduct.id < 0);
@@ -862,6 +908,18 @@ export default function InventarioPage() {
     previewCostNet,
     previewSaleGross
   );
+  const duplicateBarcodeOwner = useMemo(() => {
+    const clean = formBarcode.trim();
+    if (!clean) return null;
+    return (
+      (products ?? []).find(
+        (p) =>
+          p.barcode !== null &&
+          p.barcode.trim() === clean &&
+          p.id !== (editingProduct?.id ?? null)
+      ) ?? null
+    );
+  }, [formBarcode, products, editingProduct]);
 
   // Vista previa stock en modal entrada/ajuste
   const previewQty = parseIntField(stockQty);
@@ -1395,11 +1453,13 @@ export default function InventarioPage() {
                       <td className="px-4 py-3 text-right tabular-nums">
                         <span
                           className={`inline-block rounded-lg px-2.5 py-1 text-xs font-extrabold ${
-                            margin.profit < 0
-                              ? "bg-red-100 text-red-800"
-                              : margin.surchargePercent < 15
-                                ? "bg-amber-100 text-amber-900"
-                                : "bg-emerald-100 text-emerald-900"
+                            !margin.hasValidCost
+                              ? "bg-amber-100 text-amber-900"
+                              : margin.profit < 0
+                                ? "bg-red-100 text-red-800"
+                                : margin.surchargePercent < 15
+                                  ? "bg-amber-100 text-amber-900"
+                                  : "bg-emerald-100 text-emerald-900"
                           }`}
                         >
                           {formatSurchargeLabel(
@@ -1558,6 +1618,16 @@ export default function InventarioPage() {
                   </button>
                 </div>
 
+                {duplicateBarcodeOwner && (
+                  <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-800">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600" />
+                    <span>
+                      Código duplicado: ya pertenece a{" "}
+                      <strong>&ldquo;{duplicateBarcodeOwner.name}&rdquo;</strong>.
+                    </span>
+                  </div>
+                )}
+
                 {offLoading && (
                   <div className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-500">
                     <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
@@ -1677,6 +1747,12 @@ export default function InventarioPage() {
                         <button
                           key={pct}
                           type="button"
+                          disabled={previewCostNet <= 0}
+                          title={
+                            previewCostNet <= 0
+                              ? "Costo $0 — Ingresa precio manual"
+                              : `Calcular precio con +${pct}%`
+                          }
                           onClick={() => {
                             setFormTargetMarginPercent(String(pct));
                             const costVal = parseIntField(formCostNet);
@@ -1691,7 +1767,7 @@ export default function InventarioPage() {
                               );
                             }
                           }}
-                          className={`cursor-pointer rounded-md px-2 py-1 text-xs font-bold ${
+                          className={`cursor-pointer rounded-md px-2 py-1 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 ${
                             parseIntField(formTargetMarginPercent) === pct
                               ? "bg-emerald-600 text-white"
                               : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
@@ -1707,13 +1783,20 @@ export default function InventarioPage() {
                           value={formTargetMarginPercent}
                           onChange={(e) => {
                             const nextRaw = e.target.value.replace(/[^\d]/g, "");
-                            setFormTargetMarginPercent(nextRaw);
+                            const parsedVal = nextRaw
+                              ? Number.parseInt(nextRaw, 10)
+                              : 0;
+                            const clampedRaw =
+                              nextRaw === ""
+                                ? ""
+                                : String(Math.min(500, parsedVal));
+                            setFormTargetMarginPercent(clampedRaw);
                             const costVal = parseIntField(formCostNet);
                             const marginVal = Math.min(
                               500,
-                              parseIntField(nextRaw)
+                              parseIntField(clampedRaw)
                             );
-                            if (costVal > 0 && nextRaw !== "") {
+                            if (costVal > 0 && clampedRaw !== "") {
                               setFormSalePriceGross(
                                 String(
                                   calculateSuggestedGrossFromMarginCLP(
@@ -1745,7 +1828,7 @@ export default function InventarioPage() {
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Precio Costo Neto (sin IVA) *
+                    Precio Costo Neto (sin IVA, $0 si no aplica)
                   </label>
                   <div className="relative">
                     <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-xs font-bold text-slate-400">
@@ -1754,7 +1837,6 @@ export default function InventarioPage() {
                     <input
                       type="text"
                       inputMode="numeric"
-                      required
                       value={formCostNet}
                       onChange={(e) => {
                         const cleaned = e.target.value.replace(/[^\d]/g, "");
@@ -1776,10 +1858,15 @@ export default function InventarioPage() {
                           }
                         }
                       }}
-                      placeholder="1180"
+                      placeholder="0"
                       className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-7 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
+                  {previewCostNet <= 0 && (
+                    <p className="mt-1 text-[11px] font-bold text-amber-800">
+                      Costo $0 — Ingresa precio manual
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -1844,9 +1931,11 @@ export default function InventarioPage() {
                     <div className="text-slate-500">Recargo s/ costo c/IVA</div>
                     <div
                       className={`font-extrabold tabular-nums ${
-                        previewMargin.profit < 0
-                          ? "text-red-600"
-                          : "text-emerald-700"
+                        !previewMargin.hasValidCost
+                          ? "text-amber-800"
+                          : previewMargin.profit < 0
+                            ? "text-red-600"
+                            : "text-emerald-700"
                       }`}
                     >
                       {formatSurchargeLabel(previewCostNet, previewSaleGross)}

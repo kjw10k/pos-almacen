@@ -116,9 +116,10 @@ function toChileDateString(iso: string): string {
 }
 
 export default function VentasPage() {
-  const [selectedDate, setSelectedDate] = useState<string>(() =>
-    getTodayChileDateString()
-  );
+  const todayChile = getTodayChileDateString();
+  const [dateFrom, setDateFrom] = useState<string>(() => todayChile);
+  const [dateTo, setDateTo] = useState<string>(() => todayChile);
+  const [dateRangeNotice, setDateRangeNotice] = useState<string | null>(null);
   const [cloudSales, setCloudSales] = useState<CloudSale[]>([]);
   const [loadingCloud, setLoadingCloud] = useState(false);
   const [cloudFetchError, setCloudFetchError] = useState<string | null>(null);
@@ -129,6 +130,48 @@ export default function VentasPage() {
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
   }, []);
+
+  useEffect(() => {
+    if (!dateRangeNotice) return;
+    const t = setTimeout(() => setDateRangeNotice(null), 4000);
+    return () => clearTimeout(t);
+  }, [dateRangeNotice]);
+
+  function handleDateFromChange(rawValue: string) {
+    const maxDate = getTodayChileDateString();
+    let nextFrom = rawValue || maxDate;
+    if (nextFrom > maxDate) {
+      nextFrom = maxDate;
+      setDateRangeNotice(
+        "No puedes consultar fechas futuras (límite: fecha actual de Chile)."
+      );
+    }
+    setDateFrom(nextFrom);
+    if (nextFrom > dateTo) {
+      setDateTo(nextFrom);
+      setDateRangeNotice(
+        "Rango ajustado automáticamente: la fecha 'Hasta' se igualó a 'Desde'."
+      );
+    }
+  }
+
+  function handleDateToChange(rawValue: string) {
+    const maxDate = getTodayChileDateString();
+    let nextTo = rawValue || maxDate;
+    if (nextTo > maxDate) {
+      nextTo = maxDate;
+      setDateRangeNotice(
+        "No puedes consultar fechas futuras (límite: fecha actual de Chile)."
+      );
+    }
+    setDateTo(nextTo);
+    if (nextTo < dateFrom) {
+      setDateFrom(nextTo);
+      setDateRangeNotice(
+        "Rango ajustado automáticamente: la fecha 'Desde' se igualó a 'Hasta'."
+      );
+    }
+  }
 
   // Lectura reactiva de todas las ventas locales guardadas en Dexie.js
   const localOutbox = useLiveQuery(async () => {
@@ -145,12 +188,13 @@ export default function VentasPage() {
     }
   }, []);
 
-  const fetchCloudSales = useCallback(async (dateValue: string) => {
+  const fetchCloudSales = useCallback(async (fromVal: string, toVal: string) => {
+    if (!fromVal || !toVal || fromVal > toVal) return;
     setLoadingCloud(true);
     setCloudFetchError(null);
     try {
       const res = await fetch(
-        `/api/sales?date=${encodeURIComponent(dateValue)}`,
+        `/api/sales?from=${encodeURIComponent(fromVal)}&to=${encodeURIComponent(toVal)}`,
         { cache: "no-store" }
       );
       if (!res.ok) {
@@ -167,12 +211,12 @@ export default function VentasPage() {
     }
   }, []);
 
-  // Recargar historial desde Neon cuando cambia la fecha o vuelve la red/sync termina
+  // Recargar historial desde Neon cuando cambia el rango de fechas o vuelve la red/sync termina
   useEffect(() => {
     if (syncState.isOnline) {
-      void fetchCloudSales(selectedDate);
+      void fetchCloudSales(dateFrom, dateTo);
     }
-  }, [selectedDate, syncState.isOnline, syncState.lastCatalogSyncAt, fetchCloudSales]);
+  }, [dateFrom, dateTo, syncState.isOnline, syncState.lastCatalogSyncAt, fetchCloudSales]);
 
   // Fusión deduplicada por clientSaleId: Neon (cloud) + Dexie.js (local pendiente/conflicto/offline)
   const unifiedSales = useMemo(() => {
@@ -200,7 +244,8 @@ export default function VentasPage() {
 
     // 2° Fusionar ventas locales (pendientes, en conflicto o ya sincronizadas si estamos offline)
     for (const local of (localOutbox ?? []) as LocalSaleOutbox[]) {
-      if (selectedDate !== "all" && toChileDateString(local.soldAt) !== selectedDate) {
+      const localDate = toChileDateString(local.soldAt);
+      if (!localDate || localDate < dateFrom || localDate > dateTo) {
         continue;
       }
       if (!byClientSaleId.has(local.clientSaleId)) {
@@ -226,7 +271,7 @@ export default function VentasPage() {
     return Array.from(byClientSaleId.values()).sort((a, b) =>
       b.soldAt.localeCompare(a.soldAt)
     );
-  }, [cloudSales, localOutbox, selectedDate]);
+  }, [cloudSales, localOutbox, dateFrom, dateTo]);
 
   // Resumen financiero y tributario del día
   const summary = useMemo(() => {
@@ -271,7 +316,7 @@ export default function VentasPage() {
     try {
       await retryConflictSale(clientSaleId);
       if (syncState.isOnline) {
-        await fetchCloudSales(selectedDate);
+        await fetchCloudSales(dateFrom, dateTo);
       }
     } finally {
       setRetryingId(null);
@@ -295,20 +340,43 @@ export default function VentasPage() {
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3">
-            <Calendar className="h-4 w-4 text-slate-400" />
+            <Calendar className="h-4 w-4 shrink-0 text-slate-400" />
+            <span className="text-xs font-bold uppercase text-slate-500">
+              Desde
+            </span>
             <input
               type="date"
-              value={selectedDate === "all" ? "" : selectedDate}
-              onChange={(e) =>
-                setSelectedDate(e.target.value || getTodayChileDateString())
-              }
-              className="text-base font-bold text-slate-800 focus:outline-none"
+              aria-label="Fecha desde"
+              max={todayChile}
+              value={dateFrom}
+              onChange={(e) => handleDateFromChange(e.target.value)}
+              className="text-sm font-bold text-slate-800 focus:outline-none"
+            />
+          </div>
+
+          <div className="flex h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3">
+            <span className="text-xs font-bold uppercase text-slate-500">
+              Hasta
+            </span>
+            <input
+              type="date"
+              aria-label="Fecha hasta"
+              min={dateFrom}
+              max={todayChile}
+              value={dateTo}
+              onChange={(e) => handleDateToChange(e.target.value)}
+              className="text-sm font-bold text-slate-800 focus:outline-none"
             />
           </div>
 
           <button
             type="button"
-            onClick={() => setSelectedDate(getTodayChileDateString())}
+            onClick={() => {
+              const today = getTodayChileDateString();
+              setDateFrom(today);
+              setDateTo(today);
+              setDateRangeNotice(null);
+            }}
             className="h-11 cursor-pointer rounded-xl border border-slate-300 bg-white px-4 text-sm font-bold text-slate-700 hover:bg-slate-50"
           >
             Hoy
@@ -319,7 +387,7 @@ export default function VentasPage() {
             disabled={loadingCloud}
             onClick={async () => {
               await runSyncCycle();
-              await fetchCloudSales(selectedDate);
+              await fetchCloudSales(dateFrom, dateTo);
             }}
             className="inline-flex h-11 cursor-pointer items-center gap-1.5 rounded-xl bg-slate-900 px-4 text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-50"
           >
@@ -330,6 +398,13 @@ export default function VentasPage() {
           </button>
         </div>
       </div>
+
+      {dateRangeNotice && (
+        <div className="flex items-center gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-bold text-amber-950">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+          <span>{dateRangeNotice}</span>
+        </div>
+      )}
 
       {(!syncState.isOnline || cloudFetchError) && (
         <div className="flex items-center gap-3 rounded-xl border border-orange-300 bg-orange-50 px-4 py-3 text-sm font-medium text-orange-950">

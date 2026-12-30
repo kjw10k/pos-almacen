@@ -1,7 +1,7 @@
 "use client";
 
-import { AlertTriangle, Barcode, Camera, Loader2, X } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { AlertTriangle, Barcode, Camera, Keyboard, Loader2, X } from "lucide-react";
+import { useCallback, useEffect, useId, useRef, useState } from "react";
 
 interface BarcodeCameraScannerProps {
   open: boolean;
@@ -9,6 +9,12 @@ interface BarcodeCameraScannerProps {
   subtitle?: string;
   onDetected: (barcode: string) => void;
   onClose: () => void;
+}
+
+interface Html5QrcodeHandle {
+  isScanning?: boolean;
+  stop: () => Promise<void>;
+  clear: () => void;
 }
 
 function playScanBeep() {
@@ -29,11 +35,104 @@ function playScanBeep() {
     osc.start();
     osc.stop(ctx.currentTime + 0.09);
     setTimeout(() => {
-      void ctx.close();
+      void ctx.close().catch(() => undefined);
     }, 200);
   } catch {
     // Audio no disponible o bloqueado
   }
+}
+
+/**
+ * Libera forzosamente cualquier MediaStreamTrack activo dentro del contenedor
+ * para garantizar que el LED de la cámara se apague siempre al cerrar o fallar.
+ */
+function releaseVideoTracksInContainer(containerId: string): void {
+  if (typeof document === "undefined") return;
+  try {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+    const videos = container.querySelectorAll("video");
+    videos.forEach((video) => {
+      try {
+        const stream = video.srcObject as MediaStream | null;
+        if (stream && typeof stream.getTracks === "function") {
+          stream.getTracks().forEach((track) => {
+            try {
+              track.stop();
+            } catch {
+              // ignorar error al detener track individual
+            }
+          });
+        }
+        video.pause();
+        video.srcObject = null;
+      } catch {
+        // ignorar
+      }
+    });
+  } catch {
+    // ignorar
+  }
+}
+
+function classifyCameraError(err: unknown): {
+  title: string;
+  detail: string;
+} {
+  const errName =
+    err && typeof err === "object" && "name" in err
+      ? String((err as { name?: unknown }).name ?? "")
+      : "";
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const nameLower = errName.toLowerCase();
+
+  if (
+    nameLower === "notallowederror" ||
+    nameLower === "permissiondeniederror" ||
+    nameLower === "securityerror" ||
+    msg.includes("permission") ||
+    msg.includes("notallowed") ||
+    msg.includes("denied")
+  ) {
+    return {
+      title: "Permiso de cámara rechazado",
+      detail:
+        "Autoriza el acceso a la cámara en el candado de la barra del navegador o escribe el código de barras manualmente (o con pistola USB).",
+    };
+  }
+
+  if (
+    nameLower === "notfounderror" ||
+    nameLower === "devicesnotfounderror" ||
+    msg.includes("notfound") ||
+    msg.includes("requested device not found") ||
+    msg.includes("no camera")
+  ) {
+    return {
+      title: "No se encontró cámara en este equipo",
+      detail:
+        "Este computador o dispositivo no tiene cámara disponible. Puedes usar una pistola láser USB o escribir el código de barras manualmente.",
+    };
+  }
+
+  if (
+    nameLower === "notreadableerror" ||
+    nameLower === "trackstarterror" ||
+    msg.includes("in use") ||
+    msg.includes("notreadable")
+  ) {
+    return {
+      title: "La cámara está ocupada por otra aplicación",
+      detail:
+        "Cierra otras pestañas o programas que estén usando la cámara, o escribe el código manualmente.",
+    };
+  }
+
+  return {
+    title: "No fue posible abrir la cámara",
+    detail:
+      "Verifica que tu navegador permita acceso a la cámara (en celulares requiere HTTPS) o ingresa el código de barras manualmente.",
+  };
 }
 
 export function BarcodeCameraScanner({
@@ -46,40 +145,116 @@ export function BarcodeCameraScanner({
   const reactId = useId();
   const containerId = `barcode-reader-${reactId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const [initializing, setInitializing] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [cameraError, setCameraError] = useState<{
+    title: string;
+    detail: string;
+  } | null>(null);
   const detectedRef = useRef(false);
   const onDetectedRef = useRef(onDetected);
+  const scannerRef = useRef<Html5QrcodeHandle | null>(null);
 
   useEffect(() => {
     onDetectedRef.current = onDetected;
   }, [onDetected]);
+
+  const stopAndCleanupScanner = useCallback(async () => {
+    const instance = scannerRef.current;
+    scannerRef.current = null;
+    if (instance) {
+      try {
+        if (instance.isScanning !== false) {
+          await instance.stop();
+        }
+      } catch {
+        // Ignorar si ya estaba detenido o nunca inició stream
+      }
+      try {
+        instance.clear();
+      } catch {
+        // Ignorar errores de limpieza del DOM
+      }
+    }
+    releaseVideoTracksInContainer(containerId);
+  }, [containerId]);
+
+  const handleSafeClose = useCallback(() => {
+    void stopAndCleanupScanner().finally(() => {
+      onClose();
+    });
+  }, [stopAndCleanupScanner, onClose]);
 
   useEffect(() => {
     if (!open) return;
 
     detectedRef.current = false;
     setInitializing(true);
-    setError(null);
+    setCameraError(null);
 
     let aborted = false;
-    let html5Qr: {
-      isScanning?: boolean;
-      stop: () => Promise<void>;
-      clear: () => void;
-    } | null = null;
 
     async function startScanner() {
       if (
         typeof navigator === "undefined" ||
-        !navigator.mediaDevices?.getUserMedia
+        !navigator.mediaDevices ||
+        typeof navigator.mediaDevices.getUserMedia !== "function"
       ) {
         setInitializing(false);
-        setError(
-          "Este navegador no permite acceso a la cámara (en celulares requiere HTTPS o localhost)."
-        );
+        setCameraError({
+          title: "Cámara no disponible en este navegador",
+          detail:
+            "Este navegador no expone acceso a cámara (en celulares requiere HTTPS o localhost). Puedes escribir el código manualmente o usar pistola USB.",
+        });
         return;
       }
 
+      // 1. Pre-validación explícita de permiso y disponibilidad con liberación inmediata del stream
+      let probeStream: MediaStream | null = null;
+      let preferredFacing: "environment" | "user" = "environment";
+      try {
+        try {
+          probeStream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: { ideal: "environment" } },
+            audio: false,
+          });
+        } catch (probeErr) {
+          const probeName =
+            probeErr && typeof probeErr === "object" && "name" in probeErr
+              ? String((probeErr as { name?: unknown }).name ?? "")
+              : "";
+          if (probeName === "OverconstrainedError") {
+            preferredFacing = "user";
+            probeStream = await navigator.mediaDevices.getUserMedia({
+              video: true,
+              audio: false,
+            });
+          } else {
+            throw probeErr;
+          }
+        }
+      } catch (err) {
+        if (aborted) return;
+        setInitializing(false);
+        setCameraError(classifyCameraError(err));
+        return;
+      } finally {
+        if (probeStream) {
+          try {
+            probeStream.getTracks().forEach((t) => {
+              try {
+                t.stop();
+              } catch {
+                // ignorar
+              }
+            });
+          } catch {
+            // ignorar
+          }
+        }
+      }
+
+      if (aborted) return;
+
+      // 2. Iniciar lectura con html5-qrcode
       try {
         const { Html5Qrcode, Html5QrcodeSupportedFormats } = await import(
           "html5-qrcode"
@@ -101,77 +276,68 @@ export function BarcodeCameraScanner({
             useBarCodeDetectorIfSupported: true,
           },
         });
-        html5Qr = scanner;
+        scannerRef.current = scanner;
 
-        await scanner.start(
-          { facingMode: "environment" },
-          {
-            fps: 12,
-            qrbox: { width: 260, height: 140 },
-            aspectRatio: 1.5,
-          },
-          (decodedText) => {
-            if (detectedRef.current || aborted) return;
-            const cleaned = decodedText.trim();
-            if (!cleaned) return;
+        const scanConfig = {
+          fps: 12,
+          qrbox: { width: 260, height: 140 },
+          aspectRatio: 1.5,
+        };
 
-            detectedRef.current = true;
-            playScanBeep();
-            if (typeof navigator !== "undefined" && navigator.vibrate) {
+        const onScanSuccess = (decodedText: string) => {
+          if (detectedRef.current || aborted) return;
+          const cleaned = decodedText.trim();
+          if (!cleaned) return;
+
+          detectedRef.current = true;
+          playScanBeep();
+          if (typeof navigator !== "undefined" && navigator.vibrate) {
+            try {
               navigator.vibrate(80);
+            } catch {
+              // ignorar
             }
-
-            void scanner
-              .stop()
-              .catch(() => undefined)
-              .finally(() => {
-                try {
-                  scanner.clear();
-                } catch {
-                  // ignore
-                }
-                onDetectedRef.current(cleaned);
-              });
-          },
-          () => {
-            // Frame sin código aún; continuar escaneando silenciosamente
           }
-        );
+
+          void stopAndCleanupScanner().finally(() => {
+            onDetectedRef.current(cleaned);
+          });
+        };
+
+        try {
+          await scanner.start(
+            { facingMode: preferredFacing },
+            scanConfig,
+            onScanSuccess,
+            () => {
+              // Frame sin código aún; continuar escaneando silenciosamente
+            }
+          );
+        } catch (startErr) {
+          // Si falla la cámara trasera en un PC/notebook, reintentar con cámara frontal/predeterminada
+          if (preferredFacing === "environment" && !aborted) {
+            await scanner.start(
+              { facingMode: "user" },
+              scanConfig,
+              onScanSuccess,
+              () => undefined
+            );
+          } else {
+            throw startErr;
+          }
+        }
 
         if (aborted) {
-          await scanner.stop().catch(() => undefined);
-          try {
-            scanner.clear();
-          } catch {
-            // ignore
-          }
+          await stopAndCleanupScanner();
           return;
         }
 
         setInitializing(false);
       } catch (err) {
+        await stopAndCleanupScanner();
         if (aborted) return;
         setInitializing(false);
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          msg.toLowerCase().includes("permission") ||
-          msg.toLowerCase().includes("notallowed")
-        ) {
-          setError(
-            "Permiso de cámara denegado. Autoriza el uso de la cámara en tu navegador e intenta nuevamente."
-          );
-        } else if (
-          msg.toLowerCase().includes("notfound") ||
-          msg.toLowerCase().includes("device")
-        ) {
-          setError(
-            "No se detectó una cámara disponible en este dispositivo."
-          );
-        } else {
-          setError(
-            "No fue posible abrir la cámara trasera. Verifica que no esté en uso por otra aplicación."
-          );
-        }
+        setCameraError(classifyCameraError(err));
       }
     }
 
@@ -179,22 +345,9 @@ export function BarcodeCameraScanner({
 
     return () => {
       aborted = true;
-      if (html5Qr) {
-        const instance = html5Qr;
-        html5Qr = null;
-        void instance
-          .stop()
-          .catch(() => undefined)
-          .finally(() => {
-            try {
-              instance.clear();
-            } catch {
-              // ignore
-            }
-          });
-      }
+      void stopAndCleanupScanner();
     };
-  }, [open, containerId]);
+  }, [open, containerId, stopAndCleanupScanner]);
 
   if (!open) return null;
 
@@ -214,7 +367,7 @@ export function BarcodeCameraScanner({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleSafeClose}
             className="cursor-pointer rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
             aria-label="Cerrar escáner de cámara"
           >
@@ -224,26 +377,39 @@ export function BarcodeCameraScanner({
 
         {/* Visor de cámara */}
         <div className="relative bg-black p-3">
-          {initializing && !error && (
+          {initializing && !cameraError && (
             <div className="flex h-64 flex-col items-center justify-center gap-3 text-slate-300">
               <Loader2 className="h-9 w-9 animate-spin text-emerald-400" />
               <span className="text-xs font-semibold">
-                Iniciando cámara trasera...
+                Iniciando cámara...
               </span>
             </div>
           )}
 
-          {error && (
-            <div className="flex h-64 flex-col items-center justify-center gap-3 p-6 text-center">
+          {cameraError && (
+            <div className="flex min-h-64 flex-col items-center justify-center gap-3 rounded-xl bg-slate-950/80 p-6 text-center">
               <AlertTriangle className="h-10 w-10 text-amber-400" />
-              <p className="text-sm font-semibold text-amber-100">{error}</p>
+              <h4 className="text-sm font-black text-amber-200">
+                {cameraError.title}
+              </h4>
+              <p className="text-xs leading-relaxed text-slate-300">
+                {cameraError.detail}
+              </p>
+              <button
+                type="button"
+                onClick={handleSafeClose}
+                className="mt-1 inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-black text-slate-950 hover:bg-emerald-400"
+              >
+                <Keyboard className="h-4 w-4" />
+                Ingresar código manualmente
+              </button>
             </div>
           )}
 
           <div
             id={containerId}
             className={`w-full overflow-hidden rounded-xl ${
-              initializing || error ? "hidden" : "block"
+              initializing || cameraError ? "hidden" : "block"
             }`}
           />
         </div>
@@ -256,10 +422,10 @@ export function BarcodeCameraScanner({
           </span>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleSafeClose}
             className="cursor-pointer rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-bold text-white hover:bg-slate-700"
           >
-            Cancelar
+            Cerrar
           </button>
         </div>
       </div>

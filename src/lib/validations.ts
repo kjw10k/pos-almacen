@@ -123,7 +123,7 @@ export const createProductSchema = z.object({
   salePriceGross: z
     .number()
     .int("Precio venta debe ser entero CLP")
-    .min(0, "Precio no puede ser negativo"),
+    .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z
     .number()
@@ -153,7 +153,7 @@ export const updateProductSchema = z.object({
   salePriceGross: z
     .number()
     .int("Precio venta debe ser entero CLP")
-    .min(0, "Precio no puede ser negativo"),
+    .min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z
     .number()

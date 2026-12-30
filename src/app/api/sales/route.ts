@@ -31,14 +31,57 @@ function getChileDayBounds(dateStr: string): { start: Date; end: Date } | null {
   return { start, end };
 }
 
+function getTodayChileDateString(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+
+  const year = parts.find((p) => p.type === "year")?.value ?? "2026";
+  const month = parts.find((p) => p.type === "month")?.value ?? "01";
+  const day = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${year}-${month}-${day}`;
+}
+
 export async function GET(request: NextRequest) {
   try {
     const store = await getActiveStore();
+    const todayChile = getTodayChileDateString();
     const dateParam = request.nextUrl.searchParams.get("date");
+    const fromParam = request.nextUrl.searchParams.get("from");
+    const toParam = request.nextUrl.searchParams.get("to");
 
     const conditions = [eq(sales.storeId, store.id)];
-    if (dateParam && dateParam !== "all") {
-      const bounds = getChileDayBounds(dateParam);
+
+    if (fromParam || toParam) {
+      let safeFrom =
+        fromParam && /^\d{4}-\d{2}-\d{2}$/.test(fromParam)
+          ? fromParam
+          : todayChile;
+      let safeTo =
+        toParam && /^\d{4}-\d{2}-\d{2}$/.test(toParam) ? toParam : safeFrom;
+
+      // Impedir consultas en fechas futuras respecto a horario Chile (America/Santiago)
+      if (safeFrom > todayChile) safeFrom = todayChile;
+      if (safeTo > todayChile) safeTo = todayChile;
+      // Normalizar si desde > hasta
+      if (safeFrom > safeTo) {
+        const tmp = safeFrom;
+        safeFrom = safeTo;
+        safeTo = tmp;
+      }
+
+      const startBounds = getChileDayBounds(safeFrom);
+      const endBounds = getChileDayBounds(safeTo);
+      if (startBounds && endBounds) {
+        conditions.push(gte(sales.soldAt, startBounds.start));
+        conditions.push(lt(sales.soldAt, endBounds.end));
+      }
+    } else if (dateParam && dateParam !== "all") {
+      const clampedDate = dateParam > todayChile ? todayChile : dateParam;
+      const bounds = getChileDayBounds(clampedDate);
       if (bounds) {
         conditions.push(gte(sales.soldAt, bounds.start));
         conditions.push(lt(sales.soldAt, bounds.end));

@@ -146,6 +146,30 @@ export async function createProductAction(
     return { ok: true, data: serializeProduct(created) };
   } catch (err) {
     if (getPgErrorCode(err) === "23505") {
+      try {
+        const store = await getActiveStore();
+        const cleanBarcode = parsed.data.barcode?.trim();
+        if (cleanBarcode) {
+          const [conflict] = await db
+            .select({ name: products.name })
+            .from(products)
+            .where(
+              and(
+                eq(products.storeId, store.id),
+                eq(products.barcode, cleanBarcode)
+              )
+            )
+            .limit(1);
+          if (conflict) {
+            return {
+              ok: false,
+              error: `El código de barras ${cleanBarcode} ya pertenece a "${conflict.name}" en tu almacén.`,
+            };
+          }
+        }
+      } catch {
+        // fallback al mensaje genérico
+      }
       return {
         ok: false,
         error: "Ya existe un producto con ese código de barras en tu almacén.",
@@ -205,6 +229,30 @@ export async function updateProductAction(
     return { ok: true, data: serializeProduct(updated) };
   } catch (err) {
     if (getPgErrorCode(err) === "23505") {
+      try {
+        const store = await getActiveStore();
+        const cleanBarcode = parsed.data.barcode?.trim();
+        if (cleanBarcode) {
+          const [conflict] = await db
+            .select({ name: products.name })
+            .from(products)
+            .where(
+              and(
+                eq(products.storeId, store.id),
+                eq(products.barcode, cleanBarcode)
+              )
+            )
+            .limit(1);
+          if (conflict) {
+            return {
+              ok: false,
+              error: `El código de barras ${cleanBarcode} ya pertenece a "${conflict.name}".`,
+            };
+          }
+        }
+      } catch {
+        // fallback al mensaje genérico
+      }
       return {
         ok: false,
         error: "Ese código de barras ya pertenece a otro producto.",

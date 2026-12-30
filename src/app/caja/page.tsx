@@ -103,6 +103,7 @@ export default function CajaPage() {
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
+  const submittingRef = useRef(false);
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -213,8 +214,22 @@ export default function CajaPage() {
       ? totalGross - parsedCashReceived
       : 0;
 
+  const hasInvalidCartLine = useMemo(() => {
+    return cart.some((line) => {
+      if (!Number.isInteger(line.quantity) || line.quantity <= 0) return true;
+      const prod = productsById.get(line.productId);
+      if (!prod || !prod.isActive || line.quantity > prod.stock) return true;
+      if (!Number.isInteger(line.unitPriceGross) || line.unitPriceGross <= 0) {
+        return true;
+      }
+      return false;
+    });
+  }, [cart, productsById]);
+
   const canConfirmSale =
     cart.length > 0 &&
+    totalGross > 0 &&
+    !hasInvalidCartLine &&
     !isSubmitting &&
     (paymentMethod !== "cash" || parsedCashReceived >= totalGross);
 
@@ -297,6 +312,14 @@ export default function CajaPage() {
       const product = productsById.get(productId);
       const maxStock = product?.stock ?? 0;
 
+      if (!Number.isFinite(nextQuantity) || !Number.isInteger(nextQuantity)) {
+        flashFeedback(
+          "error",
+          "Los productos unitarios solo aceptan cantidades enteras (sin decimales)."
+        );
+        return;
+      }
+
       if (nextQuantity <= 0) {
         setCart((prev) => prev.filter((l) => l.productId !== productId));
         return;
@@ -359,7 +382,41 @@ export default function CajaPage() {
   );
 
   const handleConfirmSale = useCallback(async () => {
-    if (cart.length === 0 || isSubmitting) return;
+    // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F12)
+    if (submittingRef.current || isSubmitting || cart.length === 0) return;
+
+    if (totalGross <= 0) {
+      flashFeedback(
+        "error",
+        "No puedes cobrar una venta con total $0. Revisa el precio de los productos."
+      );
+      return;
+    }
+
+    for (const line of cart) {
+      if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+        flashFeedback(
+          "error",
+          `Cantidad inválida para "${line.name}". Solo se permiten enteros positivos.`
+        );
+        return;
+      }
+      const prod = productsById.get(line.productId);
+      if (!prod || !prod.isActive) {
+        flashFeedback(
+          "error",
+          `"${line.name}" ya no está disponible en el catálogo local.`
+        );
+        return;
+      }
+      if (line.quantity > prod.stock) {
+        flashFeedback(
+          "error",
+          `Stock insuficiente para "${line.name}". Disponible: ${prod.stock}, en carrito: ${line.quantity}.`
+        );
+        return;
+      }
+    }
 
     if (paymentMethod === "cash" && parsedCashReceived < totalGross) {
       flashFeedback(
@@ -370,6 +427,7 @@ export default function CajaPage() {
       return;
     }
 
+    submittingRef.current = true;
     setIsSubmitting(true);
     try {
       // Cobro atómico 100% Offline-First sobre Dexie.js (< 20 ms)
@@ -397,9 +455,18 @@ export default function CajaPage() {
         err instanceof Error ? err.message : "Error al registrar la venta local."
       );
     } finally {
+      submittingRef.current = false;
       setIsSubmitting(false);
     }
-  }, [cart, isSubmitting, paymentMethod, parsedCashReceived, totalGross, flashFeedback]);
+  }, [
+    cart,
+    isSubmitting,
+    paymentMethod,
+    parsedCashReceived,
+    totalGross,
+    productsById,
+    flashFeedback,
+  ]);
 
   // Atajos de teclado de caja rápida: F2, F12, +, -, Escape
   useEffect(() => {
@@ -421,7 +488,8 @@ export default function CajaPage() {
 
       if (e.key === "F12") {
         e.preventDefault();
-        if (cart.length === 0) return;
+        if (e.repeat || submittingRef.current || isSubmitting) return;
+        if (cart.length === 0 || totalGross <= 0) return;
         if (paymentMethod === "cash" && parsedCashReceived < totalGross) {
           cashInputRef.current?.focus();
           cashInputRef.current?.select();

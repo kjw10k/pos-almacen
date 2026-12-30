@@ -347,6 +347,12 @@ export async function checkoutSaleOffline(
         });
       }
 
+      if (totalAmount <= 0) {
+        throw new Error(
+          "No es posible registrar una venta con total $0 CLP."
+        );
+      }
+
       const tax = breakdownGrossCLP(totalAmount);
 
       let cashReceived: number | null = null;

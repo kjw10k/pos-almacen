@@ -2262,25 +2262,31 @@ export function InvoiceScannerModal({
                                             }
                                             className="w-20 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-bold tabular-nums"
                                           />
-                                          {MARGIN_PRESETS.map((preset) => (
-                                            <button
-                                              key={preset.label}
-                                              type="button"
-                                              onClick={() =>
-                                                updateRow(row.tempId, (r) => ({
-                                                  ...r,
-                                                  existingSalePriceGross:
-                                                    suggestGrossWithMargin(
-                                                      effectiveUnitCost,
-                                                      preset.ratio
-                                                    ),
-                                                }))
-                                              }
-                                              className="cursor-pointer rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-200"
-                                            >
-                                              {preset.label}
-                                            </button>
-                                          ))}
+                                          {effectiveUnitCost <= 0 ? (
+                                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                                              Costo $0 — Ingresa precio manual
+                                            </span>
+                                          ) : (
+                                            MARGIN_PRESETS.map((preset) => (
+                                              <button
+                                                key={preset.label}
+                                                type="button"
+                                                onClick={() =>
+                                                  updateRow(row.tempId, (r) => ({
+                                                    ...r,
+                                                    existingSalePriceGross:
+                                                      suggestGrossWithMargin(
+                                                        effectiveUnitCost,
+                                                        preset.ratio
+                                                      ),
+                                                  }))
+                                                }
+                                                className="cursor-pointer rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-200"
+                                              >
+                                                {preset.label}
+                                              </button>
+                                            ))
+                                          )}
                                         </>
                                       )}
                                     </div>
@@ -2618,22 +2624,33 @@ export function InvoiceScannerModal({
                                     </div>
                                     <div
                                       className={`mt-1.5 rounded-md px-2 py-1 text-xs font-extrabold tabular-nums ${
-                                        newProdMargin.profit < 0
-                                          ? "bg-red-100 text-red-800"
-                                          : "bg-emerald-100 text-emerald-900"
+                                        effectiveUnitCost <= 0
+                                          ? "bg-amber-100 text-amber-900"
+                                          : newProdMargin.profit < 0
+                                            ? "bg-red-100 text-red-800"
+                                            : "bg-emerald-100 text-emerald-900"
                                       }`}
                                     >
-                                      {formatSurchargeLabel(
-                                        effectiveUnitCost,
-                                        row.newSalePriceGross
-                                      )}
+                                      {effectiveUnitCost <= 0
+                                        ? "Costo $0 — Ingresa precio manual"
+                                        : formatSurchargeLabel(
+                                            effectiveUnitCost,
+                                            row.newSalePriceGross
+                                          )}
                                     </div>
                                     <div className="mt-1.5 flex gap-1">
                                       {MARGIN_PRESETS.map((preset) => (
                                         <button
                                           key={preset.label}
                                           type="button"
-                                          onClick={() =>
+                                          disabled={effectiveUnitCost <= 0}
+                                          title={
+                                            effectiveUnitCost <= 0
+                                              ? "Costo $0 — Ingresa precio manual"
+                                              : `Aplicar recargo ${preset.label}`
+                                          }
+                                          onClick={() => {
+                                            if (effectiveUnitCost <= 0) return;
                                             updateRow(row.tempId, (r) => ({
                                               ...r,
                                               newPricingMode: "margin",
@@ -2645,9 +2662,9 @@ export function InvoiceScannerModal({
                                                   effectiveUnitCost,
                                                   preset.ratio
                                                 ),
-                                            }))
-                                          }
-                                          className="flex-1 cursor-pointer rounded bg-sky-100 py-0.5 text-[11px] font-bold text-sky-900 hover:bg-sky-200"
+                                            }));
+                                          }}
+                                          className="flex-1 cursor-pointer rounded bg-sky-100 py-0.5 text-[11px] font-bold text-sky-900 hover:bg-sky-200 disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-400"
                                         >
                                           {preset.label}
                                         </button>
