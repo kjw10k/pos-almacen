@@ -14,6 +14,12 @@ import {
   STORE_SESSION_COOKIE,
   STORE_SESSION_MAX_AGE_SECONDS,
 } from "@/lib/auth";
+import {
+  checkAuthRateLimit,
+  clearAuthRateLimit,
+  formatRetryMinutes,
+  recordFailedAuthAttempt,
+} from "@/lib/rate-limit";
 
 export const dynamic = "force-dynamic";
 
@@ -45,6 +51,23 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    // 1. Protección Anti-Fuerza Bruta (máx. 5 intentos fallidos / 10 min)
+    const rateStatus = await checkAuthRateLimit("store_login", request.headers);
+    if (rateStatus.blocked) {
+      return NextResponse.json(
+        {
+          error: `Demasiados intentos fallidos. Espera ${formatRetryMinutes(rateStatus.retryAfterSeconds)} antes de volver a intentar.`,
+        },
+        {
+          status: 429,
+          headers: {
+            "Cache-Control": "no-store",
+            "Retry-After": String(rateStatus.retryAfterSeconds),
+          },
+        }
+      );
+    }
+
     const rawCode = parsed.data.accessCode;
     const expectedHint = buildAccessCodeHint(rawCode);
 
@@ -66,9 +89,32 @@ export async function POST(request: NextRequest) {
       if (candidates.length === 0) {
         runDummyAccessCodeScrypt();
       }
+      const afterFail = await recordFailedAuthAttempt(
+        "store_login",
+        request.headers
+      );
+      if (afterFail.blocked) {
+        return NextResponse.json(
+          {
+            error: `Demasiados intentos fallidos. Acceso bloqueado temporalmente por ${formatRetryMinutes(afterFail.retryAfterSeconds)}.`,
+          },
+          {
+            status: 429,
+            headers: {
+              "Cache-Control": "no-store",
+              "Retry-After": String(afterFail.retryAfterSeconds),
+            },
+          }
+        );
+      }
       return NextResponse.json(
-        { error: "Clave de acceso incorrecta. Revisa y vuelve a intentar." },
-        { status: 401 }
+        {
+          error:
+            afterFail.remainingAttempts <= 2
+              ? `Clave de acceso incorrecta. Te quedan ${afterFail.remainingAttempts} ${afterFail.remainingAttempts === 1 ? "intento" : "intentos"}.`
+              : "Clave de acceso incorrecta. Revisa y vuelve a intentar.",
+        },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
 
@@ -78,9 +124,11 @@ export async function POST(request: NextRequest) {
           error:
             "El acceso de este local se encuentra desactivado. Contacta al administrador.",
         },
-        { status: 403 }
+        { status: 403, headers: { "Cache-Control": "no-store" } }
       );
     }
+
+    await clearAuthRateLimit("store_login", request.headers);
 
     const signedCookie = await signStoreSession(matchedStore.id);
     const secureCookie = isRequestHttps(

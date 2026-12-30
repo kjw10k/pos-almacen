@@ -64,6 +64,13 @@
       "when": 1798600030635,
       "tag": "0008_hash_store_access_codes",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "7",
+      "when": 1798600464286,
+      "tag": "0009_security_quotas_and_rate_limits",
+      "breakpoints": true
     }
   ]
 }

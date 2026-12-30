@@ -25,7 +25,7 @@ const createStoreSchema = z.object({
     .pipe(
       z
         .string()
-        .min(3, "La clave de acceso debe tener al menos 3 caracteres")
+        .min(8, "La clave de acceso debe tener al menos 8 caracteres")
         .max(60)
         .regex(
           /^[a-zA-Z0-9._-]+$/,
@@ -39,6 +39,13 @@ const createStoreSchema = z.object({
     .regex(/^#[0-9a-fA-F]{6}$/)
     .optional()
     .default("#10b981"),
+  monthlyInvoiceLimit: z
+    .number()
+    .int("El límite mensual debe ser un número entero")
+    .min(0, "El límite no puede ser negativo")
+    .max(100000, "El límite no puede superar 100.000")
+    .optional()
+    .default(200),
 });
 
 function getChileMonthStartUtc(): Date {
@@ -69,6 +76,7 @@ type StoreStatsRow = {
   store_id: string;
   active_products: number | string;
   monthly_invoices: number | string;
+  monthly_ai_scans: number | string;
   total_invoices: number | string;
 };
 
@@ -105,6 +113,10 @@ export async function GET(request: NextRequest) {
           WHERE si.store_id = s.id AND si.created_at >= ${monthStart}
         ), 0) AS monthly_invoices,
         COALESCE((
+          SELECT COUNT(*) FROM invoice_ai_scans sc
+          WHERE sc.store_id = s.id AND sc.created_at >= ${monthStart}
+        ), 0) AS monthly_ai_scans,
+        COALESCE((
           SELECT COUNT(*) FROM supplier_invoices si
           WHERE si.store_id = s.id
         ), 0) AS total_invoices
@@ -116,7 +128,10 @@ export async function GET(request: NextRequest) {
         r.store_id,
         {
           activeProducts: Number(r.active_products),
-          monthlyInvoices: Number(r.monthly_invoices),
+          monthlyInvoices: Math.max(
+            Number(r.monthly_invoices),
+            Number(r.monthly_ai_scans)
+          ),
           totalInvoices: Number(r.total_invoices),
         },
       ])
@@ -146,6 +161,7 @@ export async function GET(request: NextRequest) {
             logoUrl: s.logoUrl,
             primaryColor: s.primaryColor || "#10b981",
             isActive: s.isActive,
+            monthlyInvoiceLimit: s.monthlyInvoiceLimit,
             createdAt: s.createdAt.toISOString(),
             activeProducts: st.activeProducts,
             monthlyInvoices: st.monthlyInvoices,
@@ -219,6 +235,7 @@ export async function POST(request: NextRequest) {
         accessCodeHint: hint,
         rut: data.rut,
         primaryColor: data.primaryColor,
+        monthlyInvoiceLimit: data.monthlyInvoiceLimit,
         ticketFooter: "¡Gracias por su compra!",
         ticketWidthMm: 80,
         taxRate: 19,

@@ -1,7 +1,7 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, count, eq, gte, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { products } from "@/db/schema";
+import { invoiceAiScans, products, supplierInvoices } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import {
   extractInvoiceWithGemini,
@@ -24,6 +24,30 @@ export const maxDuration = 60;
 
 const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB
 const AUTO_MATCH_THRESHOLD = 0.42;
+
+function getChileMonthStartUtc(): Date {
+  const now = new Date();
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Santiago",
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(now);
+
+  const year = parts.find((p) => p.type === "year")?.value ?? "2026";
+  const month = parts.find((p) => p.type === "month")?.value ?? "01";
+  const probe = new Date(`${year}-${month}-01T12:00:00Z`);
+
+  const tzParts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/Santiago",
+    timeZoneName: "longOffset",
+  }).formatToParts(probe);
+  const offsetText =
+    tzParts.find((p) => p.type === "timeZoneName")?.value ?? "GMT-03:00";
+  const match = offsetText.match(/GMT([+-]\d{2}:\d{2})/);
+  const offset = match ? match[1] : "-03:00";
+
+  return new Date(`${year}-${month}-01T00:00:00${offset}`);
+}
 
 function suggestSalePriceGross(effectiveUnitCostNet: number): number {
   if (effectiveUnitCostNet <= 0) return 0;
@@ -128,13 +152,54 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Etapa 1: Extracción estructurada con Gemini 4 Hydrogen (SIN tocar stock)
+    // 0° Verificar sesión activa y cuota mensual de facturas IA ANTES de llamar a Gemini
+    const store = await getActiveStore();
+    const monthStart = getChileMonthStartUtc();
+    const [[confirmedRow], [scansRow]] = await Promise.all([
+      db
+        .select({ total: count() })
+        .from(supplierInvoices)
+        .where(
+          and(
+            eq(supplierInvoices.storeId, store.id),
+            gte(supplierInvoices.createdAt, monthStart)
+          )
+        ),
+      db
+        .select({ total: count() })
+        .from(invoiceAiScans)
+        .where(
+          and(
+            eq(invoiceAiScans.storeId, store.id),
+            gte(invoiceAiScans.createdAt, monthStart)
+          )
+        ),
+    ]);
+
+    const usedThisMonth = Math.max(
+      Number(confirmedRow?.total ?? 0),
+      Number(scansRow?.total ?? 0)
+    );
+    const monthlyLimit = store.monthlyInvoiceLimit ?? 200;
+
+    if (usedThisMonth >= monthlyLimit) {
+      return NextResponse.json(
+        {
+          error: `Has alcanzado tu cuota mensual de ${monthlyLimit} facturas con IA (${usedThisMonth}/${monthlyLimit}). Contacta al administrador para ampliar tu plan o espera al próximo mes.`,
+        },
+        { status: 429, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    // Registrar consumo de escaneo IA antes de invocar a Gemini para proteger la API Key
+    await db.insert(invoiceAiScans).values({ storeId: store.id });
+
+    // Etapa 1: Extracción estructurada con Gemini (SIN tocar stock)
     const extracted = await extractInvoiceWithGemini({
       base64Data,
       mimeType,
     });
 
-    const store = await getActiveStore();
     const normalizedRut = normalizeSupplierRut(extracted.parsed.supplier_rut);
 
     // Cruce inteligente contra Neon:

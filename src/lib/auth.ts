@@ -11,11 +11,19 @@ export function getMasterAdminPassword(): string {
   return process.env.MASTER_ADMIN_PASSWORD?.trim() || "adminmaster2026";
 }
 
+/**
+ * Secreto criptográfico para firmar cookies HMAC-SHA256.
+ * Usa SESSION_SECRET si está definido; de lo contrario deriva de DATABASE_URL
+ * (disponible en producción/Vercel y único por proyecto Neon).
+ */
 function getSigningSecret(): string {
-  return (
-    process.env.SESSION_SECRET?.trim() ||
-    `${getMasterAdminPassword()}::pos-almacen-saas-v1`
-  );
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+
+  const dbUrl = process.env.DATABASE_URL?.trim();
+  if (dbUrl) return `pos-almacen-hmac-v2::${dbUrl}`;
+
+  return `pos-almacen-hmac-fallback::${getMasterAdminPassword()}`;
 }
 
 function bytesToBase64Url(bytes: Uint8Array): string {
@@ -29,11 +37,13 @@ function bytesToBase64Url(bytes: Uint8Array): string {
     .replace(/=+$/g, "");
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+export function constantTimeEqual(a: string, b: string): boolean {
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    const ca = i < a.length ? a.charCodeAt(i) : 0;
+    const cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
   }
   return diff === 0;
 }
@@ -103,7 +113,13 @@ export async function verifyMasterAdminSession(
   return constantTimeEqual(providedSig, expectedSig);
 }
 
+/**
+ * Determina si la cookie debe marcarse con `secure: true`.
+ * En Vercel / HTTPS siempre devuelve `true`; en desarrollo local HTTP (localhost)
+ * permite pruebas sin romper el login.
+ */
 export function isRequestHttps(headers: Headers, protocol?: string): boolean {
+  if (process.env.VERCEL === "1") return true;
   const forwardedProto = headers.get("x-forwarded-proto");
   if (forwardedProto) {
     return forwardedProto.split(",")[0]?.trim() === "https";

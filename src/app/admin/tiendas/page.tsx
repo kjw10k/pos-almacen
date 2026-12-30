@@ -34,6 +34,7 @@ interface AdminStoreRow {
   primaryColor: string;
   logoUrl: string | null;
   isActive: boolean;
+  monthlyInvoiceLimit: number;
   createdAt: string;
   activeProducts: number;
   monthlyInvoices: number;
@@ -64,6 +65,7 @@ export default function MasterAdminStoresPage() {
   const [newAccessCode, setNewAccessCode] = useState("");
   const [newRut, setNewRut] = useState("");
   const [newColor, setNewColor] = useState("#10b981");
+  const [newMonthlyLimit, setNewMonthlyLimit] = useState("200");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -72,6 +74,7 @@ export default function MasterAdminStoresPage() {
   const [editName, setEditName] = useState("");
   const [editAccessCode, setEditAccessCode] = useState("");
   const [editColor, setEditColor] = useState("#10b981");
+  const [editMonthlyLimit, setEditMonthlyLimit] = useState("200");
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -176,6 +179,10 @@ export default function MasterAdminStoresPage() {
           accessCode: newAccessCode.trim(),
           rut: newRut.trim() || null,
           primaryColor: newColor,
+          monthlyInvoiceLimit: Math.max(
+            0,
+            Number.parseInt(newMonthlyLimit.replace(/[^\d]/g, "") || "200", 10)
+          ),
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -192,6 +199,7 @@ export default function MasterAdminStoresPage() {
       setNewAccessCode("");
       setNewRut("");
       setNewColor("#10b981");
+      setNewMonthlyLimit("200");
       setCopiedKeyBanner(false);
       setOneTimeKeyNotice({ storeName: createdName, plainCode: createdCode });
       await loadStores();
@@ -207,6 +215,7 @@ export default function MasterAdminStoresPage() {
     setEditName(store.name);
     setEditAccessCode("");
     setEditColor(normalizeHexColor(store.primaryColor));
+    setEditMonthlyLimit(String(store.monthlyInvoiceLimit ?? 200));
     setEditError(null);
   }
 
@@ -224,6 +233,10 @@ export default function MasterAdminStoresPage() {
           name: editName.trim(),
           ...(trimmedNewCode.length > 0 ? { accessCode: trimmedNewCode } : {}),
           primaryColor: editColor,
+          monthlyInvoiceLimit: Math.max(
+            0,
+            Number.parseInt(editMonthlyLimit.replace(/[^\d]/g, "") || "200", 10)
+          ),
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -644,11 +657,17 @@ export default function MasterAdminStoresPage() {
                         </td>
 
                         <td className="px-4 py-3.5 text-right tabular-nums">
-                          <div className="font-black text-slate-900">
-                            {store.monthlyInvoices}
+                          <div
+                            className={`font-black ${
+                              store.monthlyInvoices >= store.monthlyInvoiceLimit
+                                ? "text-red-600"
+                                : "text-slate-900"
+                            }`}
+                          >
+                            {store.monthlyInvoices} / {store.monthlyInvoiceLimit}
                           </div>
                           <div className="text-[11px] text-slate-400">
-                            {store.totalInvoices} total
+                            {store.totalInvoices} confirmadas total
                           </div>
                         </td>
 
@@ -727,32 +746,49 @@ export default function MasterAdminStoresPage() {
 
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Clave de acceso (access_code) *
+                  Clave de acceso (mínimo 8 caracteres) *
                 </label>
                 <input
                   type="text"
                   required
+                  minLength={8}
                   value={newAccessCode}
                   onChange={(e) => setNewAccessCode(e.target.value)}
                   placeholder="Ej: donarosa2026"
                   className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm font-bold text-slate-900 focus:border-slate-900 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  Sin espacios. Es la clave que el cliente ingresará en /login.
+                  Mínimo 8 caracteres, sin espacios. Se guarda encriptada con scrypt.
                 </p>
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  RUT (opcional)
-                </label>
-                <input
-                  type="text"
-                  value={newRut}
-                  onChange={(e) => setNewRut(e.target.value)}
-                  placeholder="Ej: 76.123.456-7"
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
-                />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    RUT (opcional)
+                  </label>
+                  <input
+                    type="text"
+                    value={newRut}
+                    onChange={(e) => setNewRut(e.target.value)}
+                    placeholder="Ej: 76.123.456-7"
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Cuota mensual Facturas IA
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={newMonthlyLimit}
+                    onChange={(e) =>
+                      setNewMonthlyLimit(e.target.value.replace(/[^\d]/g, ""))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div>
@@ -838,19 +874,35 @@ export default function MasterAdminStoresPage() {
 
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Restablecer Clave de Acceso (opcional)
+                  Restablecer Clave de Acceso (opcional, mín. 8 caracteres)
                 </label>
                 <input
                   type="text"
+                  minLength={8}
                   value={editAccessCode}
                   onChange={(e) => setEditAccessCode(e.target.value)}
                   placeholder={`Actual: ${editingStore.accessCodeHint} (dejar vacío para mantener)`}
                   className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm font-bold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
-                  Encriptada con scrypt + salt aleatorio. Escribe una clave nueva
-                  solo si deseas reemplazar la actual.
+                  Encriptada con scrypt + salt aleatorio. Mínimo 8 caracteres si
+                  deseas reemplazarla.
                 </p>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-bold text-slate-700">
+                  Cuota mensual de Facturas IA
+                </label>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  value={editMonthlyLimit}
+                  onChange={(e) =>
+                    setEditMonthlyLimit(e.target.value.replace(/[^\d]/g, ""))
+                  }
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                />
               </div>
 
               <div>

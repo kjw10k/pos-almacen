@@ -25,7 +25,7 @@ const updateStoreSchema = z.object({
     .pipe(
       z
         .string()
-        .min(3, "La clave debe tener al menos 3 caracteres")
+        .min(8, "La clave debe tener al menos 8 caracteres")
         .max(60)
         .regex(
           /^[a-zA-Z0-9._-]+$/,
@@ -38,6 +38,12 @@ const updateStoreSchema = z.object({
     .string()
     .trim()
     .regex(/^#[0-9a-fA-F]{6}$/)
+    .optional(),
+  monthlyInvoiceLimit: z
+    .number()
+    .int("El límite mensual debe ser entero")
+    .min(0)
+    .max(100000)
     .optional(),
 });
 
@@ -114,6 +120,9 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         ...(data.primaryColor !== undefined
           ? { primaryColor: data.primaryColor }
           : {}),
+        ...(data.monthlyInvoiceLimit !== undefined
+          ? { monthlyInvoiceLimit: data.monthlyInvoiceLimit }
+          : {}),
       })
       .where(eq(stores.id, id))
       .returning();
@@ -133,6 +142,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           accessCodeHint: updated.accessCodeHint,
           isActive: updated.isActive,
           primaryColor: updated.primaryColor,
+          monthlyInvoiceLimit: updated.monthlyInvoiceLimit,
         },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }

@@ -28,6 +28,7 @@ export const stores = pgTable(
     ticketFooter: text("ticket_footer"),
     ticketWidthMm: smallint("ticket_width_mm").notNull().default(80),
     taxRate: smallint("tax_rate").notNull().default(19),
+    monthlyInvoiceLimit: integer("monthly_invoice_limit").notNull().default(200),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -51,6 +52,10 @@ export const stores = pgTable(
     check(
       "chk_stores_ticket_width",
       sql`${table.ticketWidthMm} IN (58, 80)`
+    ),
+    check(
+      "chk_stores_monthly_invoice_limit_non_neg",
+      sql`${table.monthlyInvoiceLimit} >= 0`
     ),
   ]
 );
@@ -453,6 +458,40 @@ export const inventorySyncMutations = pgTable(
   ]
 );
 
+// 11. Control distribuido Anti-Fuerza Bruta para Login de Tiendas y Panel Maestro
+export const authRateLimits = pgTable("auth_rate_limits", {
+  scopeKey: text("scope_key").primaryKey(),
+  failedCount: integer("failed_count").notNull().default(0),
+  windowStartedAt: timestamp("window_started_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true })
+    .notNull()
+    .defaultNow(),
+});
+
+// 12. Registro de consumo mensual de escaneos de Facturas con IA (cuota por tienda)
+export const invoiceAiScans = pgTable(
+  "invoice_ai_scans",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "cascade" }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    index("idx_invoice_ai_scans_store_created").on(
+      table.storeId,
+      table.createdAt
+    ),
+  ]
+);
+
 export type StoreRow = typeof stores.$inferSelect;
 export type ProductRow = typeof products.$inferSelect;
 export type SaleRow = typeof sales.$inferSelect;
@@ -464,3 +503,5 @@ export type InvoiceUploadSessionRow = typeof invoiceUploadSessions.$inferSelect;
 export type SupplierProductAliasRow = typeof supplierProductAliases.$inferSelect;
 export type InventorySyncMutationRow =
   typeof inventorySyncMutations.$inferSelect;
+export type AuthRateLimitRow = typeof authRateLimits.$inferSelect;
+export type InvoiceAiScanRow = typeof invoiceAiScans.$inferSelect;
