@@ -16,9 +16,10 @@ const serwist = new Serwist({
   clientsClaim: true,
   navigationPreload: true,
   runtimeCaching: [
-    // Endpoints de sincronización, salud, login, admin y captura móvil QR NUNCA deben devolverse desde caché
+    // Endpoints de sincronización, salud, portada, login, admin y captura móvil QR NUNCA deben devolverse desde caché
     {
       matcher: ({ url }) =>
+        url.pathname === "/" ||
         url.pathname.startsWith("/api/") ||
         url.pathname.startsWith("/subir-factura/") ||
         url.pathname.startsWith("/login") ||

@@ -179,8 +179,48 @@ export function clearActiveLocalStoreSession(): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.removeItem(ACTIVE_STORE_STORAGE_KEY);
+    window.localStorage.removeItem(LAST_BRANDING_STORAGE_KEY);
   } catch {
     // ignore storage errors
+  }
+}
+
+/**
+ * Limpieza total al cerrar sesión:
+ * vacía todas las tablas de Dexie.js (products, salesOutbox, inventoryOutbox,
+ * queuedInvoices, syncMeta), elimina la base IndexedDB local del local deslogueado
+ * y borra cualquier rastro de identidad visual en localStorage.
+ */
+export async function wipeLocalStoreDataOnLogout(): Promise<void> {
+  clearActiveLocalStoreSession();
+  try {
+    await posDb.transaction(
+      "rw",
+      [
+        posDb.products,
+        posDb.salesOutbox,
+        posDb.inventoryOutbox,
+        posDb.queuedInvoices,
+        posDb.syncMeta,
+      ],
+      async () => {
+        await Promise.all([
+          posDb.products.clear(),
+          posDb.salesOutbox.clear(),
+          posDb.inventoryOutbox.clear(),
+          posDb.queuedInvoices.clear(),
+          posDb.syncMeta.clear(),
+        ]);
+      }
+    );
+  } catch {
+    // Continuar con borrado de base si la transacción falló
+  }
+
+  try {
+    await posDb.delete();
+  } catch {
+    // Ignorar si otra pestaña mantiene handle abierto (las tablas ya quedaron vacías)
   }
 }
 

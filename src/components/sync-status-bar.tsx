@@ -28,9 +28,9 @@ import {
   normalizeHexColor,
 } from "@/lib/logo-resize";
 import {
-  clearActiveLocalStoreSession,
   posDb,
   SYNC_META_KEYS,
+  wipeLocalStoreDataOnLogout,
   type LocalInventoryOutbox,
   type LocalSaleOutbox,
   type LocalStoreInfo,
@@ -63,8 +63,9 @@ const NAV_ITEMS = [
 
 export function SyncStatusBar() {
   const pathname = usePathname();
-  // Rutas sin barra superior ni motor de sincronización: captura móvil QR, login y panel maestro
+  // Rutas sin barra superior ni motor de sincronización: portada general, captura móvil QR, login y panel maestro
   const isStandaloneRoute =
+    pathname === "/" ||
     pathname.startsWith("/subir-factura") ||
     pathname === "/login" ||
     pathname.startsWith("/admin");
@@ -219,8 +220,8 @@ export function SyncStatusBar() {
     } catch {
       // Continuar con limpieza local aunque falte red
     } finally {
-      clearActiveLocalStoreSession();
-      window.location.href = "/login";
+      await wipeLocalStoreDataOnLogout();
+      window.location.href = "/";
     }
   }
 

@@ -11,12 +11,9 @@ const PROTECTED_PREFIXES = [
 export async function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
-  const isRoot = pathname === "/";
-  const isProtectedPage =
-    isRoot ||
-    PROTECTED_PREFIXES.some(
-      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
-    );
+  const isProtectedPage = PROTECTED_PREFIXES.some(
+    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+  );
 
   if (!isProtectedPage) {
     return NextResponse.next();
@@ -35,7 +32,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/",
     "/caja/:path*",
     "/inventario/:path*",
     "/ventas/:path*",
