@@ -19,10 +19,10 @@ interface StandardizeAttempt {
 // 1 intento inicial + 3 reintentos automáticos con pausas cortas (1.5s, 3s)
 // y fallback automático a modelos ligeros cuando el modelo principal sigue saturado en el 2° intento.
 const STANDARDIZE_RETRY_PLAN: readonly StandardizeAttempt[] = [
-  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 0, maxMs: 18_000 },
-  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 1_500, maxMs: 18_000 },
-  { model: "gemini-3.5-flash-lite", thinkingLevel: null, delayBeforeMs: 3_000, maxMs: 18_000 },
-  { model: "gemini-3.1-flash-lite", thinkingLevel: null, delayBeforeMs: 1_500, maxMs: 18_000 },
+  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 0, maxMs: 12_000 },
+  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 1_500, maxMs: 12_000 },
+  { model: "gemini-3.5-flash-lite", thinkingLevel: null, delayBeforeMs: 3_000, maxMs: 14_000 },
+  { model: "gemini-3.1-flash-lite", thinkingLevel: null, delayBeforeMs: 1_500, maxMs: 14_000 },
 ];
 
 const TOTAL_STANDARDIZE_BUDGET_MS = 55_000;
@@ -88,7 +88,7 @@ const standardizedNamesJsonSchema = {
     items: {
       type: "array",
       description:
-        "Lista con exactamente el mismo id de entrada, el nombre comercial estandarizado y la familia de producto (marca + tamaño sin variante).",
+        "Lista con exactamente el mismo id de entrada, el nombre comercial estandarizado sin palabras duplicadas y la familia de producto ([Marca] + [Tipo/Línea] + [Gramaje/Volumen], SIN sabor ni variedad).",
       items: {
         type: "object",
         properties: {
@@ -99,12 +99,12 @@ const standardizedNamesJsonSchema = {
           standardized_name: {
             type: "string",
             description:
-              "Nombre estandarizado bajo el formato [Marca / Producto] [Variante] [Tamaño con unidad: ml, L, g, kg, un].",
+              "Nombre estandarizado limpio y SIN palabras repetidas bajo el formato [Marca / Producto] [Variante/Sabor] [Tamaño con unidad: ml, L, g, kg, un].",
           },
           family_group: {
             type: ["string", "null"],
             description:
-              "Familia de producto que agrupa variantes de la misma marca y tamaño SIN sabor ni variante (ej. 'Coca-Cola 3 L', 'Agua Benedictino 500 ml', 'Agua Benedictino 1.5 L', 'Leche Soprole 1 L'). Usa null si no tiene formato/tamaño claro.",
+              "Familia de producto con formato estricto [Marca] + [Tipo/Línea] + [Gramaje/Volumen] SIN ningún sabor, relleno ni variedad (ej. 'Alteza Oblea 140 g', 'Galleta Kuky Chipers 190 g', 'Coca-Cola 3 L', 'Agua Benedictino 500 ml'). Usa null si no tiene formato/tamaño claro.",
           },
         },
         required: ["id", "standardized_name", "family_group"],
@@ -136,7 +136,11 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
 
 1) standardized_name:
    Expande todas las abreviaturas chilenas y ordena el nombre bajo el estándar estricto:
-   [Marca / Producto] [Variante] [Tamaño con unidad: ml, L, g, kg, un]
+   [Marca / Producto] [Variante o Sabor] [Tamaño con unidad: ml, L, g, kg, un]
+
+   REGLA ANTI-DUPLICACIÓN OBLIGATORIA:
+   - ELIMINA siempre palabras repetidas o raíces duplicadas en el nombre comercial (ej. NUNCA escribas "Galleta Chip Kuky Chipers", "Galleta Galleta", "Agua Agua" ni repitas "Chip" cuando ya dice "Chipers").
+   - "Galleta Chip Kuky Chipers" -> "Galleta Kuky Chipers Clásica 190 g" (o con el sabor y gramaje que corresponda, ej. "Galleta Kuky Chipers Chocolate Blanco 190 g").
 
    Abreviaturas chilenas obligatorias a expandir:
    - "s/g", "sg", "s.g" -> "Sin Gas"
@@ -146,7 +150,7 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
    - "coca" -> "Coca-Cola"
    - "benedictino", "cachantun", "vital" (si no dice "Agua") -> anteponer "Agua " (ej. "Agua Benedictino ...")
    - "ent" -> "Entera", "semi" -> "Semidescremada", "descr" / "desc" -> "Descremada"
-   - "clas" -> "Clásicas" / "Clásico", "nar" -> "Naranja", "choc" -> "Chocolate"
+   - "clas" -> "Clásica" / "Clásico", "nar" -> "Naranja", "choc" -> "Chocolate", "frut" -> "Frutilla", "vain" -> "Vainilla"
 
    Unidades obligatorias (SIEMPRE con 1 espacio entre número y unidad):
    - Mililitros: "ml" ("cc", "ML", "mls" -> "ml", ej. "500ml" -> "500 ml")
@@ -154,12 +158,25 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
    - Gramos: "g" minúscula ("gr", "grs", "G" -> "g", ej. "400g" -> "400 g")
    - Kilogramos: "kg" minúscula ("k", "kl", "kilo", "KG" -> "kg", ej. "1kg" -> "1 kg")
 
-2) family_group:
-   Asigna EXACTAMENTE el mismo nombre de familia (Marca/Producto + Tamaño con unidad, SIN sabor ni variante como Zero, Original, Light, Sin Gas, Con Gas, Entera, Descremada) para que todas las variantes del mismo tamaño queden agrupadas.
-   - NUNCA incluyas variantes ("Zero", "Original", "Sin Gas", "Con Gas", "Light", "Entera") dentro de family_group.
-   - Distintos tamaños SIEMPRE son familias distintas ("Agua Benedictino 500 ml" ≠ "Agua Benedictino 1.5 L"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
+2) family_group (REGLA ESTRICTA: [Marca] + [Tipo/Línea] + [Gramaje/Volumen], SIN sabor ni variedad):
+   Asigna EXACTAMENTE el mismo nombre de familia para que TODAS las variantes de sabor, relleno o variedad de una misma línea y gramaje/volumen queden agrupadas bajo la misma familia.
+   - QUITA EXPLÍCITAMENTE cualquier sabor, relleno, cobertura o variedad de family_group:
+     Bocado, Chirimoya, Frutilla, Helado, Vainilla, Chocolate, Chocolate Blanco, Limón, Naranja, Durazno, Manzana, Piña, Mora, Lúcuma, Plátano, Clásica, Clásico, Clásicas, Zero, Original, Light, Sin Gas, Con Gas, Sin Azúcar, Entera, Semidescremada, Descremada, Natural, etc.
+   - CONSERVA en family_group la Marca + el Tipo/Línea del producto + el Gramaje/Volumen exacto (ej. "Alteza Oblea 140 g", "Galleta Kuky Chipers 190 g", "Yogurt Soprole Batido 120 g").
+   - Distintos gramajes o volúmenes SIEMPRE son familias distintas ("Galleta Kuky Chipers 190 g" ≠ "Galleta Kuky Chipers 120 g"; "Agua Benedictino 500 ml" ≠ "Agua Benedictino 1.5 L"; "Coca-Cola 1.5 L" ≠ "Coca-Cola 3 L").
 
 EJEMPLOS OBLIGATORIOS (síguelos al pie de la letra):
+- "Alteza Oblea Bocado 140g" -> standardized_name: "Alteza Oblea Bocado 140 g", family_group: "Alteza Oblea 140 g"
+- "Alteza Oblea Chirimoya Clásica 140g" -> standardized_name: "Alteza Oblea Chirimoya Clásica 140 g", family_group: "Alteza Oblea 140 g"
+- "Alteza Oblea Frutilla Clásica 140g" -> standardized_name: "Alteza Oblea Frutilla Clásica 140 g", family_group: "Alteza Oblea 140 g"
+- "Alteza Oblea Helado 140g" -> standardized_name: "Alteza Oblea Helado 140 g", family_group: "Alteza Oblea 140 g"
+- "Galleta Chip Kuky Chipers 190g" -> standardized_name: "Galleta Kuky Chipers Clásica 190 g", family_group: "Galleta Kuky Chipers 190 g"
+- "Galleta Kuky Chipers Chocolate Blanco 190g" -> standardized_name: "Galleta Kuky Chipers Chocolate Blanco 190 g", family_group: "Galleta Kuky Chipers 190 g"
+- "Galleta Kuky Chipers 120g" -> standardized_name: "Galleta Kuky Chipers Clásica 120 g", family_group: "Galleta Kuky Chipers 120 g"
+- "Yogurt Soprole Batido Frutilla 120g" -> standardized_name: "Yogurt Soprole Batido Frutilla 120 g", family_group: "Yogurt Soprole Batido 120 g"
+- "Yogurt Soprole Batido Vainilla 120g" -> standardized_name: "Yogurt Soprole Batido Vainilla 120 g", family_group: "Yogurt Soprole Batido 120 g"
+- "Jugo Watts Naranja 1.5L" -> standardized_name: "Jugo Watts Naranja 1.5 L", family_group: "Jugo Watts 1.5 L"
+- "Jugo Watts Durazno 1.5L" -> standardized_name: "Jugo Watts Durazno 1.5 L", family_group: "Jugo Watts 1.5 L"
 - "coca zero 3l" -> standardized_name: "Coca-Cola Zero 3 L", family_group: "Coca-Cola 3 L"
 - "coca normal 3l" -> standardized_name: "Coca-Cola Original 3 L", family_group: "Coca-Cola 3 L"
 - "Coca-Cola Original 1.5L" -> standardized_name: "Coca-Cola Original 1.5 L", family_group: "Coca-Cola 1.5 L"
@@ -173,6 +190,7 @@ EJEMPLOS OBLIGATORIOS (síguelos al pie de la letra):
 
 REGLA FINAL:
 - Devuelve TODOS los ítems recibidos manteniendo su "id" exacto.
+- Si recibes varios productos de la misma marca y gramaje en el lote, asegúrate de asignarles EXACTAMENTE el mismo string en "family_group".
 - NO inventes tamaños ni marcas inexistentes.`;
 
 export async function standardizeProductNamesWithGemini(
