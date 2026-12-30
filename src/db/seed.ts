@@ -6,6 +6,11 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 import * as schema from "./schema";
 import { products, stockMovements, stores } from "./schema";
+import {
+  buildAccessCodeHint,
+  hashAccessCode,
+  verifyAccessCode,
+} from "../lib/access-code";
 
 interface SeedProduct {
   barcode: string | null;
@@ -137,11 +142,13 @@ async function runSeed() {
 
       let store = existingStores[0];
       if (!store) {
+        const hashedPruebas = hashAccessCode("pruebas2026");
         const [created] = await tx
           .insert(stores)
           .values({
             name: storeName,
-            accessCode: "pruebas2026",
+            accessCodeHash: hashedPruebas.hash,
+            accessCodeHint: hashedPruebas.hint,
             rut: "76.123.456-7",
             primaryColor: "#10b981",
             taxRate: 19,
@@ -150,35 +157,32 @@ async function runSeed() {
           .returning();
         store = created;
         console.log(
-          `Tienda de pruebas creada: "${store.name}" (access_code: ${store.accessCode})`
+          `Tienda de pruebas creada: "${store.name}" (hint: ${store.accessCodeHint})`
         );
       } else {
-        if (store.accessCode !== "pruebas2026") {
-          const [updated] = await tx
-            .update(stores)
-            .set({ accessCode: "pruebas2026", isActive: true })
-            .where(eq(stores.id, store.id))
-            .returning();
-          store = updated ?? store;
-        }
         console.log(
-          `Tienda de pruebas verificada: "${store.name}" (access_code: ${store.accessCode}, id: ${store.id})`
+          `Tienda de pruebas verificada: "${store.name}" (hint: ${store.accessCodeHint}, id: ${store.id})`
         );
       }
 
       // Segunda tienda limpia para negocio real (inventario vacío)
-      const existingVeguitas = await tx
+      const veguitasHint = buildAccessCodeHint("veguitas2026");
+      const sameHintRows = await tx
         .select()
         .from(stores)
-        .where(eq(stores.accessCode, "veguitas2026"))
-        .limit(1);
+        .where(eq(stores.accessCodeHint, veguitasHint));
+      const existingVeguitas = sameHintRows.find((s) =>
+        verifyAccessCode("veguitas2026", s.accessCodeHash)
+      );
 
-      if (!existingVeguitas[0]) {
+      if (!existingVeguitas && existingStores.length < 2) {
+        const hashedVeguitas = hashAccessCode("veguitas2026");
         const [veguitas] = await tx
           .insert(stores)
           .values({
             name: "Nuevo Almacén",
-            accessCode: "veguitas2026",
+            accessCodeHash: hashedVeguitas.hash,
+            accessCodeHint: hashedVeguitas.hint,
             primaryColor: "#10b981",
             ticketFooter: "¡Gracias por su compra!",
             ticketWidthMm: 80,
@@ -187,11 +191,11 @@ async function runSeed() {
           })
           .returning();
         console.log(
-          `Segunda tienda limpia creada: "${veguitas.name}" (access_code: ${veguitas.accessCode}, id: ${veguitas.id}) — inventario vacío.`
+          `Segunda tienda limpia creada: "${veguitas.name}" (hint: ${veguitas.accessCodeHint}, id: ${veguitas.id}) — inventario vacío.`
         );
-      } else {
+      } else if (existingVeguitas) {
         console.log(
-          `Segunda tienda existente: "${existingVeguitas[0].name}" (access_code: ${existingVeguitas[0].accessCode}, id: ${existingVeguitas[0].id})`
+          `Segunda tienda existente: "${existingVeguitas.name}" (hint: ${existingVeguitas.accessCodeHint}, id: ${existingVeguitas.id})`
         );
       }
 

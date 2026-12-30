@@ -1,8 +1,13 @@
-import { sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
+import {
+  buildAccessCodeHint,
+  runDummyAccessCodeScrypt,
+  verifyAccessCode,
+} from "@/lib/access-code";
 import {
   isRequestHttps,
   signStoreSession,
@@ -40,21 +45,34 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const normalizedCode = parsed.data.accessCode.trim();
-    const [store] = await db
+    const rawCode = parsed.data.accessCode;
+    const expectedHint = buildAccessCodeHint(rawCode);
+
+    // Pre-filtrar por pista indexada (últimos 2 caracteres) y verificar con scrypt + timingSafeEqual
+    const candidates = await db
       .select()
       .from(stores)
-      .where(sql`lower(trim(${stores.accessCode})) = lower(${normalizedCode})`)
-      .limit(1);
+      .where(eq(stores.accessCodeHint, expectedHint));
 
-    if (!store) {
+    let matchedStore: (typeof candidates)[number] | null = null;
+    for (const candidate of candidates) {
+      if (verifyAccessCode(rawCode, candidate.accessCodeHash)) {
+        matchedStore = candidate;
+        break;
+      }
+    }
+
+    if (!matchedStore) {
+      if (candidates.length === 0) {
+        runDummyAccessCodeScrypt();
+      }
       return NextResponse.json(
         { error: "Clave de acceso incorrecta. Revisa y vuelve a intentar." },
         { status: 401 }
       );
     }
 
-    if (!store.isActive) {
+    if (!matchedStore.isActive) {
       return NextResponse.json(
         {
           error:
@@ -64,7 +82,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const signedCookie = await signStoreSession(store.id);
+    const signedCookie = await signStoreSession(matchedStore.id);
     const secureCookie = isRequestHttps(
       request.headers,
       request.nextUrl.protocol
@@ -73,16 +91,16 @@ export async function POST(request: NextRequest) {
     const response = NextResponse.json(
       {
         store: {
-          id: store.id,
-          name: store.name,
-          accessCode: store.accessCode,
-          rut: store.rut,
-          address: store.address,
-          logoUrl: store.logoUrl,
-          primaryColor: store.primaryColor || "#10b981",
-          ticketFooter: store.ticketFooter,
-          ticketWidthMm: store.ticketWidthMm === 58 ? 58 : 80,
-          taxRate: store.taxRate,
+          id: matchedStore.id,
+          name: matchedStore.name,
+          accessCodeHint: matchedStore.accessCodeHint,
+          rut: matchedStore.rut,
+          address: matchedStore.address,
+          logoUrl: matchedStore.logoUrl,
+          primaryColor: matchedStore.primaryColor || "#10b981",
+          ticketFooter: matchedStore.ticketFooter,
+          ticketWidthMm: matchedStore.ticketWidthMm === 58 ? 58 : 80,
+          taxRate: matchedStore.taxRate,
         },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }
@@ -100,7 +118,7 @@ export async function POST(request: NextRequest) {
   } catch (err) {
     console.error("[POST /api/auth/login] Error:", err);
     return NextResponse.json(
-      { error: "No fue posible verificar la clave en Neon Postgres." },
+      { error: "No fue posible verificar la clave de acceso." },
       { status: 500 }
     );
   }

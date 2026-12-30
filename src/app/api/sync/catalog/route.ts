@@ -57,7 +57,7 @@ export async function GET(request: NextRequest) {
         store: {
           id: store.id,
           name: store.name,
-          accessCode: store.accessCode,
+          accessCodeHint: store.accessCodeHint,
           rut: store.rut,
           address: store.address,
           logoUrl: store.logoUrl,

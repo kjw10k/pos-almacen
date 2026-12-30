@@ -1,8 +1,13 @@
-import { and, eq, ne, sql } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
+import {
+  buildAccessCodeHint,
+  hashAccessCode,
+  verifyAccessCode,
+} from "@/lib/access-code";
 import { MASTER_ADMIN_COOKIE, verifyMasterAdminSession } from "@/lib/auth";
 import { sanitizeText } from "@/lib/sanitize";
 
@@ -43,10 +48,7 @@ interface RouteContext {
 export async function PATCH(request: NextRequest, context: RouteContext) {
   const token = request.cookies.get(MASTER_ADMIN_COOKIE)?.value;
   if (!(await verifyMasterAdminSession(token))) {
-    return NextResponse.json(
-      { error: "Acceso denegado." },
-      { status: 401 }
-    );
+    return NextResponse.json({ error: "Acceso denegado." }, { status: 401 });
   }
 
   const { id } = await context.params;
@@ -74,34 +76,40 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
 
   try {
     const data = parsed.data;
+    let hashedFields: { accessCodeHash: string; accessCodeHint: string } | null =
+      null;
 
     if (data.accessCode) {
-      const [conflict] = await db
-        .select({ id: stores.id })
+      const expectedHint = buildAccessCodeHint(data.accessCode);
+      const otherSameHint = await db
+        .select({ id: stores.id, accessCodeHash: stores.accessCodeHash })
         .from(stores)
         .where(
-          and(
-            ne(stores.id, id),
-            sql`lower(trim(${stores.accessCode})) = lower(${data.accessCode})`
-          )
-        )
-        .limit(1);
+          and(ne(stores.id, id), eq(stores.accessCodeHint, expectedHint))
+        );
+
+      const conflict = otherSameHint.some((s) =>
+        verifyAccessCode(data.accessCode!, s.accessCodeHash)
+      );
 
       if (conflict) {
         return NextResponse.json(
           {
-            error: `La clave "${data.accessCode}" ya pertenece a otra tienda.`,
+            error: "Esa clave de acceso ya pertenece a otra tienda.",
           },
           { status: 409 }
         );
       }
+
+      const { hash, hint } = hashAccessCode(data.accessCode);
+      hashedFields = { accessCodeHash: hash, accessCodeHint: hint };
     }
 
     const [updated] = await db
       .update(stores)
       .set({
         ...(data.name !== undefined ? { name: data.name } : {}),
-        ...(data.accessCode !== undefined ? { accessCode: data.accessCode } : {}),
+        ...(hashedFields ?? {}),
         ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
         ...(data.primaryColor !== undefined
           ? { primaryColor: data.primaryColor }
@@ -122,7 +130,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         store: {
           id: updated.id,
           name: updated.name,
-          accessCode: updated.accessCode,
+          accessCodeHint: updated.accessCodeHint,
           isActive: updated.isActive,
           primaryColor: updated.primaryColor,
         },
@@ -132,7 +140,7 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
   } catch (err) {
     console.error("[PATCH /api/admin/stores/[id]] Error:", err);
     return NextResponse.json(
-      { error: "No fue posible actualizar la tienda en Neon." },
+      { error: "No fue posible actualizar la tienda." },
       { status: 500 }
     );
   }

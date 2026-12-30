@@ -19,7 +19,8 @@ export const stores = pgTable(
   {
     id: uuid("id").defaultRandom().primaryKey(),
     name: text("name").notNull(),
-    accessCode: text("access_code").notNull(),
+    accessCodeHash: text("access_code_hash").notNull(),
+    accessCodeHint: text("access_code_hint").notNull(),
     rut: text("rut"),
     address: text("address"),
     logoUrl: text("logo_url"),
@@ -33,12 +34,15 @@ export const stores = pgTable(
       .defaultNow(),
   },
   (table) => [
-    unique("uq_stores_access_code").on(table.accessCode),
-    index("idx_stores_access_code").on(table.accessCode),
+    index("idx_stores_access_code_hint").on(table.accessCodeHint),
     check("chk_stores_name_not_empty", sql`length(trim(${table.name})) > 0`),
     check(
-      "chk_stores_access_code_not_empty",
-      sql`length(trim(${table.accessCode})) > 0`
+      "chk_stores_access_code_hash_not_empty",
+      sql`length(trim(${table.accessCodeHash})) > 0`
+    ),
+    check(
+      "chk_stores_access_code_hint_not_empty",
+      sql`length(trim(${table.accessCodeHint})) > 0`
     ),
     check(
       "chk_stores_tax_rate_range",

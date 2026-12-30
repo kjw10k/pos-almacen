@@ -57,6 +57,13 @@
       "when": 1798596984297,
       "tag": "0007_add_inventory_sync_mutations",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798600030635,
+      "tag": "0008_hash_store_access_codes",
+      "breakpoints": true
     }
   ]
 }

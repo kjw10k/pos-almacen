@@ -20,7 +20,7 @@ export interface StoreActionResult {
 function serializeStore(row: {
   id: string;
   name: string;
-  accessCode: string;
+  accessCodeHint: string;
   rut: string | null;
   address: string | null;
   logoUrl: string | null;
@@ -32,7 +32,7 @@ function serializeStore(row: {
   return {
     id: row.id,
     name: row.name,
-    accessCode: row.accessCode,
+    accessCodeHint: row.accessCodeHint,
     rut: row.rut,
     address: row.address,
     logoUrl: row.logoUrl,

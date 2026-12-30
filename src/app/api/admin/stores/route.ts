@@ -1,8 +1,13 @@
-import { asc, sql } from "drizzle-orm";
+import { asc, eq, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
+import {
+  buildAccessCodeHint,
+  hashAccessCode,
+  verifyAccessCode,
+} from "@/lib/access-code";
 import { MASTER_ADMIN_COOKIE, verifyMasterAdminSession } from "@/lib/auth";
 import { sanitizeText } from "@/lib/sanitize";
 import { optionalChileanRutSchema } from "@/lib/validations";
@@ -135,7 +140,7 @@ export async function GET(request: NextRequest) {
           return {
             id: s.id,
             name: s.name,
-            accessCode: s.accessCode,
+            accessCodeHint: s.accessCodeHint,
             rut: s.rut,
             address: s.address,
             logoUrl: s.logoUrl,
@@ -184,26 +189,34 @@ export async function POST(request: NextRequest) {
 
   try {
     const data = parsed.data;
-    const [duplicate] = await db
-      .select({ id: stores.id })
+    const expectedHint = buildAccessCodeHint(data.accessCode);
+    const sameHintStores = await db
+      .select({ id: stores.id, accessCodeHash: stores.accessCodeHash })
       .from(stores)
-      .where(sql`lower(trim(${stores.accessCode})) = lower(${data.accessCode})`)
-      .limit(1);
+      .where(eq(stores.accessCodeHint, expectedHint));
+
+    const duplicate = sameHintStores.some((s) =>
+      verifyAccessCode(data.accessCode, s.accessCodeHash)
+    );
 
     if (duplicate) {
       return NextResponse.json(
         {
-          error: `La clave "${data.accessCode}" ya está asignada a otra tienda. Elige una clave única.`,
+          error:
+            "Esa clave de acceso ya está asignada a otra tienda. Elige una clave única.",
         },
         { status: 409 }
       );
     }
 
+    const { hash, hint } = hashAccessCode(data.accessCode);
+
     const [created] = await db
       .insert(stores)
       .values({
         name: data.name,
-        accessCode: data.accessCode,
+        accessCodeHash: hash,
+        accessCodeHint: hint,
         rut: data.rut,
         primaryColor: data.primaryColor,
         ticketFooter: "¡Gracias por su compra!",
@@ -218,7 +231,7 @@ export async function POST(request: NextRequest) {
         store: {
           id: created.id,
           name: created.name,
-          accessCode: created.accessCode,
+          accessCodeHint: created.accessCodeHint,
           rut: created.rut,
           primaryColor: created.primaryColor,
           isActive: created.isActive,

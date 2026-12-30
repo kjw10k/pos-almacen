@@ -30,7 +30,7 @@ interface AdminStoreRow {
   id: string;
   name: string;
   rut: string | null;
-  accessCode: string;
+  accessCodeHint: string;
   primaryColor: string;
   logoUrl: string | null;
   isActive: boolean;
@@ -51,7 +51,11 @@ export default function MasterAdminStoresPage() {
   const [monthLabel, setMonthLabel] = useState("");
   const [loadingStores, setLoadingStores] = useState(false);
   const [storesError, setStoresError] = useState<string | null>(null);
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedKeyBanner, setCopiedKeyBanner] = useState(false);
+  const [oneTimeKeyNotice, setOneTimeKeyNotice] = useState<{
+    storeName: string;
+    plainCode: string;
+  } | null>(null);
   const [togglingId, setTogglingId] = useState<string | null>(null);
 
   // Modal Crear Tienda
@@ -181,11 +185,15 @@ export default function MasterAdminStoresPage() {
         setCreateError(data?.error ?? "No se pudo crear la tienda.");
         return;
       }
+      const createdName = newName.trim();
+      const createdCode = newAccessCode.trim();
       setCreateOpen(false);
       setNewName("");
       setNewAccessCode("");
       setNewRut("");
       setNewColor("#10b981");
+      setCopiedKeyBanner(false);
+      setOneTimeKeyNotice({ storeName: createdName, plainCode: createdCode });
       await loadStores();
     } catch {
       setCreateError("Error de conexión al crear la tienda.");
@@ -197,7 +205,7 @@ export default function MasterAdminStoresPage() {
   function openEditModal(store: AdminStoreRow) {
     setEditingStore(store);
     setEditName(store.name);
-    setEditAccessCode(store.accessCode);
+    setEditAccessCode("");
     setEditColor(normalizeHexColor(store.primaryColor));
     setEditError(null);
   }
@@ -208,12 +216,13 @@ export default function MasterAdminStoresPage() {
     setEditError(null);
     setSavingEdit(true);
     try {
+      const trimmedNewCode = editAccessCode.trim();
       const res = await fetch(`/api/admin/stores/${editingStore.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: editName.trim(),
-          accessCode: editAccessCode.trim(),
+          ...(trimmedNewCode.length > 0 ? { accessCode: trimmedNewCode } : {}),
           primaryColor: editColor,
         }),
       });
@@ -224,7 +233,15 @@ export default function MasterAdminStoresPage() {
         setEditError(data?.error ?? "No se pudo actualizar la tienda.");
         return;
       }
+      const updatedName = editName.trim();
       setEditingStore(null);
+      if (trimmedNewCode.length > 0) {
+        setCopiedKeyBanner(false);
+        setOneTimeKeyNotice({
+          storeName: updatedName,
+          plainCode: trimmedNewCode,
+        });
+      }
       await loadStores();
     } catch {
       setEditError("Error de conexión al guardar cambios.");
@@ -257,13 +274,11 @@ export default function MasterAdminStoresPage() {
     }
   }
 
-  async function handleCopyCode(store: AdminStoreRow) {
+  async function handleCopyOneTimeCode(plainCode: string) {
     try {
-      await navigator.clipboard.writeText(store.accessCode);
-      setCopiedId(store.id);
-      setTimeout(() => {
-        setCopiedId((prev) => (prev === store.id ? null : prev));
-      }, 2000);
+      await navigator.clipboard.writeText(plainCode);
+      setCopiedKeyBanner(true);
+      setTimeout(() => setCopiedKeyBanner(false), 2500);
     } catch {
       // Silenciar si el navegador bloquea portapapeles
     }
@@ -456,6 +471,50 @@ export default function MasterAdminStoresPage() {
           </div>
         </div>
 
+        {oneTimeKeyNotice && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-emerald-400 bg-emerald-50 px-4 py-3.5 text-emerald-950 shadow-xs">
+            <div className="space-y-0.5 text-xs">
+              <div className="text-sm font-black">
+                Clave encriptada (scrypt) guardada para &ldquo;{oneTimeKeyNotice.storeName}&rdquo;
+              </div>
+              <p>
+                Cópiala ahora si necesitas entregársela al cliente. Por seguridad,
+                no se guarda en texto plano y no volverá a mostrarse:
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <code className="rounded-lg border border-emerald-300 bg-white px-3 py-1.5 font-mono text-sm font-black text-slate-950">
+                {oneTimeKeyNotice.plainCode}
+              </code>
+              <button
+                type="button"
+                onClick={() => void handleCopyOneTimeCode(oneTimeKeyNotice.plainCode)}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-black text-white hover:bg-emerald-700"
+              >
+                {copiedKeyBanner ? (
+                  <>
+                    <Check className="h-3.5 w-3.5" />
+                    Copiada
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3.5 w-3.5" />
+                    Copiar clave
+                  </>
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOneTimeKeyNotice(null)}
+                className="cursor-pointer rounded-lg p-1.5 text-emerald-800 hover:bg-emerald-100"
+                aria-label="Cerrar aviso"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {storesError && (
           <div className="flex items-center gap-2 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-800">
             <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
@@ -556,20 +615,12 @@ export default function MasterAdminStoresPage() {
                         </td>
 
                         <td className="px-4 py-3.5">
-                          <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-bold text-slate-800">
-                            <span>{store.accessCode}</span>
-                            <button
-                              type="button"
-                              onClick={() => void handleCopyCode(store)}
-                              className="cursor-pointer rounded p-0.5 text-slate-400 hover:bg-slate-200 hover:text-slate-700"
-                              title="Copiar clave de acceso"
-                            >
-                              {copiedId === store.id ? (
-                                <Check className="h-3.5 w-3.5 text-emerald-600" />
-                              ) : (
-                                <Copy className="h-3.5 w-3.5" />
-                              )}
-                            </button>
+                          <div
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1 font-mono text-xs font-bold text-slate-800"
+                            title="Clave almacenada encriptada con scrypt + salt aleatorio"
+                          >
+                            <KeyRound className="h-3.5 w-3.5 text-emerald-600" />
+                            <span>{store.accessCodeHint}</span>
                           </div>
                         </td>
 
@@ -787,15 +838,19 @@ export default function MasterAdminStoresPage() {
 
               <div>
                 <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Clave de acceso (access_code) *
+                  Restablecer Clave de Acceso (opcional)
                 </label>
                 <input
                   type="text"
-                  required
                   value={editAccessCode}
                   onChange={(e) => setEditAccessCode(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm font-bold text-slate-900 focus:border-slate-900 focus:outline-none"
+                  placeholder={`Actual: ${editingStore.accessCodeHint} (dejar vacío para mantener)`}
+                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm font-bold text-slate-900 placeholder:font-sans placeholder:font-normal placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
                 />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Encriptada con scrypt + salt aleatorio. Escribe una clave nueva
+                  solo si deseas reemplazar la actual.
+                </p>
               </div>
 
               <div>

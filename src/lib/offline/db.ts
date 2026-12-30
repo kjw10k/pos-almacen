@@ -137,7 +137,7 @@ export interface SyncMetaRecord {
 export interface LocalStoreInfo {
   id: string;
   name: string;
-  accessCode?: string;
+  accessCodeHint?: string;
   rut: string | null;
   address: string | null;
   logoUrl?: string | null;
