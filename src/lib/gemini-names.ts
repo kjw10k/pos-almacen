@@ -1,6 +1,9 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
-import { enforceStrictFamilyGroup } from "@/lib/family-pricing";
+import {
+  enforceStrictFamilyGroup,
+  normalizeLiquidBareSizeInName,
+} from "@/lib/family-pricing";
 
 // Modelos de mayor cuota diaria para estandarización masiva (evitando tope de 20/día de gemini-helium)
 export const GEMINI_NAMES_MODEL = "gemini-3.5-flash-lite" as const;
@@ -151,9 +154,15 @@ Tu tarea es realizar DOS cosas obligatorias para cada producto de entrada:
 
    Unidades obligatorias (SIEMPRE con 1 espacio entre número y unidad):
    - Mililitros: "ml" ("cc", "ML", "mls" -> "ml", ej. "500ml" -> "500 ml")
-   - Litros: "L" mayúscula ("l", "lt", "lts", "litros" -> "L", ej. "1.5l" / "1,5lt" -> "1.5 L", "3l" -> "3 L")
+   - Litros: "L" mayúscula ("l", "lt", "lts", "litros" -> "L", ej. "1.5l" / "1,5lt" -> "1.5 L", "3l" -> "3 L", "2.0" -> "2 L")
    - Gramos: "g" minúscula ("gr", "grs", "G" -> "g", ej. "400g" -> "400 g")
    - Kilogramos: "kg" minúscula ("k", "kl", "kilo", "KG" -> "kg", ej. "1kg" -> "1 kg")
+
+   NÚMEROS SIN UNIDAD EN BEBIDAS Y LÍQUIDOS (OBLIGATORIO):
+   - Si un producto de bebida, agua, jugo, leche, cerveza, detergente líquido, lavaloza, cloro o suavizante trae un número decimal o entero SUELTO sin unidad ("Pepsi 2.0", "Pepsi 3.0", "Benedictino 1.5", "Benedictino 500", "Cachantun 600", "Quix 750", "Omo 3.0"):
+     * Interprétalo SIEMPRE como Litros ("L") si es decimal o entero pequeño (0.5 -> "500 ml", 1.0/1 -> "1 L", 1.25 -> "1.25 L", 1.5 -> "1.5 L", 2.0/2 -> "2 L", 2.5 -> "2.5 L", 3.0/3 -> "3 L", 5.0/5 -> "5 L"; elimina el ".0" redundante).
+     * Interprétalo SIEMPRE como Mililitros ("ml") si es un entero de 3 cifras (200, 250, 330, 350, 355, 473, 500, 600, 750, 900 -> "500 ml", "600 ml", "750 ml").
+     * Incluye SIEMPRE ese tamaño exacto con unidad en standardized_name Y en family_group para separar formatos distintos ("Pepsi 2 L" separado de "Pepsi 3 L"; "Agua Benedictino 500 ml" separado de "Agua Benedictino 1.5 L").
 
 2) family_group (REGLA ULTRA ESTRICTA: MISMA MARCA + MISMO PRODUCTO/MATERIAL + MISMA CANTIDAD DE UNIDADES + MISMAS MEDIDAS/TAMAÑO/UNIDAD EXACTOS):
    ÚNICAMENTE agrupa bajo el mismo family_group productos que cumplan TODAS estas condiciones a la vez (solo variando sabor, aroma o variedad):
@@ -187,6 +196,12 @@ EJEMPLOS OBLIGATORIOS (síguelos al pie de la letra):
 - "Yogurt Soprole Batido Vainilla 120g" -> standardized_name: "Yogurt Soprole Batido Vainilla 120 g", family_group: "Yogurt Soprole Batido 120 g"
 - "Jugo Watts Naranja 1.5L" -> standardized_name: "Jugo Watts Naranja 1.5 L", family_group: "Jugo Watts 1.5 L"
 - "Jugo Watts Durazno 1.5L" -> standardized_name: "Jugo Watts Durazno 1.5 L", family_group: "Jugo Watts 1.5 L"
+- "Pepsi 2.0" -> standardized_name: "Pepsi Original 2 L", family_group: "Pepsi 2 L"
+- "Pepsi 3.0" -> standardized_name: "Pepsi Original 3 L", family_group: "Pepsi 3 L"
+- "Pepsi Zero 2.0" -> standardized_name: "Pepsi Zero 2 L", family_group: "Pepsi 2 L"
+- "Benedictino 1.5" -> standardized_name: "Agua Benedictino 1.5 L", family_group: "Agua Benedictino 1.5 L"
+- "Benedictino 500" -> standardized_name: "Agua Benedictino 500 ml", family_group: "Agua Benedictino 500 ml"
+- "Cachantun 600" -> standardized_name: "Agua Cachantún 600 ml", family_group: "Agua Cachantún 600 ml"
 - "coca zero 3l" -> standardized_name: "Coca-Cola Zero 3 L", family_group: "Coca-Cola 3 L"
 - "coca normal 3l" -> standardized_name: "Coca-Cola Original 3 L", family_group: "Coca-Cola 3 L"
 - "Coca-Cola Original 1.5L" -> standardized_name: "Coca-Cola Original 1.5 L", family_group: "Coca-Cola 1.5 L"
@@ -336,7 +351,9 @@ export async function standardizeProductNamesWithGemini(
 
   const results: NameStandardizeResultItem[] = items.map((input) => {
     const match = byId.get(input.id);
-    const cleanName = match?.name ?? input.rawName;
+    const cleanName = normalizeLiquidBareSizeInName(
+      match?.name ?? input.rawName
+    );
     return {
       id: input.id,
       originalName: input.rawName,

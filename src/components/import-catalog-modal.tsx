@@ -41,7 +41,9 @@ import {
 } from "@/lib/eleventa-import-rules";
 import {
   detectFamilyPriceMismatches,
+  enforceStrictFamilyGroup,
   normalizeFamilyKey,
+  normalizeLiquidBareSizeInName,
 } from "@/lib/family-pricing";
 import type { LocalProduct } from "@/lib/offline/db";
 import { pullCatalogDelta } from "@/lib/offline/sync-engine";
@@ -499,8 +501,11 @@ export function ImportCatalogModal({
     for (let i = 0; i < baseRows.length; i += 1) {
       const base = baseRows[i];
       const ai = aiByIdx.get(i);
-      const finalName = ai?.cleanName ?? base.originalName;
-      const familyGroup = ai?.familyGroup ?? "";
+      const finalName = normalizeLiquidBareSizeInName(
+        ai?.cleanName ?? base.originalName
+      );
+      const familyGroup =
+        enforceStrictFamilyGroup(finalName, ai?.familyGroup) ?? "";
       const postClass = base.classification.unlimitedStock
         ? base.classification
         : classifyEleventaProduct(finalName);

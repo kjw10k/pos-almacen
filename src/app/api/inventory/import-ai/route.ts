@@ -2,7 +2,10 @@ import { GoogleGenAI } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { getActiveStore, StoreAuthError } from "@/db/store";
-import { enforceStrictFamilyGroup } from "@/lib/family-pricing";
+import {
+  enforceStrictFamilyGroup,
+  normalizeLiquidBareSizeInName,
+} from "@/lib/family-pricing";
 import { sanitizeText, toSafeClientErrorMessage } from "@/lib/sanitize";
 
 export const dynamic = "force-dynamic";
@@ -67,6 +70,7 @@ Reglas cleanName ([Marca/Producto] [Variante/Sabor] [Tamaño: ml, L, g, kg, un])
 - Sin palabras repetidas (ej. nunca "Galleta Chip Kuky Chipers" -> "Galleta Kuky Chipers Clásica 190 g").
 - Expande abreviaturas chilenas: s/g->"Sin Gas", c/g->"Con Gas", s/a->"Sin Azúcar", coca->"Coca-Cola", normal->"Original" (en bebidas), benedictino/cachantun/vital->"Agua ...".
 - Unidades con 1 espacio: ml, L (mayúscula), g, kg (ej. "500ml"->"500 ml", "1.5l"->"1.5 L", "3l"->"3 L", "140g"->"140 g").
+- NÚMEROS SIN UNIDAD EN BEBIDAS/LÍQUIDOS (bebidas, aguas, jugos, leches, detergentes líquidos, lavalozas, cloros): interpreta decimales/enteros pequeños como Litros sin ".0" ("Pepsi 2.0"->"Pepsi Original 2 L", "Pepsi 3.0"->"Pepsi Original 3 L", "Benedictino 1.5"->"Agua Benedictino 1.5 L") y enteros de 3 cifras como ml ("Benedictino 500"->"Agua Benedictino 500 ml", "Cachantun 600"->"Agua Cachantún 600 ml", "Quix 750"->"Lavaloza Quix 750 ml"). Incluye SIEMPRE ese tamaño exacto en familyGroup ("Pepsi 2 L" separado de "Pepsi 3 L").
 
 Reglas ULTRA ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Material + MISMA Cantidad de Unidades + MISMAS Medidas/Tamaño/Unidad exactos):
 - MISMA MARCA OBLIGATORIA: incluye SIEMPRE la marca exacta. NUNCA juntes producto sin marca con marca (ej. jabón sin marca vs "Jabón Le Sancy") ni marcas distintas ("San Remo 400 g" ≠ "Robinson Crusoe 400 g"). Si no tiene marca clara, familyGroup: null.
@@ -80,6 +84,11 @@ Reglas ULTRA ESTRICTAS de familyGroup (MISMA Marca + MISMO Producto/Material + M
   "Surtido de Mariscos Robinson Crusoe 400g" -> cleanName:"Surtido de Mariscos Robinson Crusoe 400 g", familyGroup:"Surtido de Mariscos Robinson Crusoe 400 g"
   "Endulzante Iansa Cero K 300g" -> cleanName:"Endulzante Iansa Cero K 300 g", familyGroup:"Endulzante Iansa Cero K 300 g"
   "Endulzante Iansa Cero K 780ml" -> cleanName:"Endulzante Iansa Cero K 780 ml", familyGroup:"Endulzante Iansa Cero K 780 ml"
+  "Pepsi 2.0" -> cleanName:"Pepsi Original 2 L", familyGroup:"Pepsi 2 L"
+  "Pepsi 3.0" -> cleanName:"Pepsi Original 3 L", familyGroup:"Pepsi 3 L"
+  "Benedictino 1.5" -> cleanName:"Agua Benedictino 1.5 L", familyGroup:"Agua Benedictino 1.5 L"
+  "Benedictino 500" -> cleanName:"Agua Benedictino 500 ml", familyGroup:"Agua Benedictino 500 ml"
+  "Cachantun 600" -> cleanName:"Agua Cachantún 600 ml", familyGroup:"Agua Cachantún 600 ml"
   "coca zero 3l" -> cleanName:"Coca-Cola Zero 3 L", familyGroup:"Coca-Cola 3 L"
   "coca normal 3l" -> cleanName:"Coca-Cola Original 3 L", familyGroup:"Coca-Cola 3 L"
   "benedictino s/g 500ml" -> cleanName:"Agua Benedictino Sin Gas 500 ml", familyGroup:"Agua Benedictino 500 ml"
@@ -292,7 +301,9 @@ export async function POST(request: NextRequest) {
     const byIdx = new Map(validated.data.items.map((it) => [it.idx, it]));
     const items = inputItems.map((src) => {
       const hit = byIdx.get(src.idx);
-      const cleanName = hit?.cleanName ?? src.rawName;
+      const cleanName = normalizeLiquidBareSizeInName(
+        hit?.cleanName ?? src.rawName
+      );
       return {
         idx: src.idx,
         cleanName,

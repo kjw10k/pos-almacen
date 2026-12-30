@@ -30,6 +30,133 @@ const SIZE_UNIT_REGEX =
 
 const DIMENSION_REGEX = /\b(\d{1,4})\s*[x×]\s*(\d{1,4})(?:\s*(?:cm|mm))?\b/i;
 
+const LIQUID_OR_BEVERAGE_REGEX =
+  /\b(pepsi|coca|coca-cola|fanta|sprite|bilz|pap|kem|crush|canada\s*dry|nordic|limon\s*soda|7\s*up|7up|seven\s*up|aquarius|gatorade|powerade|red\s*bull|monster|score|mr\s*big|bebida|bebidas|gaseosa|energetica|isotonica|agua|aguas|benedictino|cachantun|vital|puyehue|andes|villavicencio|mineral|purificada|jugo|jugos|nectar|watts|watt'?s|andina|del\s*valle|kapo|ades|frugos|lipton|fuze|te\s*helado|leche|soprole|colun|loncoleche|surlat|cerveza|cristal|escudo|becker|royal|kunstmann|heineken|corona|budweiser|stella|vino|pisco|ron|whisky|vodka|espumante|champagne|sidra|detergente|omo|ariel|drive|rinso|fuzol|popeye|biofrescura|suavizante|soft|downy|comfort|lavaloza|quix|dawn|cloro|clorinda|clorox|poett|lysoform|cif|fabuloso|limpiapiso|limpiavidrios|desinfectante|limpiador|shampoo|champu|acondicionador|balsamo|jabon\s*liquido|alcohol\s*gel|aceite|vinagre|salsa\s*soya|salsa\s*inglesa|endulzante\s*liquido)\b/i;
+
+const NON_LIQUID_SOLID_FORM_REGEX =
+  /\b(polvo|en\s*polvo|barra|en\s*barra|capsula|capsulas|tableta|tabletas|pastilla|pastillas|galleta|galletas|chocolate|chocolates|helado|helados|queso|mantequilla|pan|caramelo|chupete|sobre\s*polvo|sachet)\b/i;
+
+const PACK_PREFIX_BEFORE_NUMBER_REGEX =
+  /(?:\b(?:pack|caja|cj|display|dp|disp|bolsa|bandeja|set|docena|grado|paso|nivel|etapa|talla|tipo|linea|modelo|version|nro|num|art|cod|en|para)\s*|(?:^|[\s\d])[x×]\s*|[#°]\s*)$/i;
+
+const LIQUID_TRAILING_ALLOWED_AFTER_SMALL_INT_REGEX =
+  /^(?:\s+(?:retornable|ret|desechable|des|pet|vidrio|lata|botella|bot|sin\s*gas|con\s*gas|s\/g|c\/g|sg|cg|zero|cero|light|original|normal|clasica|clasico|sin\s*azucar|s\/a|sa|limon|naranja|manzana|durazno|pina|frutilla|uva|pera|mango|berry|menta|lavanda|floral|original|bebe|suave|concentrado|liquido|recarga|doypack|bidon|familiar))*$/i;
+
+const BARE_LARGE_ML_TO_LITERS: Record<number, string> = {
+  1000: "1 L",
+  1250: "1.25 L",
+  1500: "1.5 L",
+  1600: "1.6 L",
+  1750: "1.75 L",
+  2000: "2 L",
+  2250: "2.25 L",
+  2500: "2.5 L",
+  3000: "3 L",
+  4000: "4 L",
+  5000: "5 L",
+};
+
+const VALID_SMALL_LITER_INTEGERS = new Set([1, 2, 3, 4, 5, 6, 10, 20]);
+
+/**
+ * Determina si el nombre corresponde a una bebida o líquido (bebidas, aguas, jugos,
+ * leches, cervezas, detergentes líquidos, lavalozas, cloros, suavizantes, aceites, etc.),
+ * excluyendo explícitamente presentaciones sólidas (polvo, barra, cápsulas, galletas).
+ */
+export function isLiquidOrBeverageName(text: string): boolean {
+  const norm = normalizeFamilyKey(text);
+  if (!norm) return false;
+  if (NON_LIQUID_SOLID_FORM_REGEX.test(norm)) return false;
+  return LIQUID_OR_BEVERAGE_REGEX.test(norm);
+}
+
+/**
+ * Interpreta números decimales o enteros sueltos sin unidad en bebidas/líquidos como Litros (L)
+ * o Mililitros (ml) (ej. "Pepsi 2.0" -> "Pepsi 2 L", "Pepsi 3.0" -> "Pepsi 3 L",
+ * "Benedictino 1.5" -> "Benedictino 1.5 L", "Benedictino 500" -> "Benedictino 500 ml",
+ * "Cachantun 600" -> "Cachantun 600 ml").
+ * También limpia decimales ".0" redundantes en unidades explícitas (ej. "Pepsi 2.0 L" -> "Pepsi 2 L").
+ */
+export function normalizeLiquidBareSizeInName(name: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) return trimmed;
+
+  // Si ya trae unidad explícita (ml/L/g/kg), solo limpiar ".0" redundante en Litros/ml (ej. "2.0 L" -> "2 L")
+  if (SIZE_UNIT_REGEX.test(trimmed)) {
+    return trimmed
+      .replace(/\b(\d+)[.,]0+\s*(l|lt|lts|litros?)\b/gi, "$1 L")
+      .replace(/\b(\d+(?:[.,]\d+)?)\s*(l|lt|lts|litros?)\b/gi, (_m, num: string) => {
+        const parsed = Number.parseFloat(num.replace(",", "."));
+        return Number.isFinite(parsed) ? `${parsed} L` : _m;
+      })
+      .replace(/\b(\d+)\s*(ml|cc)\b/gi, "$1 ml")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  if (!isLiquidOrBeverageName(trimmed)) {
+    return trimmed;
+  }
+
+  // Buscar candidatos numéricos sueltos (de derecha a izquierda, ya que el tamaño suele ir al final)
+  const matches = Array.from(trimmed.matchAll(/\b(\d+(?:[.,]\d+)?)\b/g));
+  if (matches.length === 0) return trimmed;
+
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const m = matches[i];
+    const rawNum = m[1];
+    const startIdx = m.index ?? 0;
+    const endIdx = startIdx + rawNum.length;
+    const before = trimmed.slice(0, startIdx);
+    const after = trimmed.slice(endIdx);
+
+    // Ignorar porcentajes, dimensiones NxM (ej. 6x500 o 50x70), códigos pegados o "7 Up"
+    if (/^\s*[%°x×]/i.test(after)) continue;
+    if (/(?:^|[\s\d])[x×]\s*$/i.test(before)) continue;
+    if (/^\s*up\b/i.test(after) && rawNum === "7") continue;
+    if (/^\s*(?:un|u|und|unidades?|huevos?|rollos?|bolsas?|sobres?|paquetes?|hojas?|capsulas?|tabletas?)\b/i.test(after)) {
+      continue;
+    }
+    if (PACK_PREFIX_BEFORE_NUMBER_REGEX.test(before)) continue;
+
+    const hasDecimal = /[.,]/.test(rawNum);
+    const parsed = Number.parseFloat(rawNum.replace(",", "."));
+    if (!Number.isFinite(parsed) || parsed <= 0) continue;
+
+    let replacement: string | null = null;
+
+    if (hasDecimal) {
+      // Decimales típicos de litros: 0.5 -> 500 ml; 1.0..25 -> X L (ej. 2.0 -> "2 L", 1.5 -> "1.5 L")
+      if (parsed >= 0.2 && parsed < 1) {
+        const ml = Math.round(parsed * 1000);
+        replacement = `${ml} ml`;
+      } else if (parsed >= 1 && parsed <= 25) {
+        replacement = `${parsed} L`;
+      }
+    } else {
+      const intVal = Math.round(parsed);
+      if (BARE_LARGE_ML_TO_LITERS[intVal]) {
+        replacement = BARE_LARGE_ML_TO_LITERS[intVal];
+      } else if (intVal >= 100 && intVal <= 999) {
+        // Enteros de 3 cifras en bebidas/líquidos (ej. 500, 600, 350, 355, 473, 750, 900 -> ml)
+        replacement = `${intVal} ml`;
+      } else if (
+        VALID_SMALL_LITER_INTEGERS.has(intVal) &&
+        LIQUID_TRAILING_ALLOWED_AFTER_SMALL_INT_REGEX.test(after)
+      ) {
+        // Enteros pequeños al final o seguidos solo por variante/envase (ej. "Pepsi 2", "Pepsi 3 Retornable")
+        replacement = `${intVal} L`;
+      }
+    }
+
+    if (replacement) {
+      return `${before}${replacement}${after}`.replace(/\s+/g, " ").trim();
+    }
+  }
+
+  return trimmed;
+}
+
 const UNIT_COUNT_REGEX =
   /\b(?:(?:bandeja|pack|caja|display|bolsa|paquete|set|blister|sobre|x)\s*(\d{1,4})\b|(\d{1,4})\s*(?:un|u|und|unidades?|huevos?|rollos?|bolsas?|sobres?|paquetes?|hojas?|servilletas?|toallas?|panales?|pañales?|tabletas?|capsulas?)\b)/i;
 
@@ -74,7 +201,8 @@ export function extractExactSizeAndUnit(text: string): {
   display: string;
   key: string;
 } | null {
-  const match = text.match(SIZE_UNIT_REGEX);
+  const normalizedSource = normalizeLiquidBareSizeInName(text);
+  const match = normalizedSource.match(SIZE_UNIT_REGEX);
   if (!match) return null;
 
   const rawNum = match[1].replace(",", ".");
@@ -236,10 +364,11 @@ export function enforceStrictFamilyGroup(
     return null;
   }
 
-  let adjusted = rawFamily;
+  const normalizedCleanName = normalizeLiquidBareSizeInName(cleanName);
+  let adjusted = normalizeLiquidBareSizeInName(rawFamily);
 
   // 1. Medidas dimensionales exactas (ej. Bolsa 50x70 ≠ Bolsa 80x120)
-  const nameDim = extractDimensionSignature(cleanName);
+  const nameDim = extractDimensionSignature(normalizedCleanName);
   const famDim = extractDimensionSignature(adjusted);
   if (nameDim) {
     if (!famDim) {
@@ -252,8 +381,8 @@ export function enforceStrictFamilyGroup(
     }
   }
 
-  // 2. Tamaño y unidad exactos (ej. 300 g ≠ 780 ml)
-  const nameSize = extractExactSizeAndUnit(cleanName);
+  // 2. Tamaño y unidad exactos (ej. 300 g ≠ 780 ml; Pepsi 2 L ≠ Pepsi 3 L)
+  const nameSize = extractExactSizeAndUnit(normalizedCleanName);
   const famSize = extractExactSizeAndUnit(adjusted);
   if (nameSize) {
     if (!famSize) {
@@ -267,14 +396,14 @@ export function enforceStrictFamilyGroup(
   }
 
   // 3. Cantidad de unidades en bandejas/packs (ej. Bandeja 16 Huevos ≠ Bandeja 30 Huevos)
-  const nameCount = extractUnitCountSignature(cleanName);
+  const nameCount = extractUnitCountSignature(normalizedCleanName);
   const famCount = extractUnitCountSignature(adjusted);
   if (nameCount && (!famCount || famCount.key !== nameCount.key)) {
     adjusted = `${adjusted} ${nameCount.display}`.trim();
   }
 
   // 4. Material o tipo funcional (ej. Encendedor Recargable ≠ Encendedor Metálico)
-  const nameMaterials = extractMaterialTypeSignature(cleanName);
+  const nameMaterials = extractMaterialTypeSignature(normalizedCleanName);
   const famMaterials = extractMaterialTypeSignature(adjusted);
   const missingMaterials = nameMaterials.filter(
     (m) => !famMaterials.includes(m)
