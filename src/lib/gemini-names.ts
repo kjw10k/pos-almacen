@@ -1,12 +1,31 @@
 import { GoogleGenAI } from "@google/genai";
 import { z } from "zod";
 
-export const GEMINI_NAMES_MODEL = "gemini-4-hydrogen" as const;
-const MODEL_CANDIDATES = [
-  "gemini-4-hydrogen",
-  "gemini-helium",
-  "gemini-3.5-flash-lite",
-] as const;
+// Según skill gemini-api-dev: gemini-helium es el modelo principal rápido actual
+// (reemplaza a los modelos legados gemini-2.5-* y al anterior gemini-4-hydrogen).
+export const GEMINI_NAMES_MODEL = "gemini-helium" as const;
+
+interface StandardizeAttempt {
+  model:
+    | "gemini-helium"
+    | "gemini-3.5-flash-lite"
+    | "gemini-3.1-flash-lite"
+    | "gemini-4-hydrogen";
+  thinkingLevel: "minimal" | null;
+  delayBeforeMs: number;
+  maxMs: number;
+}
+
+// 1 intento inicial + 3 reintentos automáticos con pausas cortas (1.5s, 3s)
+// y fallback automático a modelos ligeros cuando el modelo principal sigue saturado en el 2° intento.
+const STANDARDIZE_RETRY_PLAN: readonly StandardizeAttempt[] = [
+  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 0, maxMs: 18_000 },
+  { model: "gemini-helium", thinkingLevel: "minimal", delayBeforeMs: 1_500, maxMs: 18_000 },
+  { model: "gemini-3.5-flash-lite", thinkingLevel: null, delayBeforeMs: 3_000, maxMs: 18_000 },
+  { model: "gemini-3.1-flash-lite", thinkingLevel: null, delayBeforeMs: 1_500, maxMs: 18_000 },
+];
+
+const TOTAL_STANDARDIZE_BUDGET_MS = 55_000;
 
 export interface NameStandardizeInputItem {
   id: string;
@@ -20,12 +39,32 @@ export interface NameStandardizeResultItem {
   familyGroup: string | null;
 }
 
-function isTransientUnavailableError(err: unknown): boolean {
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getHttpStatusCode(err: unknown): number | null {
+  if (!err || typeof err !== "object") return null;
+  const candidate = err as { status?: unknown; statusCode?: unknown };
+  if (typeof candidate.status === "number") return candidate.status;
+  if (typeof candidate.statusCode === "number") return candidate.statusCode;
+  return null;
+}
+
+function isRetryableGeminiError(err: unknown): boolean {
+  const status = getHttpStatusCode(err);
+  if (status === 503 || status === 429 || status === 504 || status === 500) {
+    return true;
+  }
   const msg =
     err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return (
     msg.includes("503") ||
+    msg.includes("429") ||
     msg.includes("service_unavailable") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
     msg.includes("high demand") ||
     msg.includes("overloaded") ||
     msg.includes("unavailable") ||
@@ -33,6 +72,14 @@ function isTransientUnavailableError(err: unknown): boolean {
     msg.includes("timed out") ||
     msg.includes("aborted")
   );
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const status = getHttpStatusCode(err);
+  if (status === 404) return true;
+  const msg =
+    err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return msg.includes("404") || msg.includes("not_found") || msg.includes("not found");
 }
 
 const standardizedNamesJsonSchema = {
@@ -145,11 +192,6 @@ export async function standardizeProductNamesWithGemini(
     return { results: [], modelUsed: GEMINI_NAMES_MODEL };
   }
 
-  const client = new GoogleGenAI({
-    apiKey,
-    httpOptions: { timeout: 25_000 },
-  });
-
   const payloadLines = items.map((item) => ({
     id: item.id,
     name: item.rawName,
@@ -157,19 +199,43 @@ export async function standardizeProductNamesWithGemini(
 
   const userPrompt = `Estandariza standardized_name y asigna family_group (Marca + Tamaño, SIN variante) para estos ${items.length} productos chilenos:\n${JSON.stringify(payloadLines)}`;
 
+  const deadline = Date.now() + TOTAL_STANDARDIZE_BUDGET_MS;
   let modelUsed: string = GEMINI_NAMES_MODEL;
-  let interaction: Awaited<ReturnType<typeof client.interactions.create>> | null =
-    null;
+  let interaction: Awaited<
+    ReturnType<GoogleGenAI["interactions"]["create"]>
+  > | null = null;
   let lastError: unknown = null;
+  let skipNextDelay = false;
 
-  for (const candidateModel of MODEL_CANDIDATES) {
+  for (let i = 0; i < STANDARDIZE_RETRY_PLAN.length; i += 1) {
+    const attempt = STANDARDIZE_RETRY_PLAN[i];
+
+    if (attempt.delayBeforeMs > 0 && !skipNextDelay) {
+      const remainingBeforeWait = deadline - Date.now();
+      if (remainingBeforeWait <= attempt.delayBeforeMs + 1_500) break;
+      await sleep(attempt.delayBeforeMs);
+    }
+    skipNextDelay = false;
+
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 1_500) break;
+
+    const perAttemptTimeoutMs = Math.min(attempt.maxMs, remainingMs);
+    const client = new GoogleGenAI({
+      apiKey,
+      httpOptions: { timeout: perAttemptTimeoutMs },
+    });
+
     try {
-      modelUsed = candidateModel;
+      modelUsed = attempt.model;
       interaction = await client.interactions.create(
         {
-          model: candidateModel,
+          model: attempt.model,
           system_instruction: SYSTEM_PROMPT_STANDARDIZE_NAMES,
           store: false,
+          ...(attempt.thinkingLevel
+            ? { generation_config: { thinking_level: attempt.thinkingLevel } }
+            : {}),
           input: userPrompt,
           response_format: {
             type: "text",
@@ -182,16 +248,28 @@ export async function standardizeProductNamesWithGemini(
       break;
     } catch (err) {
       lastError = err;
-      if (!isTransientUnavailableError(err)) {
+      const detail = err instanceof Error ? err.message : String(err);
+      console.warn(
+        `[standardizeProductNamesWithGemini] Intento ${i + 1}/${STANDARDIZE_RETRY_PLAN.length} falló con ${attempt.model}:`,
+        detail
+      );
+
+      if (isModelNotFoundError(err)) {
+        // Modelo no disponible para esta cuenta: pasar de inmediato al siguiente modelo
+        skipNextDelay = true;
+        continue;
+      }
+
+      if (!isRetryableGeminiError(err)) {
         throw err;
       }
     }
   }
 
   if (!interaction) {
-    if (isTransientUnavailableError(lastError)) {
+    if (isRetryableGeminiError(lastError)) {
       throw new Error(
-        "Los servidores de Gemini están con alta demanda temporal (503). Espera unos segundos e intenta nuevamente."
+        "Los servidores de Gemini están con alta demanda temporal (503/429) tras varios reintentos y modelos de respaldo. Intenta nuevamente en unos segundos."
       );
     }
     throw lastError instanceof Error

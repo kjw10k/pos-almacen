@@ -1,8 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { getActiveStore, StoreAuthError } from "@/db/store";
 import { standardizeProductNamesWithGemini } from "@/lib/gemini-names";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const requestSchema = z.object({
   items: z
@@ -40,19 +42,26 @@ export async function POST(request: NextRequest) {
   }
 
   try {
+    await getActiveStore();
     const result = await standardizeProductNamesWithGemini(parsed.data.items);
     return NextResponse.json(result, {
       status: 200,
       headers: { "Cache-Control": "no-store" },
     });
   } catch (err) {
+    if (err instanceof StoreAuthError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     console.error("[POST /api/products/standardize-names] Error:", err);
     return NextResponse.json(
       {
         error:
           err instanceof Error
             ? err.message
-            : "No fue posible estandarizar los nombres con Gemini 4 Hydrogen.",
+            : "No fue posible estandarizar los nombres con Gemini.",
       },
       { status: 500 }
     );
