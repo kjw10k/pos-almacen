@@ -31,6 +31,12 @@ import {
 import type { PreparedImportMatchResult } from "@/app/api/products/prepare-import/route";
 import { breakdownGrossCLP, formatCLP } from "@/lib/currency";
 import {
+  buildEleventaDedupKey,
+  cleanAndDeduplicateEleventaRows,
+  classifyEleventaProduct,
+  type RawEleventaRow,
+} from "@/lib/eleventa-import-rules";
+import {
   detectFamilyPriceMismatches,
   normalizeFamilyKey,
 } from "@/lib/family-pricing";
@@ -70,6 +76,9 @@ interface ParsedImportRow {
   costNet: number;
   salePriceGross: number;
   stock: number;
+  unlimitedStock: boolean;
+  isBulk: boolean;
+  mergedFromNames: string[];
   action: "update_existing" | "create_new";
   matchReason: "barcode" | "name_similarity" | "none";
   matchConfidence: number;
@@ -224,6 +233,15 @@ export function ImportCatalogModal({
 
   // Revisión
   const [rows, setRows] = useState<ParsedImportRow[]>([]);
+  const [cleanupStats, setCleanupStats] = useState<{
+    discardedJunkCount: number;
+    discardedJunkSamples: string[];
+    mergedDuplicatesCount: number;
+  }>({
+    discardedJunkCount: 0,
+    discardedJunkSamples: [],
+    mergedDuplicatesCount: 0,
+  });
   const [duplicatePolicy, setDuplicatePolicy] =
     useState<DuplicatePolicy>("update_add_stock");
   const [familyManualPrices, setFamilyManualPrices] = useState<
@@ -259,6 +277,11 @@ export function ImportCatalogModal({
     setCostsIncludeIva(false);
     setAnalysisProgress({ done: 0, total: 0, modelUsed: "gemini-4-hydrogen" });
     setRows([]);
+    setCleanupStats({
+      discardedJunkCount: 0,
+      discardedJunkSamples: [],
+      mergedDuplicatesCount: 0,
+    });
     setDuplicatePolicy("update_add_stock");
     setFamilyManualPrices({});
     setLevelingCatalogFamily(null);
@@ -346,14 +369,7 @@ export function ImportCatalogModal({
       return;
     }
 
-    const baseRows: Array<{
-      rowId: string;
-      barcode: string;
-      originalName: string;
-      costNet: number;
-      salePriceGross: number;
-      stock: number;
-    }> = [];
+    const rawBaseRows: RawEleventaRow[] = [];
 
     for (let i = 0; i < rawRecords.length; i++) {
       const rec = rawRecords[i];
@@ -376,7 +392,7 @@ export function ImportCatalogModal({
         ? parseSpreadsheetInteger(rec[mapping.stock])
         : 0;
 
-      baseRows.push({
+      rawBaseRows.push({
         rowId: `imp-${i}-${crypto.randomUUID().slice(0, 6)}`,
         barcode: rawBarcode,
         originalName: rawName.slice(0, 160),
@@ -386,8 +402,17 @@ export function ImportCatalogModal({
       });
     }
 
+    // Limpieza automática eleventa: descarta basura (150250, 150280, TRASLADO),
+    // unifica duplicados dejando el precio mayor y clasifica perecibles por kilo / unidad.
+    const cleanup = cleanAndDeduplicateEleventaRows(rawBaseRows);
+    const baseRows = cleanup.cleanedRows;
+
     if (baseRows.length === 0) {
-      setError("No se encontraron productos con nombre válido en las filas.");
+      setError(
+        cleanup.discardedJunkCount > 0
+          ? `Se descartaron ${cleanup.discardedJunkCount} filas basura (ej. TRASLADO / 150250 / 150280) y no quedaron productos válidos.`
+          : "No se encontraron productos con nombre válido en las filas."
+      );
       return;
     }
 
@@ -443,13 +468,22 @@ export function ImportCatalogModal({
         });
       }
 
-      // Deduplicar posibles cruces repetidos entre distintos lotes hacia el mismo producto de Neon
+      // Deduplicar posibles cruces repetidos entre lotes + segunda pasada por nombre estandarizado
       const globalClaimedIds = new Set<number>();
+      let postAiMergedCount = 0;
+      const mergedByCanonical = new Map<string, ParsedImportRow>();
+      const orderedFinalKeys: string[] = [];
 
-      const preparedRows: ParsedImportRow[] = baseRows.map((base) => {
+      for (const base of baseRows) {
         const prepared = preparedByRowId.get(base.rowId);
         const finalName = prepared?.standardizedName ?? base.originalName;
         const familyGroup = prepared?.familyGroup ?? "";
+        const postClass = base.classification.unlimitedStock
+          ? base.classification
+          : classifyEleventaProduct(finalName);
+        const unlimitedStock =
+          prepared?.unlimitedStock ?? postClass.unlimitedStock;
+        const isBulk = prepared?.isBulk ?? postClass.isBulk;
 
         let matchedProduct = prepared?.matchedProduct ?? null;
         let action: "update_existing" | "create_new" =
@@ -466,7 +500,7 @@ export function ImportCatalogModal({
           }
         }
 
-        return {
+        const candidateRow: ParsedImportRow = {
           rowId: base.rowId,
           included: true,
           barcode: base.barcode || matchedProduct?.barcode || "",
@@ -476,14 +510,59 @@ export function ImportCatalogModal({
           aiChanged: finalName.trim() !== base.originalName.trim(),
           costNet: base.costNet,
           salePriceGross: base.salePriceGross,
-          stock: base.stock,
+          stock: unlimitedStock ? 0 : base.stock,
+          unlimitedStock,
+          isBulk,
+          mergedFromNames: base.mergedFromNames,
           action,
           matchReason,
           matchConfidence: prepared?.matchConfidence ?? 0,
           matchedProduct,
         };
-      });
 
+        const postKey = buildEleventaDedupKey(finalName, candidateRow.barcode, {
+          unlimitedStock,
+          isBulk,
+          categoryLabel: unlimitedStock
+            ? isBulk
+              ? "granel_kilo"
+              : "perecible_unidad"
+            : "regular",
+        });
+
+        const existing = mergedByCanonical.get(postKey);
+        if (!existing) {
+          mergedByCanonical.set(postKey, candidateRow);
+          orderedFinalKeys.push(postKey);
+        } else {
+          postAiMergedCount += 1;
+          const keepHigherPrice = Math.max(
+            existing.salePriceGross,
+            candidateRow.salePriceGross
+          );
+          mergedByCanonical.set(postKey, {
+            ...existing,
+            salePriceGross: keepHigherPrice,
+            costNet: Math.max(existing.costNet, candidateRow.costNet),
+            stock: existing.unlimitedStock
+              ? 0
+              : Math.max(existing.stock, candidateRow.stock),
+            mergedFromNames: [
+              ...existing.mergedFromNames,
+              `${candidateRow.originalName} (${formatCLP(candidateRow.salePriceGross)})`,
+              ...candidateRow.mergedFromNames,
+            ],
+          });
+        }
+      }
+
+      const preparedRows = orderedFinalKeys.map((k) => mergedByCanonical.get(k)!);
+
+      setCleanupStats({
+        discardedJunkCount: cleanup.discardedJunkCount,
+        discardedJunkSamples: cleanup.discardedJunkSamples,
+        mergedDuplicatesCount: cleanup.mergedDuplicatesCount + postAiMergedCount,
+      });
       setRows(preparedRows);
       setLeveledNotice(null);
       setStep("review");
@@ -649,8 +728,10 @@ export function ImportCatalogModal({
           familyGroup: r.familyGroup.trim() || null,
           costNet: r.costNet,
           salePriceGross: r.salePriceGross,
-          stock: r.stock,
-          minStock: 5,
+          stock: r.unlimitedStock ? 0 : r.stock,
+          minStock: r.unlimitedStock ? 0 : 5,
+          unlimitedStock: r.unlimitedStock,
+          isBulk: r.isBulk,
           pricingMode: "margin",
           targetMarginPercent: 30,
         })),
@@ -674,7 +755,13 @@ export function ImportCatalogModal({
     const included = rows.filter((r) => r.included);
     const updates = included.filter((r) => r.action === "update_existing").length;
     const creates = included.length - updates;
-    return { total: included.length, updates, creates };
+    const unlimitedBulk = included.filter(
+      (r) => r.unlimitedStock && r.isBulk
+    ).length;
+    const unlimitedUnit = included.filter(
+      (r) => r.unlimitedStock && !r.isBulk
+    ).length;
+    return { total: included.length, updates, creates, unlimitedBulk, unlimitedUnit };
   }, [rows]);
 
   if (!open) return null;
@@ -986,6 +1073,28 @@ export function ImportCatalogModal({
                   <span className="inline-flex items-center gap-1 rounded-full bg-sky-100 px-3 py-1 font-bold text-sky-900">
                     ✨ {summaryCounts.creates} productos nuevos
                   </span>
+                  {(summaryCounts.unlimitedBulk > 0 ||
+                    summaryCounts.unlimitedUnit > 0) && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-3 py-1 font-bold text-blue-900">
+                      ∞ {summaryCounts.unlimitedBulk + summaryCounts.unlimitedUnit}{" "}
+                      perecibles ({summaryCounts.unlimitedBulk} por kg ·{" "}
+                      {summaryCounts.unlimitedUnit} por un.)
+                    </span>
+                  )}
+                  {cleanupStats.discardedJunkCount > 0 && (
+                    <span
+                      title={cleanupStats.discardedJunkSamples.join(", ")}
+                      className="inline-flex items-center gap-1 rounded-full bg-slate-200 px-3 py-1 font-bold text-slate-800"
+                    >
+                      🗑️ {cleanupStats.discardedJunkCount} basura descartadas
+                    </span>
+                  )}
+                  {cleanupStats.mergedDuplicatesCount > 0 && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-3 py-1 font-bold text-amber-950">
+                      🔁 {cleanupStats.mergedDuplicatesCount} duplicados unificados
+                      (precio mayor)
+                    </span>
+                  )}
                 </div>
 
                 {summaryCounts.updates > 0 && (
@@ -1204,6 +1313,7 @@ export function ImportCatalogModal({
                     </th>
                     <th className="px-3 py-2.5">Acción / Cruce Neon</th>
                     <th className="px-3 py-2.5">Nombre Estandarizado (IA)</th>
+                    <th className="px-3 py-2.5">Modo / Perecible</th>
                     <th className="px-3 py-2.5">Familia (family_group)</th>
                     <th className="px-3 py-2.5 text-right">Costo Neto</th>
                     <th className="px-3 py-2.5 text-right">Venta c/IVA</th>
@@ -1326,6 +1436,59 @@ export function ImportCatalogModal({
                             CSV original: &ldquo;{row.originalName}&rdquo;
                           </div>
                         )}
+                        {row.mergedFromNames.length > 0 && (
+                          <div className="mt-0.5 text-[10px] font-bold text-amber-800">
+                            🔁 Unificado con: {row.mergedFromNames.join(" · ")}
+                          </div>
+                        )}
+                      </td>
+
+                      <td className="min-w-[165px] px-3 py-2.5">
+                        <div className="flex flex-col gap-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRows((prev) =>
+                                prev.map((r) =>
+                                  r.rowId === row.rowId
+                                    ? {
+                                        ...r,
+                                        unlimitedStock: !r.unlimitedStock,
+                                        stock: !r.unlimitedStock ? 0 : r.stock,
+                                      }
+                                    : r
+                                )
+                              )
+                            }
+                            className={`inline-flex w-fit cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-black transition-colors ${
+                              row.unlimitedStock
+                                ? "bg-blue-100 text-blue-900 hover:bg-blue-200"
+                                : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                            }`}
+                          >
+                            {row.unlimitedStock ? "∞ Ilimitado" : "Stock normal"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRows((prev) =>
+                                prev.map((r) =>
+                                  r.rowId === row.rowId
+                                    ? { ...r, isBulk: !r.isBulk }
+                                    : r
+                                )
+                              )
+                            }
+                            className={`inline-flex w-fit cursor-pointer items-center gap-1 rounded-full px-2.5 py-0.5 text-[10px] font-extrabold transition-colors ${
+                              row.isBulk
+                                ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                                : "bg-slate-100 text-slate-500 hover:bg-slate-200"
+                            }`}
+                          >
+                            {row.isBulk ? "⚖️ Por Kilo (kg)" : "1u Unidad entera"}
+                          </button>
+                        </div>
                       </td>
 
                       <td className="min-w-[175px] px-3 py-2.5">
@@ -1373,10 +1536,16 @@ export function ImportCatalogModal({
                       </td>
 
                       <td className="px-3 py-2.5 text-right font-bold tabular-nums">
-                        {row.action === "update_existing" &&
-                        duplicatePolicy === "update_add_stock"
-                          ? `+${row.stock}`
-                          : row.stock}
+                        {row.unlimitedStock ? (
+                          <span className="inline-flex rounded-full bg-blue-100 px-2 py-0.5 text-[11px] font-black text-blue-900">
+                            ∞ Ilimitado
+                          </span>
+                        ) : row.action === "update_existing" &&
+                          duplicatePolicy === "update_add_stock" ? (
+                          `+${row.stock}`
+                        ) : (
+                          row.stock
+                        )}
                       </td>
 
                       <td className="px-2 py-2.5 text-center">

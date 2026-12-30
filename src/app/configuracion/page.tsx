@@ -70,6 +70,7 @@ export default function ConfiguracionPage() {
   const [logoOptimizationNotice, setLogoOptimizationNotice] = useState<
     string | null
   >(null);
+  const [logoError, setLogoError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{
     type: "success" | "error";
@@ -141,6 +142,7 @@ export default function ConfiguracionPage() {
     e.target.value = "";
     if (!file) return;
     setMessage(null);
+    setLogoError(null);
     setLogoOptimizationNotice(null);
     setProcessingLogo(true);
     try {
@@ -151,12 +153,14 @@ export default function ConfiguracionPage() {
         `Logo optimizado automáticamente (${processed.sizeKB} KB • ${processed.width}×${processed.height}px)`
       );
     } catch (err) {
+      const friendlyError =
+        err instanceof Error
+          ? err.message
+          : "No se pudo procesar el archivo. Asegúrate de elegir una imagen PNG, JPG o WEBP válida.";
+      setLogoError(friendlyError);
       setMessage({
         type: "error",
-        text:
-          err instanceof Error
-            ? err.message
-            : "No se pudo procesar la imagen del logo.",
+        text: friendlyError,
       });
     } finally {
       setProcessingLogo(false);
@@ -479,6 +483,7 @@ export default function ConfiguracionPage() {
                     userEditedRef.current = true;
                     setLogoUrl(null);
                     setLogoOptimizationNotice(null);
+                    setLogoError(null);
                   }}
                   className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-red-200 bg-white px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-50"
                 >
@@ -492,6 +497,16 @@ export default function ConfiguracionPage() {
               <div className="flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-900">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                 <span>{logoOptimizationNotice}</span>
+              </div>
+            )}
+
+            {logoError && (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-lg border border-red-300 bg-red-50 px-3 py-2.5 text-xs font-bold text-red-800"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" />
+                <span>{logoError}</span>
               </div>
             )}
 

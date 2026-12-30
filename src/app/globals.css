@@ -1,5 +1,32 @@
 @import "tailwindcss";
 
+/*
+ * Sistema de color POS Almacén Chile (contraste WCAG AA verificado)
+ *
+ *  canvas  #F8FAFC  fondo de página            | texto ink sobre canvas  = 17.1:1
+ *  ink     #0F172A  texto principal / paneles  | blanco sobre ink        = 17.9:1
+ *  pizarra #1E293B  estructura (barra POS)     | blanco sobre pizarra    = 14.6:1
+ *  deep    #1E3A8A  panel de marca (índigo)    | blanco sobre deep       = 10.4:1
+ *  royal   #1D4ED8  acciones de estructura     | blanco sobre royal      =  6.7:1
+ *  ai      #2563EB  insignias de IA            | blanco sobre ai         =  5.2:1
+ *  cta     #059669  cobro / ingreso (BOTONES GRANDES, texto >= 20px bold)
+ *                   blanco sobre cta = 3.8:1 -> válido solo como texto grande (WCAG 1.4.3).
+ *  emerald-600 (remapeado) #047857  botones/etiquetas de tamaño normal: blanco = 5.5:1
+ */
+@theme {
+  --color-canvas: #f8fafc;
+  --color-ink: #0f172a;
+  --color-pizarra: #1e293b;
+  --color-deep: #1e3a8a;
+  --color-royal: #1d4ed8;
+  --color-ai: #2563eb;
+  --color-cta: #059669;
+
+  /* Esmeralda AA-safe: todo `bg-emerald-600 text-white` existente pasa a 5.5:1 */
+  --color-emerald-600: #047857;
+  --color-emerald-700: #065f46;
+}
+
 :root {
   --background: #f8fafc;
   --foreground: #0f172a;
@@ -9,6 +36,10 @@
   box-sizing: border-box;
 }
 
+html {
+  scroll-behavior: smooth;
+}
+
 html,
 body {
   height: 100%;
@@ -16,8 +47,8 @@ body {
   padding: 0;
   background-color: var(--background);
   color: var(--foreground);
-  /* Fuentes del sistema: carga instantánea, sin descargas (ideal offline) */
   font-family:
+    var(--font-jakarta),
     "Inter",
     system-ui,
     -apple-system,
@@ -28,9 +59,15 @@ body {
     Arial,
     sans-serif;
   font-size: 16px;
-  line-height: 1.45;
+  line-height: 1.5;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
+}
+
+h1,
+h2,
+h3 {
+  text-wrap: balance;
 }
 
 /* Ergonomía táctil: sin zoom por doble toque ni destello gris al tocar */
@@ -48,20 +85,46 @@ button {
   user-select: none;
 }
 
-/* Anillo de foco claro para teclado / lector de barras (accesibilidad y contraste) */
+/* Anillo de foco visible para teclado y lector de barras */
 :focus-visible {
-  outline: 3px solid #059669;
+  outline: 3px solid #1d4ed8;
   outline-offset: 2px;
 }
 
+/* Los campos de texto reemplazan el contorno por borde + halo (ver clases focus:ring) */
 input:focus-visible,
 textarea:focus-visible,
 select:focus-visible {
   outline: none;
 }
 
-/* Respeta usuarios/equipos que piden menos movimiento (rendimiento y accesibilidad) */
+/* Salto al contenido principal (teclado / lector de pantalla) */
+.skip-link {
+  position: absolute;
+  left: 1rem;
+  top: -4rem;
+  z-index: 100;
+  border-radius: 0.75rem;
+  background: #0f172a;
+  color: #ffffff;
+  padding: 0.75rem 1rem;
+  font-weight: 700;
+}
+
+.skip-link:focus {
+  top: 1rem;
+}
+
+[id] {
+  scroll-margin-top: 5rem;
+}
+
+/* Respeta usuarios/equipos que piden menos movimiento */
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
   *,
   *::before,
   *::after {

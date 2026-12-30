@@ -1,6 +1,13 @@
 import type { Metadata, Viewport } from "next";
+import { Plus_Jakarta_Sans } from "next/font/google";
 import { SyncStatusBar } from "@/components/sync-status-bar";
 import "./globals.css";
+
+const jakarta = Plus_Jakarta_Sans({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-jakarta",
+});
 
 const storeName = process.env.NEXT_PUBLIC_STORE_NAME?.trim() || "Mi Almacén";
 
@@ -17,7 +24,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: "#0f172a",
+  themeColor: "#1e293b",
   width: "device-width",
   initialScale: 1,
 };
@@ -28,10 +35,15 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="es-CL">
-      <body className="flex min-h-screen flex-col bg-slate-100 text-slate-900">
+    <html lang="es-CL" className={jakarta.variable}>
+      <body className="flex min-h-screen flex-col bg-canvas text-ink">
+        <a href="#contenido" className="skip-link">
+          Saltar al contenido
+        </a>
         <SyncStatusBar />
-        <main className="flex-1">{children}</main>
+        <main id="contenido" className="flex-1">
+          {children}
+        </main>
       </body>
     </html>
   );

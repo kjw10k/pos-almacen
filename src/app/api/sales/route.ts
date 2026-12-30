@@ -131,10 +131,16 @@ export async function GET(request: NextRequest) {
             .where(inArray(saleItems.saleId, saleIds))
         : [];
 
-    const itemsBySaleId = new Map<number, typeof itemsRows>();
+    const itemsBySaleId = new Map<
+      number,
+      Array<Omit<(typeof itemsRows)[number], "quantity"> & { quantity: number }>
+    >();
     for (const item of itemsRows) {
       const list = itemsBySaleId.get(item.saleId) ?? [];
-      list.push(item);
+      list.push({
+        ...item,
+        quantity: Number(item.quantity),
+      });
       itemsBySaleId.set(item.saleId, list);
     }
 

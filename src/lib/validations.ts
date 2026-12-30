@@ -71,12 +71,28 @@ export const syncSaleItemSchema = z
     barcodeSnapshot: optionalSanitizedText(80),
     unitCostNetSnapshot: z.number().int().min(0),
     unitPriceGross: z.number().int().positive("Precio unitario debe ser positivo"),
-    quantity: z.number().int().positive(),
+    quantity: z
+      .number()
+      .positive("La cantidad debe ser mayor a 0")
+      .max(100000, "Cantidad fuera de rango")
+      .transform((v) => Math.round(v * 1000) / 1000),
     lineTotalGross: z.number().int().positive(),
   })
-  .refine((item) => item.lineTotalGross === item.unitPriceGross * item.quantity, {
-    message: "lineTotalGross debe ser igual a unitPriceGross * quantity",
-  });
+  .refine(
+    (item) => {
+      const expected = Math.round(item.unitPriceGross * item.quantity);
+      if (Number.isInteger(item.quantity)) {
+        return item.lineTotalGross === expected;
+      }
+      // Para ventas por peso decimal (kg) o por monto en pesos (ej. "$1.000 de pan" -> 0.455 kg),
+      // tolera el pequeño redondeo de 0.001 kg al multiplicar por el precio por kilo.
+      const tolerance = Math.max(10, Math.ceil(item.unitPriceGross * 0.002));
+      return Math.abs(item.lineTotalGross - expected) <= tolerance;
+    },
+    {
+      message: "lineTotalGross no coincide con unitPriceGross * quantity",
+    }
+  );
 
 export const syncSalePayloadSchema = z
   .object({
@@ -256,6 +272,8 @@ export const createProductSchema = z.object({
     .number()
     .int("Stock mínimo inválido")
     .min(0, "Stock mínimo inválido"),
+  unlimitedStock: z.boolean().default(false),
+  isBulk: z.boolean().default(false),
 });
 
 export type CreateProductInput = z.infer<typeof createProductSchema>;
@@ -281,6 +299,8 @@ export const updateProductSchema = z.object({
     .number()
     .int("Stock mínimo inválido")
     .min(0, "Stock mínimo inválido"),
+  unlimitedStock: z.boolean().default(false),
+  isBulk: z.boolean().default(false),
   isActive: z.boolean().optional(),
 });
 
@@ -414,6 +434,8 @@ export const importCatalogProductRowSchema = z.object({
   salePriceGross: z.number().int().min(1, "El precio de venta debe ser mayor o igual a $1 CLP"),
   stock: z.number().int().min(0),
   minStock: z.number().int().min(0).default(5),
+  unlimitedStock: z.boolean().default(false),
+  isBulk: z.boolean().default(false),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z.number().int().min(0).max(500).default(30),
 });
@@ -476,6 +498,8 @@ export const syncInventoryMutationSchema = z.discriminatedUnion("mutationType", 
       pricingMode: pricingModeSchema.default("margin"),
       targetMarginPercent: z.number().int().min(0).max(500).default(30),
       minStock: z.number().int().min(0),
+      unlimitedStock: z.boolean().optional().default(false),
+      isBulk: z.boolean().optional().default(false),
       isActive: z.boolean().optional(),
     }),
   }),
@@ -518,4 +542,24 @@ export const clearStoreInventorySchema = z.object({
 
 export type ClearStoreInventoryInput = z.infer<
   typeof clearStoreInventorySchema
+>;
+
+export const bulkUpdateQuickPricesSchema = z.object({
+  updates: z
+    .array(
+      z.object({
+        id: z.number().int().positive(),
+        salePriceGross: z
+          .number()
+          .int("El precio debe ser un entero CLP")
+          .min(1, "Precio mínimo: $1"),
+        isBulk: z.boolean().optional(),
+      })
+    )
+    .min(1, "Modifica al menos 1 precio para guardar.")
+    .max(500, "Máximo 500 productos por actualización rápida."),
+});
+
+export type BulkUpdateQuickPricesInput = z.infer<
+  typeof bulkUpdateQuickPricesSchema
 >;

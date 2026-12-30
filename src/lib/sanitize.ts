@@ -185,9 +185,100 @@ export function formatChileanRut(rawInput: string): string {
 const SAFE_LOGO_DATA_URL_REGEX =
   /^data:image\/(png|jpeg|webp);base64,([A-Za-z0-9+/]+={0,2})$/;
 
+const BASE64_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/**
+ * Decodifica hasta `maxBytes` iniciales de una cadena base64 estándar sin depender
+ * de `Buffer` ni `atob` (compatible con Server Actions, Edge y navegador).
+ */
+function decodeBase64PrefixBytes(
+  base64Body: string,
+  maxBytes = 16
+): Uint8Array | null {
+  if (!base64Body || base64Body.length % 4 !== 0) return null;
+
+  const out: number[] = [];
+  for (let i = 0; i < base64Body.length && out.length < maxBytes; i += 4) {
+    const c1 = base64Body[i];
+    const c2 = base64Body[i + 1];
+    const c3 = base64Body[i + 2];
+    const c4 = base64Body[i + 3];
+
+    const v1 = BASE64_ALPHABET.indexOf(c1);
+    const v2 = BASE64_ALPHABET.indexOf(c2);
+    const v3 = c3 === "=" ? 0 : BASE64_ALPHABET.indexOf(c3);
+    const v4 = c4 === "=" ? 0 : BASE64_ALPHABET.indexOf(c4);
+
+    if (v1 < 0 || v2 < 0 || v3 < 0 || v4 < 0) return null;
+
+    const triple = (v1 << 18) | (v2 << 12) | (v3 << 6) | v4;
+    out.push((triple >> 16) & 0xff);
+    if (c3 !== "=" && out.length < maxBytes) {
+      out.push((triple >> 8) & 0xff);
+    }
+    if (c4 !== "=" && out.length < maxBytes) {
+      out.push(triple & 0xff);
+    }
+  }
+
+  return new Uint8Array(out);
+}
+
+/**
+ * Inspecciona la firma binaria real (magic bytes) de un archivo de imagen.
+ * Rechaza archivos falsos renombrados a .png/.jpg/.webp (ej. texto, HTML, SVG, PDF, EXE).
+ */
+export function detectImageMimeFromMagicBytes(
+  bytes: Uint8Array
+): "image/png" | "image/jpeg" | "image/webp" | null {
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+
+  // JPEG: FF D8 FF
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+
+  // WEBP: "RIFF" (0..3) + "WEBP" (8..11)
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+
+  return null;
+}
+
 /**
  * Valida estrictamente que logo_url sea un data URL base64 de imagen PNG, JPEG o WEBP
- * con tamaño binario real de hasta 150 KB. Bloquea SVG, HTML, javascript: y URLs externas.
+ * con firma binaria real (magic bytes) coincidente y tamaño binario estrictamente
+ * menor a 150 KB. Bloquea SVG, HTML, javascript:, URLs externas y archivos falsos.
  */
 export function validateSafeLogoDataUrl(input: string): {
   ok: boolean;
@@ -212,8 +303,9 @@ export function validateSafeLogoDataUrl(input: string): {
     };
   }
 
+  const declaredSubtype = match[1] as "png" | "jpeg" | "webp";
   const base64Body = match[2];
-  if (base64Body.length % 4 !== 0) {
+  if (base64Body.length < 16 || base64Body.length % 4 !== 0) {
     return {
       ok: false,
       error: "Imagen de logo inválida",
@@ -227,10 +319,36 @@ export function validateSafeLogoDataUrl(input: string): {
       : 0;
   const decodedBytes = Math.floor((base64Body.length * 3) / 4) - padding;
 
-  if (decodedBytes <= 0 || decodedBytes > MAX_LOGO_BINARY_BYTES) {
+  if (decodedBytes <= 0 || decodedBytes >= MAX_LOGO_BINARY_BYTES) {
     return {
       ok: false,
-      error: "El logo supera el límite permitido de 150 KB",
+      error: "El logo debe pesar menos de 150 KB",
+    };
+  }
+
+  const headerBytes = decodeBase64PrefixBytes(base64Body, 16);
+  if (!headerBytes) {
+    return {
+      ok: false,
+      error: "Imagen de logo inválida",
+    };
+  }
+
+  const detectedMime = detectImageMimeFromMagicBytes(headerBytes);
+  const expectedMime = `image/${declaredSubtype}` as const;
+  if (!detectedMime || detectedMime !== expectedMime) {
+    return {
+      ok: false,
+      error: "El archivo del logo no corresponde a una imagen PNG, JPG o WEBP válida",
+    };
+  }
+
+  const minBytesByType =
+    declaredSubtype === "png" ? 24 : declaredSubtype === "webp" ? 16 : 12;
+  if (decodedBytes < minBytesByType) {
+    return {
+      ok: false,
+      error: "Imagen de logo incompleta o dañada",
     };
   }
 

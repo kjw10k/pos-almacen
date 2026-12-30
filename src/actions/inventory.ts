@@ -15,6 +15,7 @@ import type { LocalProduct } from "@/lib/offline/db";
 import {
   bulkRenameProductsSchema,
   bulkUpdatePricesSchema,
+  bulkUpdateQuickPricesSchema,
   clearStoreInventorySchema,
   createProductSchema,
   deleteProductsSchema,
@@ -23,6 +24,7 @@ import {
   updateProductSchema,
   type BulkRenameProductsInput,
   type BulkUpdatePricesInput,
+  type BulkUpdateQuickPricesInput,
   type ClearStoreInventoryInput,
   type CreateProductInput,
   type DeleteProductsInput,
@@ -67,6 +69,8 @@ function serializeProduct(row: {
   targetMarginPercent: number;
   stock: number;
   minStock: number;
+  unlimitedStock: boolean;
+  isBulk: boolean;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -83,6 +87,8 @@ function serializeProduct(row: {
     targetMarginPercent: row.targetMarginPercent,
     stock: row.stock,
     minStock: row.minStock,
+    unlimitedStock: row.unlimitedStock,
+    isBulk: row.isBulk,
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -119,8 +125,10 @@ export async function createProductAction(
           salePriceGross: data.salePriceGross,
           pricingMode: data.pricingMode,
           targetMarginPercent: data.targetMarginPercent,
-          stock: data.stock,
-          minStock: data.minStock,
+          stock: data.unlimitedStock ? 0 : data.stock,
+          minStock: data.unlimitedStock ? 0 : data.minStock,
+          unlimitedStock: data.unlimitedStock,
+          isBulk: data.isBulk,
           isActive: true,
         })
         .returning();
@@ -212,7 +220,9 @@ export async function updateProductAction(
         salePriceGross: data.salePriceGross,
         pricingMode: data.pricingMode,
         targetMarginPercent: data.targetMarginPercent,
-        minStock: data.minStock,
+        minStock: data.unlimitedStock ? 0 : data.minStock,
+        unlimitedStock: data.unlimitedStock,
+        isBulk: data.isBulk,
         ...(typeof data.isActive === "boolean"
           ? { isActive: data.isActive }
           : {}),
@@ -617,8 +627,10 @@ export async function importCatalogProductsAction(
               salePriceGross: row.salePriceGross,
               pricingMode: row.pricingMode,
               targetMarginPercent: row.targetMarginPercent,
-              stock: row.stock,
-              minStock: row.minStock,
+              stock: row.unlimitedStock ? 0 : row.stock,
+              minStock: row.unlimitedStock ? 0 : row.minStock,
+              unlimitedStock: row.unlimitedStock,
+              isBulk: row.isBulk,
               isActive: true,
             })
             .returning({
@@ -660,7 +672,9 @@ export async function importCatalogProductsAction(
 
       for (const { productId, existingBarcode, row } of updatesToApply) {
         const addStock =
-          duplicatePolicy === "update_add_stock" && row.stock > 0
+          !row.unlimitedStock &&
+          duplicatePolicy === "update_add_stock" &&
+          row.stock > 0
             ? row.stock
             : 0;
         // Conservar el código de barras real existente; solo asignar si no tenía
@@ -679,6 +693,9 @@ export async function importCatalogProductsAction(
             ...(shouldAssignBarcode ? { barcode: row.barcode } : {}),
             costNet: row.costNet,
             salePriceGross: row.salePriceGross,
+            unlimitedStock: row.unlimitedStock,
+            isBulk: row.isBulk,
+            ...(row.unlimitedStock ? { minStock: 0 } : {}),
             isActive: true,
             ...(addStock > 0
               ? { stock: sql`${products.stock} + ${addStock}` }
@@ -942,6 +959,62 @@ export async function clearStoreInventoryAction(
       ok: false,
       error:
         "No fue posible vaciar el inventario. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+/**
+ * Actualiza en lote múltiples precios individuales (Lista Rápida de Precios Granel / Perecibles)
+ * dentro de una única transacción atómica en Neon Postgres (ordenados por id ASC).
+ */
+export async function bulkUpdateQuickPricesAction(
+  input: BulkUpdateQuickPricesInput
+): Promise<ActionResult<{ updatedCount: number }>> {
+  const parsed = bulkUpdateQuickPricesSchema.safeParse(input);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Datos inválidos en la lista rápida de precios.",
+    };
+  }
+
+  try {
+    const store = await getActiveStore();
+    const ordered = [...parsed.data.updates].sort((a, b) => a.id - b.id);
+
+    const updatedCount = await db.transaction(async (tx) => {
+      let count = 0;
+      for (const item of ordered) {
+        const res = await tx
+          .update(products)
+          .set({
+            salePriceGross: item.salePriceGross,
+            ...(typeof item.isBulk === "boolean"
+              ? { isBulk: item.isBulk }
+              : {}),
+            updatedAt: sql`now()`,
+          })
+          .where(and(eq(products.id, item.id), eq(products.storeId, store.id)))
+          .returning({ id: products.id });
+
+        if (res.length > 0) {
+          count += 1;
+        }
+      }
+      return count;
+    });
+
+    revalidatePath("/inventario");
+    revalidatePath("/caja");
+    return { ok: true, data: { updatedCount } };
+  } catch (err) {
+    console.error("[bulkUpdateQuickPricesAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible guardar los precios en Neon. Verifica tu conexión.",
     };
   }
 }

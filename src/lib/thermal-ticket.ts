@@ -74,15 +74,20 @@ export function buildThermalTicketHtml(params: {
     .map((item) => {
       const name = escapeHtml(item.productNameSnapshot);
       const lineTotal = escapeHtml(formatCLP(item.lineTotalGross));
-      const unitDetail =
-        item.quantity > 1
+      const isDecimal = !Number.isInteger(item.quantity);
+      const qtyLabel = isDecimal
+        ? `${item.quantity.toLocaleString("es-CL", { maximumFractionDigits: 3 })} kg`
+        : `${item.quantity}x`;
+      const unitDetail = isDecimal
+        ? `<div class="item-sub">${item.quantity.toLocaleString("es-CL", { maximumFractionDigits: 3 })} kg × ${escapeHtml(formatCLP(item.unitPriceGross))}/kg</div>`
+        : item.quantity > 1
           ? `<div class="item-sub">${item.quantity} x ${escapeHtml(formatCLP(item.unitPriceGross))}</div>`
           : "";
 
       return `
         <div class="item-row">
           <div class="item-top">
-            <span class="item-name">${item.quantity}x ${name}</span>
+            <span class="item-name">${escapeHtml(qtyLabel)} ${name}</span>
             <span class="item-total">${lineTotal}</span>
           </div>
           ${unitDetail}

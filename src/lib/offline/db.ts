@@ -20,6 +20,8 @@ export interface LocalProduct {
   targetMarginPercent?: number;
   stock: number;
   minStock: number;
+  unlimitedStock?: boolean;
+  isBulk?: boolean;
   isActive: boolean;
   updatedAt: string;
 }
@@ -39,6 +41,8 @@ export interface CreateProductMutationPayload {
   targetMarginPercent: number;
   stock: number;
   minStock: number;
+  unlimitedStock?: boolean;
+  isBulk?: boolean;
 }
 
 export interface UpdateProductMutationPayload {
@@ -50,6 +54,8 @@ export interface UpdateProductMutationPayload {
   pricingMode: PricingMode;
   targetMarginPercent: number;
   minStock: number;
+  unlimitedStock?: boolean;
+  isBulk?: boolean;
   isActive?: boolean;
 }
 
@@ -353,6 +359,8 @@ export const SYNC_META_KEYS = {
 export interface CartCheckoutLine {
   productId: number;
   quantity: number;
+  /** Subtotal exacto en CLP cuando el cajero ingresó monto en pesos para un producto a granel (ej. $1.000 de pan) */
+  lineTotalGrossOverride?: number;
 }
 
 export interface OfflineCheckoutParams {
@@ -365,8 +373,10 @@ export interface OfflineCheckoutParams {
 
 /**
  * Ejecuta el cobro atómico en IndexedDB (Dexie.js):
- * valida stock local >= cantidad, descuenta stock local y encola la venta
- * inmutable en salesOutbox con clientSaleId único y soldAt exacto.
+ * - Productos con unlimitedStock = true: nunca bloquea por stock ni descuenta stock.
+ * - Productos con isBulk = true: acepta peso decimal en kg (hasta 3 decimales) y subtotal exacto CLP.
+ * - Productos regulares: valida stock local >= cantidad y descuenta stock local.
+ * Encola la venta inmutable en salesOutbox con clientSaleId único y soldAt exacto.
  */
 export async function checkoutSaleOffline(
   params: OfflineCheckoutParams
@@ -375,19 +385,39 @@ export async function checkoutSaleOffline(
     throw new Error("El carrito está vacío.");
   }
 
-  // Agrupar por productId para validar stock real acumulado
-  const qtyByProduct = new Map<number, number>();
+  // Agrupar por productId para validar stock/cantidad real acumulada
+  const aggByProduct = new Map<
+    number,
+    { quantity: number; lineTotalOverride: number | null }
+  >();
   for (const line of params.lines) {
-    if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
-      throw new Error("Todas las cantidades deben ser enteros positivos.");
+    const cleanQty = Math.round(line.quantity * 1000) / 1000;
+    if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
+      throw new Error("Todas las cantidades deben ser mayores a 0.");
     }
-    qtyByProduct.set(
-      line.productId,
-      (qtyByProduct.get(line.productId) ?? 0) + line.quantity
-    );
+    const existing = aggByProduct.get(line.productId);
+    const hasOverride =
+      typeof line.lineTotalGrossOverride === "number" &&
+      Number.isInteger(line.lineTotalGrossOverride) &&
+      line.lineTotalGrossOverride > 0;
+
+    if (existing) {
+      aggByProduct.set(line.productId, {
+        quantity: Math.round((existing.quantity + cleanQty) * 1000) / 1000,
+        lineTotalOverride:
+          existing.lineTotalOverride !== null && hasOverride
+            ? existing.lineTotalOverride + line.lineTotalGrossOverride!
+            : null,
+      });
+    } else {
+      aggByProduct.set(line.productId, {
+        quantity: cleanQty,
+        lineTotalOverride: hasOverride ? line.lineTotalGrossOverride! : null,
+      });
+    }
   }
 
-  const orderedProductIds = Array.from(qtyByProduct.keys()).sort((a, b) => a - b);
+  const orderedProductIds = Array.from(aggByProduct.keys()).sort((a, b) => a - b);
 
   return posDb.transaction(
     "rw",
@@ -406,7 +436,9 @@ export async function checkoutSaleOffline(
       let inferredStoreId = activeStore?.id ?? "";
 
       for (const productId of orderedProductIds) {
-        const qty = qtyByProduct.get(productId) ?? 0;
+        const entry = aggByProduct.get(productId);
+        if (!entry) continue;
+        const qty = entry.quantity;
         const product = await posDb.products.get(productId);
 
         if (!product || !product.isActive) {
@@ -415,17 +447,45 @@ export async function checkoutSaleOffline(
           );
         }
 
-        if (product.stock < qty) {
+        const isBulk = Boolean(product.isBulk);
+        const isUnlimited = Boolean(product.unlimitedStock);
+
+        if (!isBulk && !Number.isInteger(qty)) {
           throw new Error(
-            `Stock insuficiente para "${product.name}". Disponible: ${product.stock}, solicitado: ${qty}.`
+            `"${product.name}" se vende por unidad entera (sin decimales).`
           );
+        }
+
+        if (!isUnlimited) {
+          const requiredStock = isBulk ? Math.ceil(qty) : qty;
+          if (product.stock < requiredStock) {
+            throw new Error(
+              `Stock insuficiente para "${product.name}". Disponible: ${product.stock}, solicitado: ${qty}.`
+            );
+          }
         }
 
         if (!inferredStoreId) {
           inferredStoreId = product.storeId;
         }
 
-        const lineTotalGross = product.salePriceGross * qty;
+        const computedLineTotal = Math.round(product.salePriceGross * qty);
+        let lineTotalGross = computedLineTotal;
+        if (isBulk && entry.lineTotalOverride !== null) {
+          const tolerance = Math.max(
+            10,
+            Math.ceil(product.salePriceGross * 0.002)
+          );
+          if (Math.abs(entry.lineTotalOverride - computedLineTotal) <= tolerance) {
+            lineTotalGross = entry.lineTotalOverride;
+          }
+        }
+        if (lineTotalGross <= 0) {
+          throw new Error(
+            `El monto para "${product.name}" debe ser al menos $1 CLP.`
+          );
+        }
+
         totalAmount += lineTotalGross;
 
         resolvedItems.push({
@@ -438,10 +498,13 @@ export async function checkoutSaleOffline(
           lineTotalGross,
         });
 
-        productsToUpdate.push({
-          ...product,
-          stock: product.stock - qty,
-        });
+        if (!isUnlimited) {
+          const stockDelta = isBulk ? Math.max(1, Math.round(qty)) : qty;
+          productsToUpdate.push({
+            ...product,
+            stock: Math.max(0, product.stock - stockDelta),
+          });
+        }
       }
 
       if (totalAmount <= 0) {
@@ -494,8 +557,10 @@ export async function checkoutSaleOffline(
         cardAmount = tax.totalAmount - mixedCash;
       }
 
-      // Descontar stock local y encolar venta de forma atómica en IndexedDB
-      await posDb.products.bulkPut(productsToUpdate);
+      // Descontar stock local (solo productos con stock controlado) y encolar venta de forma atómica en IndexedDB
+      if (productsToUpdate.length > 0) {
+        await posDb.products.bulkPut(productsToUpdate);
+      }
 
       const saleRecord: LocalSaleOutbox = {
         clientSaleId: crypto.randomUUID(),
@@ -593,8 +658,10 @@ export async function createProductOffline(
           0,
           Math.min(500, Math.round(input.targetMarginPercent))
         ),
-        stock: Math.max(0, Math.round(input.stock)),
-        minStock: Math.max(0, Math.round(input.minStock)),
+        stock: input.unlimitedStock ? 0 : Math.max(0, Math.round(input.stock)),
+        minStock: input.unlimitedStock ? 0 : Math.max(0, Math.round(input.minStock)),
+        unlimitedStock: Boolean(input.unlimitedStock),
+        isBulk: Boolean(input.isBulk),
       };
 
       const localProduct: LocalProduct = {
@@ -611,6 +678,8 @@ export async function createProductOffline(
         targetMarginPercent: normalizedPayload.targetMarginPercent,
         stock: normalizedPayload.stock,
         minStock: normalizedPayload.minStock,
+        unlimitedStock: normalizedPayload.unlimitedStock,
+        isBulk: normalizedPayload.isBulk,
         isActive: true,
         updatedAt: nowIso,
       };
@@ -691,7 +760,11 @@ export async function updateProductOffline(params: {
           0,
           Math.min(500, Math.round(params.payload.targetMarginPercent))
         ),
-        minStock: Math.max(0, Math.round(params.payload.minStock)),
+        minStock: params.payload.unlimitedStock
+          ? 0
+          : Math.max(0, Math.round(params.payload.minStock)),
+        unlimitedStock: Boolean(params.payload.unlimitedStock),
+        isBulk: Boolean(params.payload.isBulk),
         isActive:
           typeof params.payload.isActive === "boolean"
             ? params.payload.isActive
@@ -708,6 +781,8 @@ export async function updateProductOffline(params: {
         pricingMode: normalizedPayload.pricingMode,
         targetMarginPercent: normalizedPayload.targetMarginPercent,
         minStock: normalizedPayload.minStock,
+        unlimitedStock: normalizedPayload.unlimitedStock,
+        isBulk: normalizedPayload.isBulk,
         isActive: normalizedPayload.isActive ?? existing.isActive,
         isPendingSync: true,
         updatedAt: nowIso,

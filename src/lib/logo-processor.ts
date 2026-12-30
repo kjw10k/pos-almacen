@@ -1,3 +1,8 @@
+import {
+  detectImageMimeFromMagicBytes,
+  validateSafeLogoDataUrl,
+} from "./sanitize";
+
 export interface ProcessedLogoResult {
   dataUrl: string;
   mimeType: "image/webp" | "image/png" | "image/jpeg";
@@ -17,7 +22,11 @@ function loadHtmlImage(src: string): Promise<HTMLImageElement> {
     const img = new Image();
     img.onload = () => resolve(img);
     img.onerror = () =>
-      reject(new Error("No se pudo leer la imagen seleccionada."));
+      reject(
+        new Error(
+          "No se pudo leer la imagen porque el archivo está dañado o no es una imagen válida. Prueba con otro PNG, JPG o WEBP."
+        )
+      );
     img.src = src;
   });
 }
@@ -158,6 +167,12 @@ function renderScaledCanvas(
 export async function processStoreLogoFile(
   file: File
 ): Promise<ProcessedLogoResult> {
+  if (!file || file.size <= 0) {
+    throw new Error(
+      "El archivo seleccionado está vacío. Elige una imagen PNG, JPG o WEBP válida."
+    );
+  }
+
   const mime = (file.type || "").toLowerCase();
   const allowedMimes = new Set([
     "image/png",
@@ -165,8 +180,28 @@ export async function processStoreLogoFile(
     "image/jpg",
     "image/webp",
   ]);
-  if (!allowedMimes.has(mime)) {
-    throw new Error("Usa una imagen PNG, JPG o WEBP.");
+  if (mime && !allowedMimes.has(mime)) {
+    throw new Error(
+      "Formato no compatible. Sube una imagen real en formato PNG, JPG o WEBP."
+    );
+  }
+
+  // Verificar firma binaria real (magic bytes) para rechazar archivos falsos renombrados a .png/.jpg/.webp
+  let headerBytes: Uint8Array;
+  try {
+    const headerBuffer = await file.slice(0, 16).arrayBuffer();
+    headerBytes = new Uint8Array(headerBuffer);
+  } catch {
+    throw new Error(
+      "No se pudo leer el archivo seleccionado. Intenta nuevamente con una imagen PNG, JPG o WEBP."
+    );
+  }
+
+  const detectedMime = detectImageMimeFromMagicBytes(headerBytes);
+  if (!detectedMime) {
+    throw new Error(
+      "El archivo seleccionado no es una imagen válida (PNG, JPG o WEBP). Aunque tenga extensión de imagen, su contenido no corresponde a una foto o logo real."
+    );
   }
 
   const objectUrl = URL.createObjectURL(file);
@@ -305,6 +340,13 @@ export async function processStoreLogoFile(
 
     if (!bestDataUrl) {
       throw new Error("No se pudo optimizar la imagen del logo.");
+    }
+
+    const finalCheck = validateSafeLogoDataUrl(bestDataUrl);
+    if (!finalCheck.ok) {
+      throw new Error(
+        finalCheck.error ?? "No se pudo validar la imagen optimizada del logo."
+      );
     }
 
     return {

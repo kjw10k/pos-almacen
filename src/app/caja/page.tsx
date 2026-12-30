@@ -10,9 +10,12 @@ import {
   Minus,
   Plus,
   Printer,
+  Scale,
   Search,
   ShoppingCart,
   Trash2,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import {
@@ -35,6 +38,10 @@ import {
   type CardType,
   type PaymentMethod,
 } from "@/lib/currency";
+import {
+  getContrastTextForHex,
+  normalizeHexColor,
+} from "@/lib/logo-resize";
 import {
   checkoutSaleOffline,
   posDb,
@@ -60,6 +67,27 @@ interface CartLine {
   barcode: string | null;
   unitPriceGross: number;
   quantity: number;
+  isBulk: boolean;
+  unlimitedStock: boolean;
+  lineTotalGrossOverride?: number;
+}
+
+function getCartLineTotal(line: CartLine): number {
+  if (
+    line.isBulk &&
+    typeof line.lineTotalGrossOverride === "number" &&
+    line.lineTotalGrossOverride > 0
+  ) {
+    return line.lineTotalGrossOverride;
+  }
+  return Math.round(line.unitPriceGross * line.quantity);
+}
+
+function formatWeightKg(kg: number): string {
+  return kg.toLocaleString("es-CL", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 3,
+  });
 }
 
 function normalizeSearch(value: string): string {
@@ -73,13 +101,47 @@ function normalizeSearch(value: string): string {
 const PAYMENT_OPTIONS: Array<{
   id: PaymentMethod;
   label: string;
-  emoji: string;
   icon: typeof Banknote;
 }> = [
-  { id: "cash", label: "Efectivo", emoji: "💵", icon: Banknote },
-  { id: "card", label: "Tarjeta", emoji: "💳", icon: CreditCard },
-  { id: "mixed", label: "Pago Mixto", emoji: "🔀", icon: ArrowLeftRight },
+  { id: "cash", label: "Efectivo", icon: Banknote },
+  { id: "card", label: "Tarjeta", icon: CreditCard },
+  { id: "mixed", label: "Pago Mixto", icon: ArrowLeftRight },
 ];
+
+const SOUND_STORAGE_KEY = "pos_scan_sound";
+const MAX_SUGGESTIONS = 8;
+
+let scanAudioCtx: AudioContext | null = null;
+
+/** Pitido corto de confirmación (Web Audio API, sin archivos ni red: funciona offline). */
+function playScanTone(kind: "ok" | "error") {
+  try {
+    const Ctor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!Ctor) return;
+    scanAudioCtx ??= new Ctor();
+    if (scanAudioCtx.state === "suspended") void scanAudioCtx.resume();
+
+    const ctx = scanAudioCtx;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    const now = ctx.currentTime;
+    const duration = kind === "ok" ? 0.09 : 0.22;
+
+    osc.type = kind === "ok" ? "sine" : "square";
+    osc.frequency.value = kind === "ok" ? 1480 : 220;
+    gain.gain.setValueAtTime(kind === "ok" ? 0.12 : 0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + duration);
+  } catch {
+    // Sin audio disponible: la caja sigue funcionando normalmente
+  }
+}
 
 export default function CajaPage() {
   const [searchQuery, setSearchQuery] = useState("");
@@ -103,12 +165,55 @@ export default function CajaPage() {
     58 | 80 | null
   >(null);
   const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
+  const [bulkModalProduct, setBulkModalProduct] = useState<LocalProduct | null>(
+    null
+  );
+  const [bulkInputMode, setBulkInputMode] = useState<"weight" | "amount">(
+    "amount"
+  );
+  const [bulkWeightInput, setBulkWeightInput] = useState("");
+  const [bulkAmountInput, setBulkAmountInput] = useState("");
+  const [suggestOpen, setSuggestOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [soundOn, setSoundOn] = useState(true);
+  const [scanFlash, setScanFlash] = useState<"ok" | "error" | null>(null);
   const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
   const mixedCashInputRef = useRef<HTMLInputElement>(null);
+  const bulkInputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
+  const soundOnRef = useRef(true);
+  const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Preferencia de pitido guardada en este equipo
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(SOUND_STORAGE_KEY);
+      if (stored === "off") {
+        soundOnRef.current = false;
+        setSoundOn(false);
+      }
+    } catch {
+      // localStorage no disponible
+    }
+  }, []);
+
+  const toggleSound = useCallback(() => {
+    setSoundOn((prev) => {
+      const next = !prev;
+      soundOnRef.current = next;
+      try {
+        window.localStorage.setItem(SOUND_STORAGE_KEY, next ? "on" : "off");
+      } catch {
+        // ignorar
+      }
+      if (next) playScanTone("ok");
+      return next;
+    });
+    searchInputRef.current?.focus();
+  }, []);
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -125,6 +230,8 @@ export default function CajaPage() {
   }, []);
 
   const resolvedStore = activeStore ?? DEFAULT_STORE_INFO;
+  const brandColor = normalizeHexColor(resolvedStore.primaryColor);
+  const brandContrast = getContrastTextForHex(brandColor);
   const effectiveTicketWidth: 58 | 80 =
     ticketWidthOverride ?? (resolvedStore.ticketWidthMm === 58 ? 58 : 80);
 
@@ -192,10 +299,31 @@ export default function CajaPage() {
     });
   }, [localProducts, searchQuery]);
 
+  // Autocompletado bajo demanda: solo aparece mientras se escribe en la barra
+  const looksLikeBarcode = /^\d{6,}$/.test(searchQuery.trim());
+  const suggestions = useMemo(() => {
+    const normalized = normalizeSearch(searchQuery);
+    if (!normalized) return [];
+    const startsWith: LocalProduct[] = [];
+    const contains: LocalProduct[] = [];
+    for (const p of filteredProducts) {
+      if (normalizeSearch(p.name).startsWith(normalized)) startsWith.push(p);
+      else contains.push(p);
+    }
+    return [...startsWith, ...contains].slice(0, MAX_SUGGESTIONS);
+  }, [filteredProducts, searchQuery]);
+
+  const showSuggestions =
+    suggestOpen && searchQuery.trim().length > 0 && suggestions.length > 0;
+  const showNoResults =
+    suggestOpen &&
+    searchQuery.trim().length > 0 &&
+    suggestions.length === 0 &&
+    !looksLikeBarcode;
+
   // Totales CLP + desglose exacto IVA 19%
   const totalGross = useMemo(
-    () =>
-      cart.reduce((sum, line) => sum + line.unitPriceGross * line.quantity, 0),
+    () => cart.reduce((sum, line) => sum + getCartLineTotal(line), 0),
     [cart]
   );
 
@@ -240,12 +368,18 @@ export default function CajaPage() {
 
   const hasInvalidCartLine = useMemo(() => {
     return cart.some((line) => {
-      if (!Number.isInteger(line.quantity) || line.quantity <= 0) return true;
+      if (!Number.isFinite(line.quantity) || line.quantity <= 0) return true;
+      if (!line.isBulk && !Number.isInteger(line.quantity)) return true;
       const prod = productsById.get(line.productId);
-      if (!prod || !prod.isActive || line.quantity > prod.stock) return true;
+      if (!prod || !prod.isActive) return true;
+      if (!prod.unlimitedStock) {
+        const required = line.isBulk ? Math.ceil(line.quantity) : line.quantity;
+        if (required > prod.stock) return true;
+      }
       if (!Number.isInteger(line.unitPriceGross) || line.unitPriceGross <= 0) {
         return true;
       }
+      if (getCartLineTotal(line) <= 0) return true;
       return false;
     });
   }, [cart, productsById]);
@@ -262,9 +396,27 @@ export default function CajaPage() {
   const flashFeedback = useCallback(
     (type: "success" | "error", text: string) => {
       setFeedback({ type, text });
+
+      // Pitido + destello sutil en la barra de escaneo
+      const kind = type === "success" ? "ok" : "error";
+      if (soundOnRef.current) playScanTone(kind);
+      setScanFlash(kind);
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+      flashTimerRef.current = setTimeout(() => setScanFlash(null), 420);
     },
     []
   );
+
+  useEffect(() => {
+    return () => {
+      if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
+    };
+  }, []);
+
+  // Al cambiar el texto, la primera coincidencia queda seleccionada
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [searchQuery]);
 
   useEffect(() => {
     if (!feedback) return;
@@ -279,22 +431,111 @@ export default function CajaPage() {
     }
   }, [completedSale]);
 
-  const addProductToCart = useCallback(
-    (product: LocalProduct) => {
-      const currentQty = cartQtyByProduct.get(product.id) ?? 0;
-      if (product.stock <= 0) {
+  const openBulkWeightModal = useCallback(
+    (product: LocalProduct, existingLine?: CartLine) => {
+      setBulkModalProduct(product);
+      if (existingLine) {
+        setBulkInputMode(
+          existingLine.lineTotalGrossOverride ? "amount" : "weight"
+        );
+        setBulkWeightInput(String(existingLine.quantity));
+        setBulkAmountInput(String(getCartLineTotal(existingLine)));
+      } else {
+        setBulkInputMode("amount");
+        setBulkWeightInput("");
+        setBulkAmountInput("");
+      }
+      setSuggestOpen(false);
+      setTimeout(() => {
+        bulkInputRef.current?.focus();
+        bulkInputRef.current?.select();
+      }, 25);
+    },
+    []
+  );
+
+  const confirmBulkProductToCart = useCallback(
+    (product: LocalProduct, weightKg: number, exactAmountOverride?: number) => {
+      const cleanKg = Math.round(weightKg * 1000) / 1000;
+      if (!Number.isFinite(cleanKg) || cleanKg <= 0) {
+        flashFeedback("error", "Ingresa un peso en kg o monto en pesos mayor a 0.");
+        return;
+      }
+
+      if (!product.unlimitedStock && Math.ceil(cleanKg) > product.stock) {
         flashFeedback(
           "error",
-          `Sin stock disponible para "${product.name}".`
+          `Stock insuficiente para "${product.name}" (${product.stock} kg disponibles).`
         );
         return;
       }
-      if (currentQty + 1 > product.stock) {
-        flashFeedback(
-          "error",
-          `Stock máximo local alcanzado para "${product.name}" (${product.stock} un.).`
-        );
+
+      const lineTotal =
+        exactAmountOverride && exactAmountOverride > 0
+          ? exactAmountOverride
+          : Math.round(product.salePriceGross * cleanKg);
+
+      if (lineTotal <= 0) {
+        flashFeedback("error", "El monto a cobrar debe ser al menos $1 CLP.");
         return;
+      }
+
+      setCart((prev) => {
+        const exists = prev.find((l) => l.productId === product.id);
+        const nextLine: CartLine = {
+          productId: product.id,
+          name: product.name,
+          barcode: product.barcode,
+          unitPriceGross: product.salePriceGross,
+          quantity: cleanKg,
+          isBulk: true,
+          unlimitedStock: Boolean(product.unlimitedStock),
+          lineTotalGrossOverride: exactAmountOverride,
+        };
+        if (exists) {
+          return prev.map((l) => (l.productId === product.id ? nextLine : l));
+        }
+        return [...prev, nextLine];
+      });
+
+      setLastTouchedProductId(product.id);
+      setBulkModalProduct(null);
+      flashFeedback(
+        "success",
+        `${formatWeightKg(cleanKg)} kg ${product.name} (${formatCLP(lineTotal)})`
+      );
+      searchInputRef.current?.focus();
+    },
+    [flashFeedback]
+  );
+
+  const addProductToCart = useCallback(
+    (product: LocalProduct) => {
+      const isUnlimited = Boolean(product.unlimitedStock);
+      const isBulk = Boolean(product.isBulk);
+
+      if (isBulk) {
+        const existing = cart.find((l) => l.productId === product.id);
+        openBulkWeightModal(product, existing);
+        return;
+      }
+
+      const currentQty = cartQtyByProduct.get(product.id) ?? 0;
+      if (!isUnlimited) {
+        if (product.stock <= 0) {
+          flashFeedback(
+            "error",
+            `Sin stock disponible para "${product.name}".`
+          );
+          return;
+        }
+        if (currentQty + 1 > product.stock) {
+          flashFeedback(
+            "error",
+            `Stock máximo local alcanzado para "${product.name}" (${product.stock} un.).`
+          );
+          return;
+        }
       }
 
       setCart((prev) => {
@@ -306,6 +547,8 @@ export default function CajaPage() {
                   ...l,
                   name: product.name,
                   unitPriceGross: product.salePriceGross,
+                  unlimitedStock: isUnlimited,
+                  isBulk: false,
                   quantity: l.quantity + 1,
                 }
               : l
@@ -319,26 +562,33 @@ export default function CajaPage() {
             barcode: product.barcode,
             unitPriceGross: product.salePriceGross,
             quantity: 1,
+            isBulk: false,
+            unlimitedStock: isUnlimited,
           },
         ];
       });
 
       setLastTouchedProductId(product.id);
+      setSuggestOpen(false);
       flashFeedback(
         "success",
         `+1 ${product.name} (${formatCLP(product.salePriceGross)})`
       );
       searchInputRef.current?.focus();
     },
-    [cartQtyByProduct, flashFeedback]
+    [cart, cartQtyByProduct, flashFeedback, openBulkWeightModal]
   );
 
   const updateCartQuantity = useCallback(
     (productId: number, nextQuantity: number) => {
       const product = productsById.get(productId);
+      const isBulk = Boolean(product?.isBulk);
+      const isUnlimited = Boolean(product?.unlimitedStock);
       const maxStock = product?.stock ?? 0;
 
-      if (!Number.isFinite(nextQuantity) || !Number.isInteger(nextQuantity)) {
+      if (!Number.isFinite(nextQuantity)) return;
+
+      if (!isBulk && !Number.isInteger(nextQuantity)) {
         flashFeedback(
           "error",
           "Los productos unitarios solo aceptan cantidades enteras (sin decimales)."
@@ -351,17 +601,30 @@ export default function CajaPage() {
         return;
       }
 
-      if (nextQuantity > maxStock) {
-        flashFeedback(
-          "error",
-          `Stock máximo disponible para "${product?.name ?? "producto"}": ${maxStock} un.`
-        );
-        return;
+      const normalizedQty = isBulk
+        ? Math.round(nextQuantity * 1000) / 1000
+        : nextQuantity;
+
+      if (!isUnlimited) {
+        const required = isBulk ? Math.ceil(normalizedQty) : normalizedQty;
+        if (required > maxStock) {
+          flashFeedback(
+            "error",
+            `Stock máximo disponible para "${product?.name ?? "producto"}": ${maxStock} ${isBulk ? "kg" : "un."}.`
+          );
+          return;
+        }
       }
 
       setCart((prev) =>
         prev.map((l) =>
-          l.productId === productId ? { ...l, quantity: nextQuantity } : l
+          l.productId === productId
+            ? {
+                ...l,
+                quantity: normalizedQty,
+                lineTotalGrossOverride: undefined,
+              }
+            : l
         )
       );
       setLastTouchedProductId(productId);
@@ -389,22 +652,43 @@ export default function CajaPage() {
       if (exactBarcode) {
         addProductToCart(exactBarcode);
         setSearchQuery("");
+        setSuggestOpen(false);
         return;
       }
 
-      // 2° Si el filtro arroja exactamente 1 producto, agregarlo con Enter
-      if (filteredProducts.length === 1) {
-        addProductToCart(filteredProducts[0]);
+      // 2° Enter agrega la coincidencia resaltada del autocompletado
+      //    (un código numérico largo desconocido nunca se asocia a otro producto)
+      const picked = looksLikeBarcode
+        ? undefined
+        : suggestions[Math.min(activeIndex, suggestions.length - 1)];
+      if (picked) {
+        addProductToCart(picked);
         setSearchQuery("");
+        setSuggestOpen(false);
         return;
       }
 
-      if (filteredProducts.length === 0) {
-        flashFeedback("error", `Producto no encontrado: "${raw}"`);
-        searchInputRef.current?.select();
-      }
+      flashFeedback("error", `Producto no encontrado: "${raw}"`);
+      searchInputRef.current?.select();
     },
-    [searchQuery, localProducts, filteredProducts, addProductToCart, flashFeedback]
+    [
+      searchQuery,
+      localProducts,
+      looksLikeBarcode,
+      suggestions,
+      activeIndex,
+      addProductToCart,
+      flashFeedback,
+    ]
+  );
+
+  const selectSuggestion = useCallback(
+    (product: LocalProduct) => {
+      addProductToCart(product);
+      setSearchQuery("");
+      setSuggestOpen(false);
+    },
+    [addProductToCart]
   );
 
   const handleConfirmSale = useCallback(async () => {
@@ -420,7 +704,14 @@ export default function CajaPage() {
     }
 
     for (const line of cart) {
-      if (!Number.isInteger(line.quantity) || line.quantity <= 0) {
+      if (!Number.isFinite(line.quantity) || line.quantity <= 0) {
+        flashFeedback(
+          "error",
+          `Cantidad inválida para "${line.name}".`
+        );
+        return;
+      }
+      if (!line.isBulk && !Number.isInteger(line.quantity)) {
         flashFeedback(
           "error",
           `Cantidad inválida para "${line.name}". Solo se permiten enteros positivos.`
@@ -435,12 +726,15 @@ export default function CajaPage() {
         );
         return;
       }
-      if (line.quantity > prod.stock) {
-        flashFeedback(
-          "error",
-          `Stock insuficiente para "${line.name}". Disponible: ${prod.stock}, en carrito: ${line.quantity}.`
-        );
-        return;
+      if (!prod.unlimitedStock) {
+        const required = line.isBulk ? Math.ceil(line.quantity) : line.quantity;
+        if (required > prod.stock) {
+          flashFeedback(
+            "error",
+            `Stock insuficiente para "${line.name}". Disponible: ${prod.stock}, en carrito: ${line.quantity}.`
+          );
+          return;
+        }
       }
     }
 
@@ -473,6 +767,7 @@ export default function CajaPage() {
         lines: cart.map((line) => ({
           productId: line.productId,
           quantity: line.quantity,
+          lineTotalGrossOverride: line.lineTotalGrossOverride,
         })),
         paymentMethod,
         cardType: paymentMethod === "cash" ? null : cardType,
@@ -519,6 +814,15 @@ export default function CajaPage() {
         if (e.key === "Enter" || e.key === "Escape") {
           e.preventDefault();
           setCompletedSale(null);
+        }
+        return;
+      }
+
+      if (bulkModalProduct) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setBulkModalProduct(null);
+          searchInputRef.current?.focus();
         }
         return;
       }
@@ -588,6 +892,7 @@ export default function CajaPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
     completedSale,
+    bulkModalProduct,
     cart,
     paymentMethod,
     parsedCashReceived,
@@ -599,292 +904,434 @@ export default function CajaPage() {
   ]);
 
   const isCatalogLoading = localProducts === undefined;
-  const cartUnits = cart.reduce((sum, l) => sum + l.quantity, 0);
+  const isCatalogEmpty = !isCatalogLoading && (localProducts?.length ?? 0) === 0;
+  const cartItemsCount = cart.length;
+  const cartUnits = cart.reduce(
+    (sum, l) => sum + (l.isBulk ? 1 : l.quantity),
+    0
+  );
+
+  const scanBoxClass =
+    scanFlash === "ok"
+      ? "border-emerald-600 bg-emerald-50 ring-4 ring-emerald-600/25"
+      : scanFlash === "error"
+        ? "border-red-600 bg-red-50 ring-4 ring-red-600/20"
+        : "border-slate-300 bg-slate-50 focus:border-royal focus:bg-white focus:ring-4 focus:ring-royal/15";
+
+  const kbdClass =
+    "rounded-md border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-xs font-bold text-slate-800";
 
   return (
-    <div className="mx-auto grid max-w-[1700px] grid-cols-1 lg:h-[calc(100dvh-4rem)] lg:grid-cols-[minmax(0,3fr)_minmax(400px,2fr)]">
-      {/* PANEL IZQUIERDO: Búsqueda Omnicanal + Catálogo Local Dexie.js */}
-      <section className="flex flex-col bg-slate-100 lg:overflow-hidden lg:border-r lg:border-slate-300">
-        {/* Barra de búsqueda inteligente */}
-        <div className="border-b border-slate-200 bg-white p-4 shadow-xs">
-          <form onSubmit={handleSearchSubmit} className="flex items-center gap-2.5">
-            <div className="relative flex-1">
-              <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-4 text-slate-500">
-                <Search className="h-6 w-6" />
+    <div className="mx-auto grid max-w-[1700px] grid-cols-1 lg:h-[calc(100dvh-4rem)] lg:grid-cols-[minmax(0,1fr)_minmax(420px,480px)]">
+      {/* ZONA IZQUIERDA: barra de escaneo gigante + carrito */}
+      <section className="flex min-h-0 flex-col bg-canvas lg:overflow-hidden">
+        {/* Barra de escaneo / búsqueda siempre enfocada (pistola láser) */}
+        <div className="relative z-20 border-b border-slate-200 bg-white px-4 pt-4 pb-3 shadow-xs sm:px-5 sm:pt-5">
+          <form
+            onSubmit={handleSearchSubmit}
+            role="search"
+            className="flex items-stretch gap-3"
+          >
+            <div className="relative min-w-0 flex-1">
+              <label htmlFor="scan-input" className="sr-only">
+                Escanear código de barras o buscar producto por nombre
+              </label>
+              <div className="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-5 text-slate-500">
+                <Search className="h-7 w-7" aria-hidden="true" />
               </div>
               <input
+                id="scan-input"
                 ref={searchInputRef}
                 type="text"
+                role="combobox"
+                aria-expanded={showSuggestions}
+                aria-controls="scan-suggestions"
+                aria-autocomplete="list"
+                aria-activedescendant={
+                  showSuggestions && suggestions[activeIndex]
+                    ? `scan-opt-${suggestions[activeIndex].id}`
+                    : undefined
+                }
+                name="scan"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Escanea el código o busca por nombre..."
+                spellCheck={false}
                 autoComplete="off"
-                className="h-14 w-full rounded-xl border-2 border-slate-300 bg-slate-50 pr-28 pl-13 text-lg font-semibold text-slate-900 placeholder:font-medium placeholder:text-slate-500 focus:border-emerald-600 focus:bg-white focus:outline-none"
+                autoCapitalize="off"
+                autoCorrect="off"
+                enterKeyHint="search"
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  setSuggestOpen(true);
+                }}
+                onFocus={() => setSuggestOpen(true)}
+                onBlur={() => setSuggestOpen(false)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowDown" && suggestions.length > 0) {
+                    e.preventDefault();
+                    setSuggestOpen(true);
+                    setActiveIndex((i) => Math.min(i + 1, suggestions.length - 1));
+                  } else if (e.key === "ArrowUp" && suggestions.length > 0) {
+                    e.preventDefault();
+                    setActiveIndex((i) => Math.max(i - 1, 0));
+                  }
+                }}
+                placeholder="Escanea un producto o escribe su nombre…"
+                className={`h-16 w-full rounded-2xl border-[3px] pr-32 pl-16 text-xl font-bold text-ink transition-colors duration-150 placeholder:font-medium placeholder:text-slate-500 focus:outline-none sm:h-20 sm:text-2xl ${scanBoxClass}`}
               />
-              {searchQuery && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery("");
-                    searchInputRef.current?.focus();
-                  }}
-                  className="absolute inset-y-0 right-16 flex w-10 cursor-pointer items-center justify-center text-slate-500 hover:text-slate-900"
-                  aria-label="Limpiar búsqueda"
-                >
-                  <X className="h-6 w-6" />
-                </button>
-              )}
-              <div className="pointer-events-none absolute inset-y-0 right-3 hidden items-center sm:flex">
-                <span className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-extrabold text-slate-600">
+
+              <div className="absolute inset-y-0 right-3 flex items-center gap-1">
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      setSearchQuery("");
+                      setSuggestOpen(false);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl text-slate-600 hover:bg-slate-200 hover:text-ink"
+                    aria-label="Limpiar búsqueda"
+                  >
+                    <X className="h-6 w-6" aria-hidden="true" />
+                  </button>
+                )}
+                <span className="hidden rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-extrabold text-slate-700 sm:inline">
                   F2
                 </span>
               </div>
+
+              {/* Autocompletado flotante (solo mientras se escribe) */}
+              {showSuggestions && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="absolute top-full right-0 left-0 z-30 mt-2 overflow-hidden rounded-2xl border border-slate-300 bg-white shadow-2xl"
+                >
+                  <ul
+                    id="scan-suggestions"
+                    role="listbox"
+                    aria-label="Productos encontrados"
+                    className="max-h-[min(26rem,55vh)] overflow-y-auto overscroll-contain"
+                  >
+                    {suggestions.map((p, i) => {
+                      const inCart = cartQtyByProduct.get(p.id) ?? 0;
+                      const isUnlimited = Boolean(p.unlimitedStock);
+                      const isBulk = Boolean(p.isBulk);
+                      const available = Math.max(0, p.stock - inCart);
+                      const isActive = i === activeIndex;
+                      return (
+                        <li
+                          key={p.id}
+                          id={`scan-opt-${p.id}`}
+                          role="option"
+                          aria-selected={isActive}
+                          className="border-b border-slate-100 last:border-b-0"
+                        >
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={() => selectSuggestion(p)}
+                            onMouseEnter={() => setActiveIndex(i)}
+                            className={`flex w-full cursor-pointer items-center justify-between gap-4 px-5 py-3.5 text-left ${
+                              isActive ? "bg-blue-50" : "bg-white"
+                            }`}
+                          >
+                            <span className="min-w-0">
+                              <span
+                                className={`block truncate text-lg font-bold ${
+                                  !isUnlimited && available === 0
+                                    ? "text-slate-500"
+                                    : "text-ink"
+                                }`}
+                              >
+                                {p.name}
+                              </span>
+                              <span className="mt-1 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-sm text-slate-600">
+                                <span className="font-mono">
+                                  {p.barcode ?? "Granel / sin código"}
+                                </span>
+                                {isUnlimited ? (
+                                  <span className="rounded-md bg-blue-100 px-2 py-0.5 font-bold text-blue-800">
+                                    ∞ Ilimitado
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`rounded-md px-2 py-0.5 font-bold tabular-nums ${
+                                      available === 0
+                                        ? "bg-red-100 text-red-800"
+                                        : available <= p.minStock
+                                          ? "bg-amber-100 text-amber-900"
+                                          : "bg-slate-100 text-slate-700"
+                                    }`}
+                                  >
+                                    {available === 0
+                                      ? "Sin stock"
+                                      : `Stock ${available}`}
+                                  </span>
+                                )}
+                                {isBulk && (
+                                  <span className="rounded-md bg-emerald-100 px-2 py-0.5 font-bold text-emerald-900">
+                                    ⚖️ Por kilo
+                                  </span>
+                                )}
+                              </span>
+                            </span>
+                            <span className="shrink-0 text-right">
+                              <span className="block text-3xl leading-none font-black tracking-tight text-ink tabular-nums">
+                                {formatCLP(p.salePriceGross)}
+                              </span>
+                              {isBulk && (
+                                <span className="mt-0.5 block text-xs font-bold text-emerald-800">
+                                  por kg
+                                </span>
+                              )}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 border-t border-slate-200 bg-slate-50 px-5 py-2 text-xs font-medium text-slate-600">
+                    <span>
+                      <kbd className={kbdClass}>↑</kbd>{" "}
+                      <kbd className={kbdClass}>↓</kbd> moverse
+                    </span>
+                    <span>
+                      <kbd className={kbdClass}>Enter</kbd> agregar
+                    </span>
+                    <span>
+                      <kbd className={kbdClass}>Esc</kbd> cerrar
+                    </span>
+                  </div>
+                </div>
+              )}
+
+              {showNoResults && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="absolute top-full right-0 left-0 z-30 mt-2 rounded-2xl border border-slate-300 bg-white px-5 py-4 shadow-2xl"
+                >
+                  <p className="text-base font-bold text-ink">
+                    Sin coincidencias para “{searchQuery.trim()}”
+                  </p>
+                  <p className="mt-0.5 text-sm text-slate-600">
+                    Prueba con otra palabra o escanea el código de barras.
+                  </p>
+                </div>
+              )}
             </div>
 
             <button
               type="button"
               onClick={() => setCameraScannerOpen(true)}
-              title="Escanear código de barras con la cámara trasera del celular o tablet"
-              className="inline-flex h-14 shrink-0 cursor-pointer items-center gap-2 rounded-xl border-2 border-slate-300 bg-white px-4 text-base font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50 active:bg-emerald-100"
+              title="Escanear código de barras con la cámara del celular o tablet"
+              className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-slate-300 bg-white px-4 text-base font-extrabold text-ink hover:border-royal hover:bg-blue-50 active:bg-blue-100 sm:h-20 sm:px-5"
             >
-              <span aria-hidden="true" className="text-xl">
+              <span aria-hidden="true" className="text-2xl">
                 📷
               </span>
-              <span className="hidden sm:inline">Escanear</span>
+              <span className="hidden xl:inline">Cámara</span>
+              <span className="sr-only xl:hidden">Escanear con la cámara</span>
             </button>
           </form>
 
-          {/* Barra de atajos + aviso rápido */}
-          <div className="mt-3 flex min-h-8 flex-wrap items-center justify-between gap-2 text-sm">
+          {/* Atajos + aviso de último escaneo */}
+          <div className="mt-3 flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium text-slate-600">
               <span>
-                <kbd className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-xs font-bold text-slate-800">
-                  F2
-                </kbd>{" "}
-                Buscar
+                <kbd className={kbdClass}>F2</kbd> Buscar
               </span>
               <span>
-                <kbd className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-xs font-bold text-slate-800">
-                  +
-                </kbd>{" "}
-                <kbd className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-xs font-bold text-slate-800">
-                  -
-                </kbd>{" "}
-                Cantidad
+                <kbd className={kbdClass}>+</kbd>{" "}
+                <kbd className={kbdClass}>-</kbd> Cantidad
               </span>
               <span>
-                <kbd className="rounded bg-slate-200 px-1.5 py-0.5 font-mono text-xs font-bold text-slate-800">
-                  F12
-                </kbd>{" "}
-                Cobrar
+                <kbd className={kbdClass}>F12</kbd> Cobrar
               </span>
+              <button
+                type="button"
+                onClick={toggleSound}
+                aria-pressed={soundOn}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-md px-1.5 py-0.5 font-semibold text-slate-700 hover:bg-slate-100"
+              >
+                {soundOn ? (
+                  <Volume2 className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <VolumeX className="h-4 w-4" aria-hidden="true" />
+                )}
+                Pitido {soundOn ? "activado" : "silenciado"}
+              </button>
             </div>
 
-            {feedback && (
-              <div
-                role="status"
-                className={`rounded-full px-3.5 py-1 text-sm font-bold ${
-                  feedback.type === "success"
-                    ? "bg-emerald-100 text-emerald-900"
-                    : "bg-red-100 text-red-800"
-                }`}
-              >
-                {feedback.text}
-              </div>
-            )}
+            <div aria-live="polite" className="min-h-8">
+              {feedback && (
+                <div
+                  role="status"
+                  className={`rounded-full px-3.5 py-1 text-sm font-bold ${
+                    feedback.type === "success"
+                      ? "bg-emerald-100 text-emerald-900"
+                      : "bg-red-100 text-red-800"
+                  }`}
+                >
+                  {feedback.text}
+                </div>
+              )}
+              {!feedback && isCatalogLoading && (
+                <span className="text-slate-600">Cargando catálogo local…</span>
+              )}
+              {!feedback && isCatalogEmpty && (
+                <button
+                  type="button"
+                  onClick={() => void runSyncCycle()}
+                  className="cursor-pointer rounded-lg bg-royal px-3 py-1 text-sm font-bold text-white hover:bg-deep"
+                >
+                  Catálogo vacío: sincronizar ahora
+                </button>
+              )}
+            </div>
           </div>
         </div>
 
-        {/* Grilla de productos locales (Dexie.js) */}
-        <div className="p-4 lg:flex-1 lg:overflow-y-auto">
-          {isCatalogLoading ? (
-            <div className="flex h-48 items-center justify-center text-base font-semibold text-slate-600">
-              Cargando catálogo local desde IndexedDB...
+        {/* Carrito de venta */}
+        <div className="min-h-64 flex-1 overflow-y-auto px-4 py-5 sm:px-5">
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <h1 className="text-2xl font-black tracking-tight text-ink">
+                Carrito
+              </h1>
+              <span
+                className="rounded-full px-3 py-0.5 text-sm font-extrabold tabular-nums"
+                style={{ backgroundColor: brandColor, color: brandContrast }}
+              >
+                {cart.some((l) => l.isBulk)
+                  ? `${cartItemsCount} ${cartItemsCount === 1 ? "ítem" : "ítems"}`
+                  : `${cartUnits} ${cartUnits === 1 ? "unidad" : "unidades"}`}
+              </span>
             </div>
-          ) : (localProducts?.length ?? 0) === 0 ? (
-            <div className="flex h-full min-h-64 flex-col items-center justify-center gap-3 rounded-2xl border-2 border-dashed border-slate-300 bg-white p-8 text-center">
-              <Barcode className="h-12 w-12 text-slate-400" />
-              <div className="text-lg font-extrabold text-slate-900">
-                Catálogo local vacío
-              </div>
-              <p className="max-w-sm text-base text-slate-600">
-                {syncState.isOnline
-                  ? "Descargando productos desde Neon Postgres o agrega productos en Inventario."
-                  : "Conéctate a internet la primera vez para descargar el catálogo inicial en este PC."}
-              </p>
+            {cart.length > 0 && (
               <button
                 type="button"
-                onClick={() => void runSyncCycle()}
-                className="h-12 cursor-pointer rounded-xl bg-emerald-600 px-6 text-base font-extrabold text-white hover:bg-emerald-700"
+                onClick={() => {
+                  setCart([]);
+                  setCashReceivedInput("");
+                  searchInputRef.current?.focus();
+                }}
+                className="cursor-pointer rounded-xl px-4 py-2.5 text-sm font-bold text-red-700 hover:bg-red-50"
               >
-                Sincronizar catálogo ahora
+                Vaciar carrito
               </button>
-            </div>
-          ) : filteredProducts.length === 0 ? (
-            <div className="flex h-48 flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white text-center">
-              <p className="text-base font-bold text-slate-800">
-                No hay coincidencias para &ldquo;{searchQuery}&rdquo;
+            )}
+          </div>
+
+          {cart.length === 0 ? (
+            <div className="flex min-h-64 flex-col items-center justify-center rounded-3xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center">
+              <Barcode
+                className="h-16 w-16 stroke-[1.5] text-slate-400"
+                aria-hidden="true"
+              />
+              <p className="mt-4 text-2xl font-black text-ink">
+                Escanea el primer producto
               </p>
-              <p className="mt-1 text-sm text-slate-600">
-                Intenta con otro nombre o escanea el código de barras.
+              <p className="mt-1.5 max-w-md text-base text-slate-600">
+                Apunta la pistola al código de barras. Si no tiene código,
+                escribe el nombre arriba y elige de la lista.
               </p>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-3 xl:grid-cols-3">
-              {filteredProducts.map((product) => {
-                const inCartQty = cartQtyByProduct.get(product.id) ?? 0;
-                const availableAfterCart = Math.max(
-                  0,
-                  product.stock - inCartQty
+            <ul className="space-y-3">
+              {cart.map((line) => {
+                const product = productsById.get(line.productId);
+                const isUnlimited = Boolean(
+                  product?.unlimitedStock ?? line.unlimitedStock
                 );
-                const outOfStock = availableAfterCart === 0;
-                const lowStock =
-                  !outOfStock && availableAfterCart <= product.minStock;
+                const maxStock = product?.stock ?? line.quantity;
+                const touched = lastTouchedProductId === line.productId;
+                const lineTotal = getCartLineTotal(line);
 
                 return (
-                  <button
-                    key={product.id}
-                    type="button"
-                    disabled={outOfStock}
-                    onClick={() => addProductToCart(product)}
-                    className={`group relative flex min-h-[8.5rem] cursor-pointer flex-col justify-between rounded-2xl border-2 p-4 text-left ${
-                      outOfStock
-                        ? "cursor-not-allowed border-slate-200 bg-slate-200/70 opacity-70"
-                        : inCartQty > 0
-                          ? "border-emerald-600 bg-emerald-50 shadow-xs active:bg-emerald-100"
-                          : "border-slate-200 bg-white shadow-xs hover:border-emerald-500 active:bg-emerald-50"
+                  <li
+                    key={line.productId}
+                    className={`flex flex-wrap items-center gap-x-5 gap-y-3 rounded-2xl border-2 bg-white p-4 transition-colors duration-300 ${
+                      touched
+                        ? "border-emerald-600 bg-emerald-50/60"
+                        : "border-slate-200"
                     }`}
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="line-clamp-2 text-base leading-snug font-bold text-slate-900">
-                          {product.name}
-                        </span>
-                        {inCartQty > 0 && (
-                          <span className="shrink-0 rounded-full bg-emerald-600 px-2.5 py-0.5 text-sm font-black text-white tabular-nums">
-                            {inCartQty}
+                    <div className="min-w-0 flex-1 basis-60">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="line-clamp-2 text-lg leading-snug font-bold text-ink">
+                          {line.name}
+                        </p>
+                        {line.isBulk && (
+                          <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-extrabold text-emerald-900">
+                            ⚖️ Granel
                           </span>
                         )}
                       </div>
-                      <div className="mt-1.5 flex items-center gap-1 font-mono text-xs text-slate-500">
-                        <Barcode className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">
-                          {product.barcode ?? "Granel / Sin código"}
-                        </span>
-                      </div>
+                      <p className="mt-0.5 text-sm text-slate-600 tabular-nums">
+                        {line.isBulk
+                          ? `${formatCLP(line.unitPriceGross)} /kg · ${formatWeightKg(line.quantity)} kg`
+                          : `${formatCLP(line.unitPriceGross)} c/u · IVA incluido`}
+                      </p>
                     </div>
 
-                    <div className="mt-3 flex items-end justify-between gap-2">
-                      <span
-                        className={`rounded-lg px-2.5 py-1 text-sm font-bold tabular-nums ${
-                          outOfStock
-                            ? "bg-red-100 text-red-800"
-                            : lowStock
-                              ? "bg-amber-100 text-amber-900"
-                              : "bg-slate-100 text-slate-700"
-                        }`}
-                      >
-                        {outOfStock ? "Sin stock" : `Stock ${availableAfterCart}`}
-                      </span>
-                      <span className="text-2xl leading-none font-black tracking-tight text-slate-950 tabular-nums">
-                        {formatCLP(product.salePriceGross)}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </section>
-
-      {/* PANEL DERECHO: Carrito, Desglose IVA 19% y Cobro */}
-      <section className="flex flex-col bg-white lg:overflow-hidden">
-        {/* Cabecera del Carrito */}
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <ShoppingCart className="h-6 w-6 text-emerald-600" />
-            <h1 className="text-lg font-black text-slate-900">Ticket Actual</h1>
-            <span className="rounded-full bg-slate-900 px-3 py-0.5 text-sm font-bold text-white tabular-nums">
-              {cartUnits} un.
-            </span>
-          </div>
-          {cart.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setCart([]);
-                setCashReceivedInput("");
-                searchInputRef.current?.focus();
-              }}
-              className="cursor-pointer rounded-lg px-3 py-2 text-sm font-bold text-red-700 hover:bg-red-50"
-            >
-              Vaciar
-            </button>
-          )}
-        </div>
-
-        {/* Lista de líneas del carrito */}
-        <div className="min-h-48 flex-1 overflow-y-auto px-4 py-3">
-          {cart.length === 0 ? (
-            <div className="flex h-full min-h-40 flex-col items-center justify-center text-center">
-              <ShoppingCart className="mb-2 h-12 w-12 stroke-[1.5] text-slate-300" />
-              <p className="text-base font-bold text-slate-700">Carrito vacío</p>
-              <p className="mt-1 max-w-xs text-sm text-slate-500">
-                Escanea un código de barras o toca un producto para comenzar a
-                cobrar.
-              </p>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {cart.map((line) => {
-                const product = productsById.get(line.productId);
-                const maxStock = product?.stock ?? line.quantity;
-
-                return (
-                  <div
-                    key={line.productId}
-                    className={`rounded-2xl border-2 p-3 ${
-                      lastTouchedProductId === line.productId
-                        ? "border-emerald-500 bg-emerald-50"
-                        : "border-slate-200 bg-slate-50"
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <div className="line-clamp-2 text-base leading-snug font-bold text-slate-900">
-                          {line.name}
+                    {line.isBulk ? (
+                      <div className="flex items-center gap-2">
+                        <div className="relative">
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0.001"
+                            inputMode="decimal"
+                            name={`qty-${line.productId}`}
+                            aria-label={`Peso en kg de ${line.name}`}
+                            autoComplete="off"
+                            value={line.quantity}
+                            onChange={(e) => {
+                              const val = Number.parseFloat(
+                                e.target.value.replace(",", ".")
+                              );
+                              if (!Number.isNaN(val) && val > 0) {
+                                updateCartQuantity(line.productId, val);
+                              }
+                            }}
+                            className="h-12 w-24 rounded-xl border-2 border-emerald-400 bg-white pr-7 pl-2 text-right text-lg font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
+                          />
+                          <span className="pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs font-extrabold text-slate-500">
+                            kg
+                          </span>
                         </div>
-                        <div className="text-sm text-slate-600 tabular-nums">
-                          {formatCLP(line.unitPriceGross)} c/u (IVA inc.)
-                        </div>
+                        {product && (
+                          <button
+                            type="button"
+                            onClick={() => openBulkWeightModal(product, line)}
+                            className="inline-flex h-12 cursor-pointer items-center gap-1.5 rounded-xl border-2 border-emerald-600 bg-emerald-50 px-3 text-sm font-extrabold text-emerald-900 hover:bg-emerald-100"
+                            title="Ingresar peso en kg o monto exacto en pesos ($)"
+                          >
+                            <Scale className="h-4 w-4" aria-hidden="true" />
+                            <span>kg / $</span>
+                          </button>
+                        )}
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => removeCartLine(line.productId)}
-                        className="cursor-pointer rounded-lg p-2.5 text-slate-500 hover:bg-red-50 hover:text-red-700"
-                        aria-label={`Quitar ${line.name}`}
-                      >
-                        <Trash2 className="h-5 w-5" />
-                      </button>
-                    </div>
-
-                    <div className="mt-2 flex items-center justify-between gap-3">
+                    ) : (
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
                           onClick={() =>
                             updateCartQuantity(line.productId, line.quantity - 1)
                           }
-                          className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100 active:bg-slate-200"
-                          aria-label="Restar 1"
+                          className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-ink hover:bg-slate-100 active:bg-slate-200"
+                          aria-label={`Restar una unidad de ${line.name}`}
                         >
-                          <Minus className="h-5 w-5" />
+                          <Minus className="h-5 w-5" aria-hidden="true" />
                         </button>
                         <input
                           type="number"
                           min={1}
-                          max={maxStock}
+                          max={isUnlimited ? undefined : maxStock}
+                          inputMode="numeric"
+                          name={`qty-${line.productId}`}
+                          aria-label={`Cantidad de ${line.name}`}
+                          autoComplete="off"
                           value={line.quantity}
                           onChange={(e) => {
                             const val = Number.parseInt(e.target.value, 10);
@@ -892,39 +1339,50 @@ export default function CajaPage() {
                               updateCartQuantity(line.productId, val);
                             }
                           }}
-                          className="h-11 w-16 rounded-xl border-2 border-slate-300 bg-white text-center text-lg font-black text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none"
+                          className="h-12 w-16 rounded-xl border-2 border-slate-300 bg-white text-center text-xl font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
                         />
                         <button
                           type="button"
-                          disabled={line.quantity >= maxStock}
+                          disabled={!isUnlimited && line.quantity >= maxStock}
                           onClick={() =>
                             updateCartQuantity(line.productId, line.quantity + 1)
                           }
-                          className="flex h-11 w-11 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100 active:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
-                          aria-label="Sumar 1"
+                          className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-ink hover:bg-slate-100 active:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
+                          aria-label={`Sumar una unidad de ${line.name}`}
                         >
-                          <Plus className="h-5 w-5" />
+                          <Plus className="h-5 w-5" aria-hidden="true" />
                         </button>
-                        <span className="ml-1 hidden text-xs text-slate-500 tabular-nums sm:inline">
-                          máx {maxStock}
-                        </span>
                       </div>
+                    )}
 
-                      <div className="text-xl font-black text-slate-950 tabular-nums">
-                        {formatCLP(line.unitPriceGross * line.quantity)}
-                      </div>
+                    <div className="w-32 text-right text-2xl font-black text-ink tabular-nums">
+                      {formatCLP(lineTotal)}
                     </div>
-                  </div>
+
+                    <button
+                      type="button"
+                      onClick={() => removeCartLine(line.productId)}
+                      className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl text-slate-600 hover:bg-red-50 hover:text-red-700"
+                      aria-label={`Quitar ${line.name} del carrito`}
+                    >
+                      <Trash2 className="h-5 w-5" aria-hidden="true" />
+                    </button>
+                  </li>
                 );
               })}
-            </div>
+            </ul>
           )}
         </div>
+      </section>
 
-        {/* Zona inferior: Total + Pago + Confirmar */}
-        <div className="space-y-3 border-t-2 border-slate-200 bg-slate-50 p-4 lg:max-h-[66%] lg:overflow-y-auto">
+      {/* ZONA DERECHA: panel de cobro */}
+      <aside
+        aria-label="Panel de cobro"
+        className="flex min-h-0 flex-col border-t-2 border-slate-200 bg-white lg:overflow-hidden lg:border-t-0 lg:border-l"
+      >
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 sm:p-5">
           {/* Total a cobrar (Neto + IVA 19% = Total) */}
-          <div className="rounded-2xl bg-slate-900 px-4 py-3 text-white">
+          <div className="rounded-2xl bg-ink px-5 py-4 text-white">
             <div className="flex items-center justify-between text-sm font-medium text-slate-300">
               <span>
                 Neto{" "}
@@ -939,19 +1397,20 @@ export default function CajaPage() {
                 </strong>
               </span>
             </div>
-            <div className="mt-1 flex items-baseline justify-between gap-3">
-              <span className="text-sm font-extrabold tracking-wide text-slate-300 uppercase">
-                Total a cobrar
-              </span>
-              <span className="text-5xl leading-tight font-black tracking-tight tabular-nums">
-                {formatCLP(taxBreakdown.totalAmount)}
-              </span>
+            <div className="mt-2 text-base font-bold text-slate-300">
+              Total a cobrar
+            </div>
+            <div
+              aria-live="polite"
+              className="text-6xl leading-none font-black tracking-tight tabular-nums"
+            >
+              {formatCLP(taxBreakdown.totalAmount)}
             </div>
           </div>
 
-          {/* Selector de Medio de Pago (3 botones principales) */}
-          <div className="grid grid-cols-3 gap-2">
-            {PAYMENT_OPTIONS.map(({ id, label, emoji }) => {
+          {/* Medio de pago */}
+          <div role="group" aria-label="Medio de pago" className="grid grid-cols-3 gap-2.5">
+            {PAYMENT_OPTIONS.map(({ id, label, icon: Icon }) => {
               const selected = paymentMethod === id;
               return (
                 <button
@@ -969,29 +1428,27 @@ export default function CajaPage() {
                       setTimeout(() => mixedCashInputRef.current?.focus(), 20);
                     }
                   }}
-                  className={`flex h-16 cursor-pointer flex-col items-center justify-center gap-0.5 rounded-xl border-2 px-2 text-sm font-black transition-colors ${
+                  className={`flex h-20 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-2xl border-2 px-2 text-base font-extrabold transition-colors ${
                     selected
-                      ? "border-emerald-700 bg-emerald-600 text-white shadow-sm"
-                      : "border-slate-300 bg-white text-slate-800 hover:border-slate-500 active:bg-slate-100"
+                      ? "border-royal bg-royal text-white shadow-sm"
+                      : "border-slate-300 bg-white text-ink hover:border-royal hover:bg-blue-50 active:bg-blue-100"
                   }`}
                 >
-                  <span className="text-xl leading-none" aria-hidden="true">
-                    {emoji}
-                  </span>
+                  <Icon className="h-6 w-6" aria-hidden="true" />
                   <span>{label}</span>
                 </button>
               );
             })}
           </div>
 
-          {/* Subcategoría Débito / Crédito cuando se elige Tarjeta */}
+          {/* Tarjeta: Débito / Crédito */}
           {paymentMethod === "card" && (
-            <div className="space-y-2 rounded-xl border-2 border-slate-200 bg-white p-3">
-              <div className="flex items-center justify-between text-xs font-extrabold uppercase tracking-wide text-slate-600">
-                <span>Tipo de Tarjeta</span>
-                <span className="text-emerald-700">Total exacto • Sin vuelto</span>
+            <div className="space-y-2.5 rounded-2xl border-2 border-slate-200 bg-canvas p-3.5">
+              <div className="flex items-center justify-between text-sm font-bold text-slate-700">
+                <span>Tipo de tarjeta</span>
+                <span className="text-emerald-800">Total exacto, sin vuelto</span>
               </div>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 {(["debit", "credit"] as const).map((ct) => {
                   const active = cardType === ct;
                   return (
@@ -1000,13 +1457,13 @@ export default function CajaPage() {
                       type="button"
                       aria-pressed={active}
                       onClick={() => setCardType(ct)}
-                      className={`flex h-12 cursor-pointer items-center justify-center gap-2 rounded-xl border-2 text-base font-black transition-colors ${
+                      className={`flex h-14 cursor-pointer items-center justify-center gap-2 rounded-xl border-2 text-lg font-extrabold transition-colors ${
                         active
-                          ? "border-slate-900 bg-slate-900 text-white shadow-xs"
-                          : "border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-500"
+                          ? "border-pizarra bg-pizarra text-white"
+                          : "border-slate-300 bg-white text-ink hover:border-slate-500"
                       }`}
                     >
-                      <CreditCard className="h-4 w-4" />
+                      <CreditCard className="h-5 w-5" aria-hidden="true" />
                       {CARD_TYPE_LABELS[ct]}
                     </button>
                   );
@@ -1015,25 +1472,30 @@ export default function CajaPage() {
             </div>
           )}
 
-          {/* Calculadora automática de Pago Mixto (Efectivo + Tarjeta Débito/Crédito) */}
+          {/* Pago mixto: efectivo + tarjeta */}
           {paymentMethod === "mixed" && (
-            <div className="space-y-2.5 rounded-xl border-2 border-slate-200 bg-white p-3">
+            <div className="space-y-3 rounded-2xl border-2 border-slate-200 bg-canvas p-3.5">
               <div className="flex items-center gap-3">
                 <label
                   htmlFor="mixed-cash-amount"
-                  className="shrink-0 text-sm font-extrabold text-slate-800"
+                  className="shrink-0 text-sm font-bold text-ink"
                 >
-                  Monto en Efectivo
+                  Paga en efectivo
                 </label>
                 <div className="relative flex-1">
-                  <span className="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-xl font-bold text-slate-500">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-xl font-bold text-slate-500"
+                  >
                     $
                   </span>
                   <input
                     id="mixed-cash-amount"
+                    name="mixed-cash"
                     ref={mixedCashInputRef}
                     type="text"
                     inputMode="numeric"
+                    autoComplete="off"
                     value={mixedCashInput}
                     onChange={(e) =>
                       setMixedCashInput(e.target.value.replace(/[^\d]/g, ""))
@@ -1049,12 +1511,11 @@ export default function CajaPage() {
                         ? String(Math.floor(totalGross / 2 / 100) * 100)
                         : "0"
                     }
-                    className="h-14 w-full rounded-xl border-2 border-slate-300 bg-slate-50 pr-4 pl-9 text-right text-2xl font-black text-slate-950 tabular-nums focus:border-emerald-600 focus:bg-white focus:outline-none"
+                    className="h-14 w-full rounded-xl border-2 border-slate-300 bg-white pr-4 pl-9 text-right text-2xl font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
                   />
                 </div>
               </div>
 
-              {/* Botones rápidos de billetes menores al total */}
               <div className="grid grid-cols-5 gap-1.5">
                 {CHILEAN_BILLS.map((bill) => {
                   const disabledBill = totalGross <= bill;
@@ -1064,7 +1525,7 @@ export default function CajaPage() {
                       type="button"
                       disabled={disabledBill}
                       onClick={() => setMixedCashInput(String(bill))}
-                      className="h-10 cursor-pointer rounded-lg border border-slate-300 bg-slate-50 text-xs font-extrabold text-slate-800 tabular-nums hover:border-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-35"
+                      className="h-11 cursor-pointer rounded-lg border-2 border-slate-300 bg-white text-xs font-extrabold text-ink tabular-nums hover:border-royal hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       {formatCLP(bill)}
                     </button>
@@ -1072,8 +1533,7 @@ export default function CajaPage() {
                 })}
               </div>
 
-              {/* Selector Débito / Crédito para el saldo */}
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-2 gap-2.5">
                 {(["debit", "credit"] as const).map((ct) => {
                   const active = cardType === ct;
                   return (
@@ -1082,62 +1542,69 @@ export default function CajaPage() {
                       type="button"
                       aria-pressed={active}
                       onClick={() => setCardType(ct)}
-                      className={`flex h-11 cursor-pointer items-center justify-center gap-1.5 rounded-xl border-2 text-sm font-black transition-colors ${
+                      className={`flex h-12 cursor-pointer items-center justify-center gap-1.5 rounded-xl border-2 text-sm font-extrabold transition-colors ${
                         active
-                          ? "border-slate-900 bg-slate-900 text-white"
-                          : "border-slate-300 bg-slate-50 text-slate-700 hover:border-slate-500"
+                          ? "border-pizarra bg-pizarra text-white"
+                          : "border-slate-300 bg-white text-ink hover:border-slate-500"
                       }`}
                     >
-                      <CreditCard className="h-4 w-4" />
+                      <CreditCard className="h-4 w-4" aria-hidden="true" />
                       Saldo con {CARD_TYPE_LABELS[ct]}
                     </button>
                   );
                 })}
               </div>
 
-              {/* Resultado dinámico: Restante a cobrar en Tarjeta o alerta de validación */}
               {totalGross > 0 && parsedMixedCash >= totalGross ? (
-                <div className="rounded-xl border-2 border-red-300 bg-red-50 px-3.5 py-2.5 text-xs font-extrabold text-red-800">
+                <div
+                  role="alert"
+                  className="rounded-xl border-2 border-red-300 bg-red-50 px-3.5 py-2.5 text-sm font-bold text-red-800"
+                >
                   El efectivo debe ser menor al total ({formatCLP(totalGross)}).
                   Si cubre todo, usa el botón Efectivo.
                 </div>
               ) : totalGross > 0 && parsedMixedCash > 0 ? (
-                <div className="flex items-center justify-between gap-2 rounded-xl border-2 border-sky-500 bg-sky-50 px-4 py-2.5 text-sky-950">
-                  <span className="text-xs font-extrabold uppercase tracking-wide">
-                    Restante a cobrar en Tarjeta ({CARD_TYPE_LABELS[cardType]})
+                <div className="flex items-center justify-between gap-2 rounded-xl border-2 border-sky-600 bg-sky-50 px-4 py-2.5 text-sky-950">
+                  <span className="text-sm font-bold">
+                    Resto en tarjeta ({CARD_TYPE_LABELS[cardType]})
                   </span>
                   <span className="text-3xl leading-tight font-black text-sky-900 tabular-nums">
                     {formatCLP(mixedCardRemaining)}
                   </span>
                 </div>
               ) : (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-900">
-                  Ingresa cuánto paga en efectivo (mayor a $0 y menor a{" "}
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-950">
+                  Ingresa cuánto paga en efectivo (más de $0 y menos de{" "}
                   {formatCLP(totalGross)}).
                 </div>
               )}
             </div>
           )}
 
-          {/* Sección de Efectivo y Billetes Chilenos */}
+          {/* Efectivo: recibido, billetes y vuelto */}
           {paymentMethod === "cash" && (
-            <div className="space-y-2.5">
+            <div className="space-y-3">
               <div className="flex items-center gap-3">
                 <label
                   htmlFor="cash-received"
-                  className="shrink-0 text-sm font-extrabold text-slate-800"
+                  className="shrink-0 text-sm font-bold text-ink"
                 >
                   Efectivo recibido
                 </label>
                 <div className="relative flex-1">
-                  <span className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-xl font-bold text-slate-500">
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-xl font-bold text-slate-500"
+                  >
                     $
                   </span>
                   <input
                     id="cash-received"
+                    name="cash-received"
                     ref={cashInputRef}
                     type="text"
                     inputMode="numeric"
+                    autoComplete="off"
                     value={cashReceivedInput}
                     onChange={(e) =>
                       setCashReceivedInput(e.target.value.replace(/[^\d]/g, ""))
@@ -1149,18 +1616,17 @@ export default function CajaPage() {
                       }
                     }}
                     placeholder={totalGross > 0 ? String(totalGross) : "0"}
-                    className="h-14 w-full rounded-xl border-2 border-slate-300 bg-white pr-4 pl-9 text-right text-2xl font-black text-slate-950 tabular-nums focus:border-emerald-600 focus:outline-none"
+                    className="h-14 w-full rounded-xl border-2 border-slate-300 bg-white pr-4 pl-9 text-right text-2xl font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
                   />
                 </div>
               </div>
 
-              {/* Botones rápidos de billetes chilenos */}
               <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
                   disabled={totalGross === 0}
                   onClick={() => setCashReceivedInput(String(totalGross))}
-                  className="h-13 cursor-pointer rounded-xl border-2 border-emerald-600 bg-emerald-50 text-lg font-black text-emerald-900 hover:bg-emerald-100 active:bg-emerald-200 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="h-14 cursor-pointer rounded-xl border-2 border-emerald-700 bg-emerald-50 text-lg font-black text-emerald-900 hover:bg-emerald-100 active:bg-emerald-200 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Exacto
                 </button>
@@ -1170,59 +1636,58 @@ export default function CajaPage() {
                     type="button"
                     disabled={totalGross === 0}
                     onClick={() => setCashReceivedInput(String(bill))}
-                    className="h-13 cursor-pointer rounded-xl border-2 border-slate-300 bg-white text-lg font-extrabold text-slate-900 tabular-nums hover:border-slate-500 hover:bg-slate-100 active:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
+                    className="h-14 cursor-pointer rounded-xl border-2 border-slate-300 bg-white text-lg font-extrabold text-ink tabular-nums hover:border-royal hover:bg-blue-50 active:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     {formatCLP(bill)}
                   </button>
                 ))}
               </div>
 
-              {/* Vuelto / Faltante */}
-              {totalGross > 0 && cashShortfall > 0 && (
-                <div className="flex items-center justify-between rounded-xl border-2 border-red-300 bg-red-50 px-4 py-2.5 text-red-800">
-                  <span className="text-sm font-extrabold uppercase">
-                    Falta efectivo
-                  </span>
-                  <span className="text-2xl font-black tabular-nums">
-                    {formatCLP(cashShortfall)}
-                  </span>
-                </div>
-              )}
+              <div aria-live="polite">
+                {totalGross > 0 && cashShortfall > 0 && (
+                  <div className="flex items-center justify-between rounded-xl border-2 border-red-300 bg-red-50 px-4 py-2.5 text-red-800">
+                    <span className="text-sm font-bold">Falta efectivo</span>
+                    <span className="text-2xl font-black tabular-nums">
+                      {formatCLP(cashShortfall)}
+                    </span>
+                  </div>
+                )}
 
-              {totalGross > 0 && parsedCashReceived >= totalGross && (
-                <div className="flex items-center justify-between rounded-xl border-2 border-emerald-500 bg-emerald-50 px-4 py-2.5 text-emerald-950">
-                  <span className="text-sm font-extrabold tracking-wide uppercase">
-                    Vuelto a entregar
-                  </span>
-                  <span className="text-4xl leading-tight font-black text-emerald-800 tabular-nums">
-                    {formatCLP(changeAmount)}
-                  </span>
-                </div>
-              )}
+                {totalGross > 0 && parsedCashReceived >= totalGross && (
+                  <div className="flex items-center justify-between rounded-xl border-2 border-emerald-700 bg-emerald-50 px-4 py-2.5 text-emerald-950">
+                    <span className="text-sm font-bold">Vuelto a entregar</span>
+                    <span className="text-4xl leading-tight font-black text-emerald-900 tabular-nums">
+                      {formatCLP(changeAmount)}
+                    </span>
+                  </div>
+                )}
+              </div>
             </div>
           )}
+        </div>
 
-          {/* Botón Principal: Confirmar Cobro */}
+        {/* Botón principal de cobro, siempre visible */}
+        <div className="border-t-2 border-slate-200 bg-white p-4 sm:p-5">
           <button
             type="button"
             disabled={!canConfirmSale}
             onClick={() => void handleConfirmSale()}
-            className="flex h-16 w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl bg-emerald-600 px-5 text-xl font-black text-white shadow-md hover:bg-emerald-700 active:bg-emerald-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600 disabled:shadow-none"
+            className="flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-3 rounded-2xl bg-cta px-5 text-2xl font-black text-white shadow-md hover:bg-emerald-800 active:bg-emerald-900 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none"
           >
-            <CheckCircle2 className="h-7 w-7" />
+            <CheckCircle2 className="h-8 w-8" aria-hidden="true" />
             <span>
               {isSubmitting
-                ? "Registrando cobro..."
-                : `Confirmar Cobro ${formatCLP(totalGross)}`}
+                ? "Registrando cobro…"
+                : `Cobrar ${formatCLP(totalGross)}`}
             </span>
             {!isSubmitting && (
-              <kbd className="hidden rounded bg-black/20 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
+              <kbd className="hidden rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
                 F12
               </kbd>
             )}
           </button>
         </div>
-      </section>
+      </aside>
 
       {/* Modal Post-Cobro: Vuelto en grande y confirmación instantánea */}
       {completedSale && (
@@ -1349,6 +1814,272 @@ export default function CajaPage() {
           </div>
         </div>
       )}
+      {/* Modal rápido de Peso (kg) o Monto en Pesos ($) para productos a granel (is_bulk = true) */}
+      {bulkModalProduct && (() => {
+        const pricePerKg = bulkModalProduct.salePriceGross;
+        const parsedKg = Number.parseFloat(bulkWeightInput.replace(",", "."));
+        const parsedPesos = Number.parseInt(
+          bulkAmountInput.replace(/[^\d]/g, ""),
+          10
+        );
+
+        const effectiveKg =
+          bulkInputMode === "amount"
+            ? Number.isFinite(parsedPesos) && parsedPesos > 0 && pricePerKg > 0
+              ? Math.max(0.001, Math.round((parsedPesos / pricePerKg) * 1000) / 1000)
+              : 0
+            : Number.isFinite(parsedKg) && parsedKg > 0
+              ? Math.round(parsedKg * 1000) / 1000
+              : 0;
+
+        const effectiveTotal =
+          bulkInputMode === "amount"
+            ? Number.isFinite(parsedPesos) && parsedPesos > 0
+              ? parsedPesos
+              : 0
+            : effectiveKg > 0
+              ? Math.round(effectiveKg * pricePerKg)
+              : 0;
+
+        const canSubmitBulk = effectiveKg > 0 && effectiveTotal > 0;
+
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-[1px]">
+            <div className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-4 text-white">
+                <div className="flex items-center gap-2.5">
+                  <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500 text-slate-950">
+                    <Scale className="h-5 w-5" />
+                  </div>
+                  <div>
+                    <h2 className="text-base font-black leading-tight">
+                      {bulkModalProduct.name}
+                    </h2>
+                    <p className="text-xs font-semibold text-emerald-300 tabular-nums">
+                      {formatCLP(pricePerKg)} por kilo · Venta a granel
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBulkModalProduct(null);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="cursor-pointer rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+                  aria-label="Cerrar calculadora de peso"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!canSubmitBulk) return;
+                  confirmBulkProductToCart(
+                    bulkModalProduct,
+                    effectiveKg,
+                    bulkInputMode === "amount" ? effectiveTotal : undefined
+                  );
+                }}
+                className="space-y-4 p-5"
+              >
+                {/* Conmutador: Por Monto ($ CLP) vs Por Peso (kg) */}
+                <div className="grid grid-cols-2 gap-2 rounded-2xl bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkInputMode("amount");
+                      setTimeout(() => bulkInputRef.current?.focus(), 20);
+                    }}
+                    className={`cursor-pointer rounded-xl py-2.5 text-sm font-black transition-colors ${
+                      bulkInputMode === "amount"
+                        ? "bg-emerald-600 text-white shadow-xs"
+                        : "text-slate-700 hover:text-slate-950"
+                    }`}
+                  >
+                    💵 Por Monto ($)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkInputMode("weight");
+                      setTimeout(() => bulkInputRef.current?.focus(), 20);
+                    }}
+                    className={`cursor-pointer rounded-xl py-2.5 text-sm font-black transition-colors ${
+                      bulkInputMode === "weight"
+                        ? "bg-slate-900 text-white shadow-xs"
+                        : "text-slate-700 hover:text-slate-950"
+                    }`}
+                  >
+                    ⚖️ Por Peso (kg)
+                  </button>
+                </div>
+
+                {bulkInputMode === "amount" ? (
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="bulk-amount-input"
+                        className="mb-1.5 block text-sm font-bold text-slate-700"
+                      >
+                        ¿Cuánto pidió el cliente en pesos?
+                      </label>
+                      <div className="relative">
+                        <span className="pointer-events-none absolute inset-y-0 left-4 flex items-center text-2xl font-black text-slate-400">
+                          $
+                        </span>
+                        <input
+                          id="bulk-amount-input"
+                          ref={bulkInputRef}
+                          type="text"
+                          inputMode="numeric"
+                          autoComplete="off"
+                          value={bulkAmountInput}
+                          onChange={(e) => {
+                            const digits = e.target.value.replace(/[^\d]/g, "");
+                            setBulkAmountInput(digits);
+                            const p = digits ? Number.parseInt(digits, 10) : 0;
+                            if (p > 0 && pricePerKg > 0) {
+                              setBulkWeightInput(
+                                String(Math.round((p / pricePerKg) * 1000) / 1000)
+                              );
+                            } else {
+                              setBulkWeightInput("");
+                            }
+                          }}
+                          placeholder="Ej. 1000"
+                          className="h-16 w-full rounded-2xl border-2 border-emerald-500 bg-white pr-4 pl-10 text-right text-3xl font-black text-slate-950 tabular-nums focus:outline-none focus:ring-4 focus:ring-emerald-500/20"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-2">
+                      {[500, 1000, 2000, 3000].map((amt) => (
+                        <button
+                          key={amt}
+                          type="button"
+                          onClick={() => {
+                            setBulkAmountInput(String(amt));
+                            if (pricePerKg > 0) {
+                              setBulkWeightInput(
+                                String(Math.round((amt / pricePerKg) * 1000) / 1000)
+                              );
+                            }
+                          }}
+                          className="h-11 cursor-pointer rounded-xl border-2 border-slate-200 bg-slate-50 text-sm font-extrabold text-slate-900 tabular-nums hover:border-emerald-500 hover:bg-emerald-50"
+                        >
+                          {formatCLP(amt)}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    <div>
+                      <label
+                        htmlFor="bulk-weight-input"
+                        className="mb-1.5 block text-sm font-bold text-slate-700"
+                      >
+                        Peso en balanza (kilogramos)
+                      </label>
+                      <div className="relative">
+                        <input
+                          id="bulk-weight-input"
+                          ref={bulkInputRef}
+                          type="text"
+                          inputMode="decimal"
+                          autoComplete="off"
+                          value={bulkWeightInput}
+                          onChange={(e) => {
+                            const cleaned = e.target.value
+                              .replace(",", ".")
+                              .replace(/[^0-9.]/g, "");
+                            setBulkWeightInput(cleaned);
+                            const kg = Number.parseFloat(cleaned);
+                            if (Number.isFinite(kg) && kg > 0) {
+                              setBulkAmountInput(
+                                String(Math.round(kg * pricePerKg))
+                              );
+                            } else {
+                              setBulkAmountInput("");
+                            }
+                          }}
+                          placeholder="Ej. 0.45"
+                          className="h-16 w-full rounded-2xl border-2 border-slate-900 bg-white pr-14 pl-4 text-right text-3xl font-black text-slate-950 tabular-nums focus:outline-none focus:ring-4 focus:ring-slate-900/15"
+                        />
+                        <span className="pointer-events-none absolute inset-y-0 right-4 flex items-center text-lg font-black text-slate-500">
+                          kg
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-4 gap-2">
+                      {[0.25, 0.5, 0.75, 1].map((kg) => (
+                        <button
+                          key={kg}
+                          type="button"
+                          onClick={() => {
+                            setBulkWeightInput(String(kg));
+                            setBulkAmountInput(
+                              String(Math.round(kg * pricePerKg))
+                            );
+                          }}
+                          className="h-11 cursor-pointer rounded-xl border-2 border-slate-200 bg-slate-50 text-sm font-extrabold text-slate-900 tabular-nums hover:border-slate-900 hover:bg-slate-100"
+                        >
+                          {kg} kg
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Resultado calculado en vivo */}
+                <div className="grid grid-cols-2 gap-3 rounded-2xl border-2 border-emerald-200 bg-emerald-50 p-3.5 text-center">
+                  <div>
+                    <div className="text-[11px] font-extrabold uppercase text-emerald-900/70">
+                      Peso calculado
+                    </div>
+                    <div className="mt-0.5 text-2xl font-black text-slate-950 tabular-nums">
+                      {effectiveKg > 0 ? `${formatWeightKg(effectiveKg)} kg` : "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[11px] font-extrabold uppercase text-emerald-900/70">
+                      Total a cobrar
+                    </div>
+                    <div className="mt-0.5 text-2xl font-black text-emerald-800 tabular-nums">
+                      {effectiveTotal > 0 ? formatCLP(effectiveTotal) : "—"}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBulkModalProduct(null);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="h-12 cursor-pointer rounded-xl border-2 border-slate-300 bg-white text-sm font-extrabold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancelar (Esc)
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!canSubmitBulk}
+                    className="h-12 cursor-pointer rounded-xl bg-emerald-600 text-base font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+                  >
+                    Agregar (Enter)
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Escáner de código de barras con cámara trasera (funciona 100% offline sobre Dexie.js) */}
       <BarcodeCameraScanner
         open={cameraScannerOpen}

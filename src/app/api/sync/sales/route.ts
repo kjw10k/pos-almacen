@@ -103,25 +103,63 @@ export async function POST(request: NextRequest) {
         (a, b) => a - b
       );
 
-      // 3. Descuento atómico con guarda WHERE stock >= qty (y CHECK (stock >= 0) en Postgres)
+      // 3. Consultar productos involucrados y descontar stock atómicamente solo si unlimited_stock = false
+      const targetRows = await tx
+        .select({
+          id: products.id,
+          name: products.name,
+          stock: products.stock,
+          unlimitedStock: products.unlimitedStock,
+          isBulk: products.isBulk,
+        })
+        .from(products)
+        .where(
+          and(
+            eq(products.storeId, store.id),
+            inArray(products.id, orderedProductIds)
+          )
+        );
+
+      const targetMap = new Map(targetRows.map((p) => [p.id, p]));
       const stockAfterByProduct = new Map<number, number>();
+      const trackedStockMovements: Array<{
+        productId: number;
+        stockDelta: number;
+        stockAfter: number;
+        unitCostNet: number;
+      }> = [];
       const failedProductIds: number[] = [];
 
       for (const productId of orderedProductIds) {
         const entry = qtyByProduct.get(productId);
         if (!entry) continue;
 
+        const targetProd = targetMap.get(productId);
+        if (!targetProd) {
+          failedProductIds.push(productId);
+          continue;
+        }
+
+        // Productos con Stock Ilimitado (perecibles / granel): nunca bloquean ni descuentan stock
+        if (targetProd.unlimitedStock) {
+          continue;
+        }
+
+        const stockDelta = targetProd.isBulk
+          ? Math.max(1, Math.round(entry.qty))
+          : Math.round(entry.qty);
+
         const updatedRows = await tx
           .update(products)
           .set({
-            stock: sql`${products.stock} - ${entry.qty}`,
+            stock: sql`${products.stock} - ${stockDelta}`,
             updatedAt: sql`now()`,
           })
           .where(
             and(
               eq(products.id, productId),
               eq(products.storeId, store.id),
-              sql`${products.stock} >= ${entry.qty}`
+              sql`${products.stock} >= ${stockDelta}`
             )
           )
           .returning({
@@ -133,6 +171,12 @@ export async function POST(request: NextRequest) {
           failedProductIds.push(productId);
         } else {
           stockAfterByProduct.set(productId, updatedRows[0].stock);
+          trackedStockMovements.push({
+            productId,
+            stockDelta,
+            stockAfter: updatedRows[0].stock,
+            unitCostNet: entry.unitCostNet,
+          });
         }
       }
 
@@ -208,28 +252,27 @@ export async function POST(request: NextRequest) {
           barcodeSnapshot: item.barcodeSnapshot,
           unitCostNetSnapshot: item.unitCostNetSnapshot,
           unitPriceGross: item.unitPriceGross,
-          quantity: item.quantity,
+          quantity: item.quantity.toFixed(3),
           lineTotalGross: item.lineTotalGross,
         }))
       );
 
-      // 6. Registrar movimientos inmutables en Kardex (stock_movements)
-      await tx.insert(stockMovements).values(
-        orderedProductIds.map((productId) => {
-          const entry = qtyByProduct.get(productId)!;
-          return {
+      // 6. Registrar movimientos inmutables en Kardex (solo para productos con stock controlado)
+      if (trackedStockMovements.length > 0) {
+        await tx.insert(stockMovements).values(
+          trackedStockMovements.map((mov) => ({
             storeId: store.id,
-            productId,
+            productId: mov.productId,
             movementType: "sale" as const,
-            quantityDelta: -entry.qty,
-            stockAfter: stockAfterByProduct.get(productId) ?? 0,
-            unitCostNet: entry.unitCostNet,
+            quantityDelta: -mov.stockDelta,
+            stockAfter: mov.stockAfter,
+            unitCostNet: mov.unitCostNet,
             referenceType: "sale",
             referenceId: insertedSale.id,
             note: `Venta POS #${insertedSale.id}`,
-          };
-        })
-      );
+          }))
+        );
+      }
 
       return {
         status: "synced" as const,

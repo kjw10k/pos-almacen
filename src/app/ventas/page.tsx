@@ -356,7 +356,7 @@ export default function VentasPage() {
         <div>
           <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
             <ReceiptText className="h-8 w-8 text-emerald-600" />
-            Historial de Ventas
+            Historial y Estadísticas de Ventas
           </h1>
           <p className="mt-1 text-base text-slate-600">
             Consolida automáticamente ventas sincronizadas en Neon y ventas
@@ -677,7 +677,9 @@ export default function VentasPage() {
                                 )}
                               </td>
                               <td className="py-2 text-right font-bold tabular-nums">
-                                {item.quantity}
+                                {Number.isInteger(item.quantity)
+                                  ? item.quantity
+                                  : `${item.quantity.toLocaleString("es-CL", { maximumFractionDigits: 3 })} kg`}
                               </td>
                               <td className="py-2 text-right tabular-nums text-slate-600">
                                 {formatCLP(item.unitPriceGross)}

@@ -45,6 +45,8 @@ export async function GET(request: NextRequest) {
         targetMarginPercent: products.targetMarginPercent,
         stock: products.stock,
         minStock: products.minStock,
+        unlimitedStock: products.unlimitedStock,
+        isBulk: products.isBulk,
         isActive: products.isActive,
         updatedAt: products.updatedAt,
       })

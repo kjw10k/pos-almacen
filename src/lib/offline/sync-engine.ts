@@ -253,6 +253,8 @@ async function remapTempProductIdInDexie(params: {
                 targetMarginPercent: localProd.targetMarginPercent,
                 stock: localProd.stock,
                 minStock: localProd.minStock,
+                unlimitedStock: localProd.unlimitedStock,
+                isBulk: localProd.isBulk,
                 isActive: localProd.isActive,
                 clientProductId: clientProductId ?? localProd.clientProductId,
                 isPendingSync: preserveLocalState,
@@ -597,7 +599,9 @@ async function pullCatalogDeltaInternal(): Promise<void> {
   const needsSchemaBackfill =
     localProductsSample.length > 0 &&
     (localProductsSample[0].pricingMode === undefined ||
-      localProductsSample[0].familyGroup === undefined);
+      localProductsSample[0].familyGroup === undefined ||
+      localProductsSample[0].unlimitedStock === undefined ||
+      localProductsSample[0].isBulk === undefined);
   const since =
     localProductsSample.length > 0 && !needsSchemaBackfill && lastMeta?.value
       ? lastMeta.value

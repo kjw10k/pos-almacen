@@ -40,6 +40,8 @@ function serializeProduct(row: {
   targetMarginPercent: number;
   stock: number;
   minStock: number;
+  unlimitedStock: boolean;
+  isBulk: boolean;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -56,6 +58,8 @@ function serializeProduct(row: {
     targetMarginPercent: row.targetMarginPercent,
     stock: row.stock,
     minStock: row.minStock,
+    unlimitedStock: row.unlimitedStock,
+    isBulk: row.isBulk,
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -184,8 +188,10 @@ export async function POST(request: NextRequest) {
             salePriceGross: data.salePriceGross,
             pricingMode: data.pricingMode,
             targetMarginPercent: data.targetMarginPercent,
-            stock: data.stock,
-            minStock: data.minStock,
+            stock: data.unlimitedStock ? 0 : data.stock,
+            minStock: data.unlimitedStock ? 0 : data.minStock,
+            unlimitedStock: data.unlimitedStock,
+            isBulk: data.isBulk,
             isActive: true,
           })
           .returning();
@@ -235,7 +241,9 @@ export async function POST(request: NextRequest) {
             salePriceGross: data.salePriceGross,
             pricingMode: data.pricingMode,
             targetMarginPercent: data.targetMarginPercent,
-            minStock: data.minStock,
+            minStock: data.unlimitedStock ? 0 : data.minStock,
+            unlimitedStock: data.unlimitedStock,
+            isBulk: data.isBulk,
             ...(typeof data.isActive === "boolean"
               ? { isActive: data.isActive }
               : {}),

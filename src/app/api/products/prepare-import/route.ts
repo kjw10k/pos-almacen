@@ -4,6 +4,10 @@ import { z } from "zod";
 import { db } from "@/db";
 import { products } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  classifyEleventaProduct,
+  isEleventaJunkRow,
+} from "@/lib/eleventa-import-rules";
 import { standardizeProductNamesWithGemini } from "@/lib/gemini-names";
 import {
   areVariantsCompatible,
@@ -53,6 +57,9 @@ export interface PreparedImportMatchResult {
   originalName: string;
   standardizedName: string;
   familyGroup: string | null;
+  unlimitedStock: boolean;
+  isBulk: boolean;
+  discardedJunk?: boolean;
   action: "update_existing" | "create_new";
   matchReason: "barcode" | "name_similarity" | "none";
   matchConfidence: number;
@@ -98,15 +105,23 @@ export async function POST(request: NextRequest) {
 
   try {
     const store = await getActiveStore();
-    const inputItems = parsed.data.items;
+    const rawItems = parsed.data.items;
+
+    // Filtrar en servidor cualquier fila basura que llegara directa al endpoint
+    const inputItems = rawItems.filter(
+      (item) => !isEleventaJunkRow(item.barcode, item.rawName)
+    );
 
     // Paso 1 obligatorio: Limpieza y agrupación por familia con gemini-4-hydrogen
-    const aiResult = await standardizeProductNamesWithGemini(
-      inputItems.map((item) => ({
-        id: item.rowId,
-        rawName: item.rawName,
-      }))
-    );
+    const aiResult =
+      inputItems.length > 0
+        ? await standardizeProductNamesWithGemini(
+            inputItems.map((item) => ({
+              id: item.rowId,
+              rawName: item.rawName,
+            }))
+          )
+        : { results: [], modelUsed: "gemini-helium" };
 
     const aiByRowId = new Map(aiResult.results.map((r) => [r.id, r]));
 
@@ -214,11 +229,21 @@ export async function POST(request: NextRequest) {
         }
       }
 
+      const classification = classifyEleventaProduct(
+        `${item.rawName} ${standardizedName}`
+      );
+      const originalClass = classifyEleventaProduct(item.rawName);
+      const finalClass = originalClass.unlimitedStock
+        ? originalClass
+        : classification;
+
       results.push({
         rowId: item.rowId,
         originalName: item.rawName,
         standardizedName,
         familyGroup,
+        unlimitedStock: finalClass.unlimitedStock,
+        isBulk: finalClass.isBulk,
         action: matchedProduct ? "update_existing" : "create_new",
         matchReason,
         matchConfidence,

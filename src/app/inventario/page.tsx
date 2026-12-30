@@ -16,6 +16,8 @@ import {
   Percent,
   Plus,
   RefreshCw,
+  Save,
+  Scale,
   Search,
   Sparkles,
   Tag,
@@ -25,6 +27,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  bulkUpdateQuickPricesAction,
   clearStoreInventoryAction,
   createProductAction,
   deleteProductsAction,
@@ -67,7 +70,7 @@ import {
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
 
-type FilterMode = "active" | "low_stock" | "all";
+type FilterMode = "active" | "perishables" | "low_stock" | "all";
 
 const MOVEMENT_TYPE_LABELS: Record<
   string,
@@ -124,9 +127,20 @@ export default function InventarioPage() {
   const [formTargetMarginPercent, setFormTargetMarginPercent] = useState("30");
   const [formStock, setFormStock] = useState("0");
   const [formMinStock, setFormMinStock] = useState("5");
+  const [formUnlimitedStock, setFormUnlimitedStock] = useState(false);
+  const [formIsBulk, setFormIsBulk] = useState(false);
   const [formIsActive, setFormIsActive] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
   const [formSaving, setFormSaving] = useState(false);
+
+  // Lista Rápida de Precios (Pestaña '🥬 Precios Granel / Perecibles')
+  const [quickPriceEdits, setQuickPriceEdits] = useState<
+    Record<number, string>
+  >({});
+  const [quickBulkEdits, setQuickBulkEdits] = useState<Record<number, boolean>>(
+    {}
+  );
+  const [savingQuickPrices, setSavingQuickPrices] = useState(false);
 
   // Selección múltiple y Edición Masiva de Precios en Lote
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -294,9 +308,12 @@ export default function InventarioPage() {
 
     return all.filter((p) => {
       if (filterMode === "active" && !p.isActive) return false;
+      if (filterMode === "perishables" && (!p.isActive || !p.unlimitedStock)) {
+        return false;
+      }
       if (
         filterMode === "low_stock" &&
-        (!p.isActive || p.stock > p.minStock)
+        (!p.isActive || Boolean(p.unlimitedStock) || p.stock > p.minStock)
       ) {
         return false;
       }
@@ -308,6 +325,51 @@ export default function InventarioPage() {
       );
     });
   }, [products, search, filterMode]);
+
+  const perishableProducts = useMemo(() => {
+    const all = products ?? [];
+    const q = normalizeText(search);
+    return all.filter((p) => {
+      if (!p.isActive || !p.unlimitedStock) return false;
+      if (!q) return true;
+      return (
+        normalizeText(p.name).includes(q) ||
+        (p.barcode !== null && p.barcode.toLowerCase().includes(q)) ||
+        (p.familyGroup != null && normalizeText(p.familyGroup).includes(q))
+      );
+    });
+  }, [products, search]);
+
+  const dirtyQuickPriceChanges = useMemo(() => {
+    const changes: Array<{
+      product: LocalProduct;
+      nextPrice: number;
+      nextIsBulk: boolean;
+    }> = [];
+    for (const prod of products ?? []) {
+      if (!prod.isActive || !prod.unlimitedStock) continue;
+      const rawPrice = quickPriceEdits[prod.id];
+      const nextPrice =
+        rawPrice !== undefined ? parseIntField(rawPrice) : prod.salePriceGross;
+      const nextIsBulk =
+        quickBulkEdits[prod.id] !== undefined
+          ? quickBulkEdits[prod.id]
+          : Boolean(prod.isBulk);
+      if (
+        (rawPrice !== undefined && nextPrice !== prod.salePriceGross) ||
+        (quickBulkEdits[prod.id] !== undefined &&
+          nextIsBulk !== Boolean(prod.isBulk))
+      ) {
+        changes.push({ product: prod, nextPrice, nextIsBulk });
+      }
+    }
+    return changes;
+  }, [products, quickPriceEdits, quickBulkEdits]);
+
+  const hasInvalidQuickPrice = useMemo(
+    () => dirtyQuickPriceChanges.some((c) => c.nextPrice < 1),
+    [dirtyQuickPriceChanges]
+  );
 
   // Familias existentes para autocompletado + detector de precios desfasados por familia
   const existingFamilies = useMemo(() => {
@@ -327,13 +389,17 @@ export default function InventarioPage() {
 
   const kpis = useMemo(() => {
     const active = (products ?? []).filter((p) => p.isActive);
-    const lowStockCount = active.filter((p) => p.stock <= p.minStock).length;
+    const unlimitedCount = active.filter((p) => Boolean(p.unlimitedStock)).length;
+    const lowStockCount = active.filter(
+      (p) => !p.unlimitedStock && p.stock <= p.minStock
+    ).length;
     const totalInventoryCostNet = active.reduce(
-      (sum, p) => sum + p.costNet * p.stock,
+      (sum, p) => (p.unlimitedStock ? sum : sum + p.costNet * p.stock),
       0
     );
     return {
       activeCount: active.length,
+      unlimitedCount,
       lowStockCount,
       totalInventoryCostNet,
     };
@@ -388,6 +454,8 @@ export default function InventarioPage() {
     setFormTargetMarginPercent("30");
     setFormStock("0");
     setFormMinStock("5");
+    setFormUnlimitedStock(filterMode === "perishables");
+    setFormIsBulk(filterMode === "perishables");
     setFormIsActive(true);
     setFormError(null);
     setOffLoading(false);
@@ -406,6 +474,8 @@ export default function InventarioPage() {
     setFormTargetMarginPercent(String(product.targetMarginPercent ?? 30));
     setFormStock(String(product.stock));
     setFormMinStock(String(product.minStock));
+    setFormUnlimitedStock(Boolean(product.unlimitedStock));
+    setFormIsBulk(Boolean(product.isBulk));
     setFormIsActive(product.isActive);
     setFormError(null);
     setOffLoading(false);
@@ -708,7 +778,9 @@ export default function InventarioPage() {
               salePriceGross,
               pricingMode: formPricingMode,
               targetMarginPercent,
-              minStock,
+              minStock: formUnlimitedStock ? 0 : minStock,
+              unlimitedStock: formUnlimitedStock,
+              isBulk: formIsBulk,
               isActive: formIsActive,
             });
             if (!res.ok) {
@@ -737,7 +809,9 @@ export default function InventarioPage() {
             salePriceGross,
             pricingMode: formPricingMode,
             targetMarginPercent,
-            minStock,
+            minStock: formUnlimitedStock ? 0 : minStock,
+            unlimitedStock: formUnlimitedStock,
+            isBulk: formIsBulk,
             isActive: formIsActive,
           },
         });
@@ -747,7 +821,7 @@ export default function InventarioPage() {
           text: `Producto "${cleanName}" actualizado offline en Caja e Inventario. Se sincronizará con Neon al volver internet.`,
         });
       } else {
-        const stock = parseIntField(formStock);
+        const stock = formUnlimitedStock ? 0 : parseIntField(formStock);
         if (!shouldUseOffline) {
           try {
             const res = await createProductAction({
@@ -759,7 +833,9 @@ export default function InventarioPage() {
               pricingMode: formPricingMode,
               targetMarginPercent,
               stock,
-              minStock,
+              minStock: formUnlimitedStock ? 0 : minStock,
+              unlimitedStock: formUnlimitedStock,
+              isBulk: formIsBulk,
             });
             if (!res.ok) {
               setFormError(res.error ?? "Error al crear producto.");
@@ -786,7 +862,9 @@ export default function InventarioPage() {
           pricingMode: formPricingMode,
           targetMarginPercent,
           stock,
-          minStock,
+          minStock: formUnlimitedStock ? 0 : minStock,
+          unlimitedStock: formUnlimitedStock,
+          isBulk: formIsBulk,
         });
         setProductModalOpen(false);
         setToast({
@@ -802,6 +880,120 @@ export default function InventarioPage() {
       );
     } finally {
       setFormSaving(false);
+    }
+  }
+
+  async function handleSaveQuickPrices() {
+    if (dirtyQuickPriceChanges.length === 0) return;
+    if (hasInvalidQuickPrice) {
+      setToast({
+        type: "error",
+        text: "Todos los precios de venta deben ser mayores o iguales a $1 CLP.",
+      });
+      return;
+    }
+
+    setSavingQuickPrices(true);
+    try {
+      const serverChanges = dirtyQuickPriceChanges.filter(
+        (c) => c.product.id > 0
+      );
+      const localOnlyChanges = dirtyQuickPriceChanges.filter(
+        (c) => c.product.id < 0
+      );
+
+      if (!isEffectivelyOffline && serverChanges.length > 0) {
+        try {
+          const res = await bulkUpdateQuickPricesAction({
+            updates: serverChanges.map((c) => ({
+              id: c.product.id,
+              salePriceGross: c.nextPrice,
+              isBulk: c.nextIsBulk,
+            })),
+          });
+          if (!res.ok) {
+            setToast({
+              type: "error",
+              text: res.error ?? "No se pudieron guardar los precios.",
+            });
+            return;
+          }
+        } catch {
+          // Caída de red: aplicar cada edición en Dexie.js offline
+          for (const c of serverChanges) {
+            await updateProductOffline({
+              id: c.product.id,
+              payload: {
+                barcode: c.product.barcode,
+                name: c.product.name,
+                familyGroup: c.product.familyGroup ?? null,
+                costNet: c.product.costNet,
+                salePriceGross: c.nextPrice,
+                pricingMode: c.product.pricingMode ?? "margin",
+                targetMarginPercent: c.product.targetMarginPercent ?? 30,
+                minStock: 0,
+                unlimitedStock: true,
+                isBulk: c.nextIsBulk,
+                isActive: c.product.isActive,
+              },
+            });
+          }
+        }
+      } else {
+        for (const c of serverChanges) {
+          await updateProductOffline({
+            id: c.product.id,
+            payload: {
+              barcode: c.product.barcode,
+              name: c.product.name,
+              familyGroup: c.product.familyGroup ?? null,
+              costNet: c.product.costNet,
+              salePriceGross: c.nextPrice,
+              pricingMode: c.product.pricingMode ?? "margin",
+              targetMarginPercent: c.product.targetMarginPercent ?? 30,
+              minStock: 0,
+              unlimitedStock: true,
+              isBulk: c.nextIsBulk,
+              isActive: c.product.isActive,
+            },
+          });
+        }
+      }
+
+      for (const c of localOnlyChanges) {
+        await updateProductOffline({
+          id: c.product.id,
+          payload: {
+            barcode: c.product.barcode,
+            name: c.product.name,
+            familyGroup: c.product.familyGroup ?? null,
+            costNet: c.product.costNet,
+            salePriceGross: c.nextPrice,
+            pricingMode: c.product.pricingMode ?? "margin",
+            targetMarginPercent: c.product.targetMarginPercent ?? 30,
+            minStock: 0,
+            unlimitedStock: true,
+            isBulk: c.nextIsBulk,
+            isActive: c.product.isActive,
+          },
+        });
+      }
+
+      if (!isEffectivelyOffline) {
+        await pullCatalogDelta();
+      }
+
+      const count = dirtyQuickPriceChanges.length;
+      setQuickPriceEdits({});
+      setQuickBulkEdits({});
+      setToast({
+        type: "success",
+        text: isEffectivelyOffline
+          ? `${count} ${count === 1 ? "precio actualizado" : "precios actualizados"} offline. Ya vigentes en Caja y en cola para Neon.`
+          : `${count} ${count === 1 ? "precio actualizado" : "precios actualizados"} en Neon y sincronizados al instante en Caja.`,
+      });
+    } finally {
+      setSavingQuickPrices(false);
     }
   }
 
@@ -1265,6 +1457,10 @@ export default function InventarioPage() {
           {(
             [
               { id: "active", label: "Activos" },
+              {
+                id: "perishables",
+                label: `🥬 Precios Granel / Perecibles (${kpis.unlimitedCount})`,
+              },
               { id: "low_stock", label: `Stock bajo (${kpis.lowStockCount})` },
               { id: "all", label: "Todos" },
             ] as const
@@ -1275,8 +1471,12 @@ export default function InventarioPage() {
               onClick={() => setFilterMode(tab.id)}
               className={`cursor-pointer rounded-xl px-4 py-2.5 text-sm font-bold transition-colors ${
                 filterMode === tab.id
-                  ? "bg-slate-900 text-white"
-                  : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                  ? tab.id === "perishables"
+                    ? "bg-emerald-700 text-white shadow-xs"
+                    : "bg-slate-900 text-white"
+                  : tab.id === "perishables"
+                    ? "border border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+                    : "bg-slate-100 text-slate-600 hover:bg-slate-200"
               }`}
             >
               {tab.label}
@@ -1302,7 +1502,265 @@ export default function InventarioPage() {
         </div>
       </div>
 
-      {/* Tabla principal de inventario */}
+      {/* VISTA PLANILLA: Pestaña '🥬 Precios Granel / Perecibles' (edición rápida en línea) */}
+      {filterMode === "perishables" ? (
+        <div className="overflow-hidden rounded-2xl border-2 border-emerald-200 bg-white shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-emerald-200 bg-emerald-50/80 px-5 py-4">
+            <div>
+              <h2 className="flex items-center gap-2 text-lg font-black text-emerald-950">
+                <span aria-hidden="true">🥬</span>
+                Lista Rápida de Precios — Granel y Perecibles
+              </h2>
+              <p className="mt-0.5 text-xs font-medium text-emerald-900/80">
+                Edita los precios del día (feria, panadería, cecinas) en línea y
+                guarda todos los cambios con un solo clic. Todos tienen Stock
+                Ilimitado (∞).
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {dirtyQuickPriceChanges.length > 0 && (
+                <button
+                  type="button"
+                  disabled={savingQuickPrices}
+                  onClick={() => {
+                    setQuickPriceEdits({});
+                    setQuickBulkEdits({});
+                  }}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Descartar ({dirtyQuickPriceChanges.length})
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={
+                  savingQuickPrices ||
+                  dirtyQuickPriceChanges.length === 0 ||
+                  hasInvalidQuickPrice
+                }
+                onClick={() => void handleSaveQuickPrices()}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+              >
+                {savingQuickPrices ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
+                {savingQuickPrices
+                  ? "Guardando precios..."
+                  : dirtyQuickPriceChanges.length > 0
+                    ? `Guardar Todos los Cambios (${dirtyQuickPriceChanges.length})`
+                    : "Guardar Todos los Cambios"}
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-slate-200 bg-slate-50 text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                  <th className="px-4 py-3">Producto Perecible / Granel</th>
+                  <th className="px-4 py-3 text-center">Modalidad Venta</th>
+                  <th className="px-4 py-3 text-center">Stock</th>
+                  <th className="px-4 py-3 text-right">Precio Actual</th>
+                  <th className="w-52 px-4 py-3 text-right">
+                    Nuevo Precio Venta ($ CLP)
+                  </th>
+                  <th className="px-4 py-3 text-right">Ficha</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {products === undefined ? (
+                  <tr>
+                    <td
+                      colSpan={6}
+                      className="px-4 py-10 text-center text-slate-500"
+                    >
+                      Cargando productos perecibles...
+                    </td>
+                  </tr>
+                ) : perishableProducts.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-12 text-center">
+                      <div className="mx-auto max-w-md space-y-2">
+                        <p className="text-base font-extrabold text-slate-800">
+                          Aún no tienes productos en modo Stock Ilimitado
+                        </p>
+                        <p className="text-xs text-slate-500">
+                          Al importar tu CSV de eleventa, el pan, frutas,
+                          verduras, carnes, quesos y huevos aparecerán aquí
+                          automáticamente. También puedes crear uno con{" "}
+                          <strong>Nuevo Producto</strong> o editar cualquier
+                          producto y activar <strong>∞ Stock Ilimitado</strong>.
+                        </p>
+                      </div>
+                    </td>
+                  </tr>
+                ) : (
+                  perishableProducts.map((product) => {
+                    const editedPriceStr =
+                      quickPriceEdits[product.id] ??
+                      String(product.salePriceGross);
+                    const editedPrice = parseIntField(editedPriceStr);
+                    const editedIsBulk =
+                      quickBulkEdits[product.id] ?? Boolean(product.isBulk);
+                    const priceDiff = editedPrice - product.salePriceGross;
+                    const isDirty =
+                      priceDiff !== 0 ||
+                      editedIsBulk !== Boolean(product.isBulk);
+
+                    return (
+                      <tr
+                        key={product.id}
+                        className={`transition-colors ${
+                          isDirty
+                            ? "bg-emerald-50/70"
+                            : "hover:bg-slate-50/80"
+                        }`}
+                      >
+                        <td className="px-4 py-3">
+                          <div className="font-bold text-slate-900">
+                            {product.name}
+                          </div>
+                          {product.barcode && (
+                            <div className="font-mono text-[11px] text-slate-400">
+                              {product.barcode}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="px-4 py-3 text-center">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setQuickBulkEdits((prev) => ({
+                                ...prev,
+                                [product.id]: !editedIsBulk,
+                              }))
+                            }
+                            title="Haz clic para alternar entre venta por kilo (kg) o unidad entera"
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-extrabold transition-colors ${
+                              editedIsBulk
+                                ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                                : "bg-amber-100 text-amber-950 hover:bg-amber-200"
+                            }`}
+                          >
+                            {editedIsBulk ? (
+                              <>
+                                <Scale className="h-3.5 w-3.5" />
+                                Por Kilo (kg)
+                              </>
+                            ) : (
+                              <>1u Por Unidad</>
+                            )}
+                          </button>
+                        </td>
+
+                        <td className="px-4 py-3 text-center">
+                          <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-3 py-0.5 text-xs font-black text-blue-800">
+                            ∞ Ilimitado
+                          </span>
+                        </td>
+
+                        <td className="px-4 py-3 text-right font-semibold text-slate-600 tabular-nums">
+                          {formatCLP(product.salePriceGross)}
+                          <span className="ml-0.5 text-[11px] text-slate-400">
+                            {editedIsBulk ? "/kg" : " c/u"}
+                          </span>
+                        </td>
+
+                        <td className="px-4 py-2.5 text-right">
+                          <div className="flex items-center justify-end gap-2">
+                            {priceDiff !== 0 && (
+                              <span
+                                className={`rounded-md px-1.5 py-0.5 text-[11px] font-black tabular-nums ${
+                                  priceDiff > 0
+                                    ? "bg-emerald-100 text-emerald-800"
+                                    : "bg-rose-100 text-rose-800"
+                                }`}
+                              >
+                                {priceDiff > 0
+                                  ? `+${formatCLP(priceDiff)}`
+                                  : `-${formatCLP(Math.abs(priceDiff))}`}
+                              </span>
+                            )}
+                            <div className="relative w-32">
+                              <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-xs font-bold text-slate-400">
+                                $
+                              </span>
+                              <input
+                                type="text"
+                                inputMode="numeric"
+                                aria-label={`Nuevo precio para ${product.name}`}
+                                value={editedPriceStr}
+                                onChange={(e) => {
+                                  const cleaned = e.target.value.replace(
+                                    /[^\d]/g,
+                                    ""
+                                  );
+                                  setQuickPriceEdits((prev) => ({
+                                    ...prev,
+                                    [product.id]: cleaned,
+                                  }));
+                                }}
+                                className={`w-full rounded-xl border-2 py-2 pr-3 pl-7 text-right text-base font-black tabular-nums focus:outline-none ${
+                                  editedPrice < 1
+                                    ? "border-red-400 bg-red-50 text-red-800"
+                                    : isDirty
+                                      ? "border-emerald-500 bg-white text-emerald-950"
+                                      : "border-slate-300 bg-white text-slate-900 focus:border-emerald-600"
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            onClick={() => openEditModal(product)}
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                            Editar
+                          </button>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {dirtyQuickPriceChanges.length > 0 && (
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-emerald-200 bg-emerald-50 px-5 py-3">
+              <span className="text-xs font-extrabold text-emerald-950">
+                Tienes {dirtyQuickPriceChanges.length}{" "}
+                {dirtyQuickPriceChanges.length === 1
+                  ? "cambio pendiente"
+                  : "cambios pendientes"}{" "}
+                por guardar.
+              </span>
+              <button
+                type="button"
+                disabled={savingQuickPrices || hasInvalidQuickPrice}
+                onClick={() => void handleSaveQuickPrices()}
+                className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {savingQuickPrices ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Save className="h-4 w-4" />
+                )}
+                Guardar Todos los Cambios ({dirtyQuickPriceChanges.length})
+              </button>
+            </div>
+          )}
+        </div>
+      ) : (
+      /* Tabla principal de inventario */
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
@@ -1422,6 +1880,12 @@ export default function InventarioPage() {
                               Recargo +{targetMargin}%
                             </span>
                           )}
+                          {product.isBulk && (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900">
+                              <Scale className="h-2.5 w-2.5" />
+                              Por Kilo (kg)
+                            </span>
+                          )}
                           {product.familyGroup && (
                             <span className="inline-flex items-center gap-1 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-900">
                               <Layers className="h-2.5 w-2.5" />
@@ -1442,6 +1906,11 @@ export default function InventarioPage() {
 
                       <td className="px-4 py-3 text-right font-extrabold text-slate-950 tabular-nums">
                         {formatCLP(product.salePriceGross)}
+                        {product.isBulk && (
+                          <span className="ml-0.5 text-[11px] font-bold text-emerald-700">
+                            /kg
+                          </span>
+                        )}
                       </td>
 
                       <td className="px-4 py-3 text-right tabular-nums">
@@ -1464,41 +1933,54 @@ export default function InventarioPage() {
                       </td>
 
                       <td className="px-4 py-3 text-center">
-                        <div className="flex flex-col items-center gap-0.5">
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-extrabold tabular-nums ${stockBadgeClass}`}
-                          >
-                            {product.stock <= product.minStock && (
-                              <AlertTriangle className="h-3 w-3" />
-                            )}
-                            {product.stock} un.
-                          </span>
-                          <span className="text-[11px] text-slate-400 tabular-nums">
-                            mín {product.minStock}
-                          </span>
-                          {pendingQty > 0 && (
-                            <span className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800">
-                              {pendingQty} en cola offline
+                        {product.unlimitedStock ? (
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-3 py-0.5 text-xs font-black text-blue-800">
+                              ∞ Ilimitado
                             </span>
-                          )}
-                        </div>
+                            <span className="text-[10px] font-semibold text-slate-400">
+                              {product.isBulk ? "Granel (kg)" : "Perecible (un.)"}
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span
+                              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs font-extrabold tabular-nums ${stockBadgeClass}`}
+                            >
+                              {product.stock <= product.minStock && (
+                                <AlertTriangle className="h-3 w-3" />
+                              )}
+                              {product.stock} un.
+                            </span>
+                            <span className="text-[11px] text-slate-400 tabular-nums">
+                              mín {product.minStock}
+                            </span>
+                            {pendingQty > 0 && (
+                              <span className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800">
+                                {pendingQty} en cola offline
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
 
                       <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => openStockModal(product)}
-                            title={
-                              isEffectivelyOffline
-                                ? "Ingresar o ajustar stock offline (se sincronizará al volver internet)"
-                                : "Ingresar mercadería o ajustar stock"
-                            }
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
-                          >
-                            <ArrowDownUp className="h-3.5 w-3.5" />
-                            Stock
-                          </button>
+                          {!product.unlimitedStock && (
+                            <button
+                              type="button"
+                              onClick={() => openStockModal(product)}
+                              title={
+                                isEffectivelyOffline
+                                  ? "Ingresar o ajustar stock offline (se sincronizará al volver internet)"
+                                  : "Ingresar mercadería o ajustar stock"
+                              }
+                              className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
+                            >
+                              <ArrowDownUp className="h-3.5 w-3.5" />
+                              Stock
+                            </button>
+                          )}
 
                           <button
                             type="button"
@@ -1547,11 +2029,12 @@ export default function InventarioPage() {
           </table>
         </div>
       </div>
+      )}
 
       {/* MODAL 1: Crear / Editar Producto */}
       {productModalOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-lg rounded-2xl bg-white shadow-2xl">
+          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
               <h2 className="text-base font-extrabold text-slate-900">
                 {editingProduct ? "Editar Producto" : "Nuevo Producto"}
@@ -1938,53 +2421,100 @@ export default function InventarioPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
-                {!editingProduct ? (
+              {/* Modo Stock Ilimitado y Venta a Granel (kg) */}
+              <div className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/70 p-3.5">
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={formUnlimitedStock}
+                    onChange={(e) => setFormUnlimitedStock(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded accent-blue-600"
+                  />
+                  <span>
+                    <strong className="text-blue-950">
+                      ∞ Stock Ilimitado (Perecibles / Pan / Verduras)
+                    </strong>
+                    <span className="block text-[11px] text-slate-600">
+                      Nunca bloquea la venta en Caja por falta de stock ni
+                      muestra alertas de stock bajo.
+                    </span>
+                  </span>
+                </label>
+
+                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={formIsBulk}
+                    onChange={(e) => setFormIsBulk(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded accent-emerald-600"
+                  />
+                  <span>
+                    <strong className="text-emerald-950">
+                      ⚖️ Venta a Granel por Kilo (peso decimal en kg)
+                    </strong>
+                    <span className="block text-[11px] text-slate-600">
+                      Permite cobrar en Caja por peso decimal (ej. 0,45 kg) o
+                      por monto pedido en pesos (ej. &ldquo;$1.000 de pan&rdquo;).
+                    </span>
+                  </span>
+                </label>
+              </div>
+
+              {formUnlimitedStock ? (
+                <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-bold text-blue-900">
+                  ∞ Stock Ilimitado activo: este producto aparecerá en la pestaña{" "}
+                  <strong>🥬 Precios Granel / Perecibles</strong> para editar su
+                  precio del día al instante.
+                </div>
+              ) : (
+                <div className="grid grid-cols-2 gap-3">
+                  {!editingProduct ? (
+                    <div>
+                      <label className="mb-1 block text-xs font-bold text-slate-700">
+                        Stock Inicial *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={formStock}
+                        onChange={(e) =>
+                          setFormStock(e.target.value.replace(/[^\d]/g, ""))
+                        }
+                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                  ) : (
+                    <div>
+                      <label className="mb-1 block text-xs font-bold text-slate-500">
+                        Stock Actual (usar botón Stock)
+                      </label>
+                      <input
+                        type="text"
+                        disabled
+                        value={`${editingProduct.stock} un.`}
+                        className="w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-right text-sm font-bold text-slate-500 tabular-nums"
+                      />
+                    </div>
+                  )}
+
                   <div>
                     <label className="mb-1 block text-xs font-bold text-slate-700">
-                      Stock Inicial *
+                      Stock Mínimo (alerta) *
                     </label>
                     <input
                       type="text"
                       inputMode="numeric"
                       required
-                      value={formStock}
+                      value={formMinStock}
                       onChange={(e) =>
-                        setFormStock(e.target.value.replace(/[^\d]/g, ""))
+                        setFormMinStock(e.target.value.replace(/[^\d]/g, ""))
                       }
                       className="w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
                     />
                   </div>
-                ) : (
-                  <div>
-                    <label className="mb-1 block text-xs font-bold text-slate-500">
-                      Stock Actual (usar botón Stock)
-                    </label>
-                    <input
-                      type="text"
-                      disabled
-                      value={`${editingProduct.stock} un.`}
-                      className="w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-right text-sm font-bold text-slate-500 tabular-nums"
-                    />
-                  </div>
-                )}
-
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Stock Mínimo (alerta) *
-                  </label>
-                  <input
-                    type="text"
-                    inputMode="numeric"
-                    required
-                    value={formMinStock}
-                    onChange={(e) =>
-                      setFormMinStock(e.target.value.replace(/[^\d]/g, ""))
-                    }
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
-                  />
                 </div>
-              </div>
+              )}
 
               {editingProduct && (
                 <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
@@ -2008,11 +2538,11 @@ export default function InventarioPage() {
                 </button>
                 <button
                   type="submit"
-                  disabled={formSaving || !isOnline}
+                  disabled={formSaving}
                   className="cursor-pointer rounded-xl bg-emerald-600 px-5 py-2 text-sm font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   {formSaving
-                    ? "Guardando en Neon..."
+                    ? "Guardando..."
                     : editingProduct
                       ? "Guardar Cambios"
                       : "Crear Producto"}

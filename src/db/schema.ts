@@ -5,6 +5,7 @@ import {
   check,
   index,
   integer,
+  numeric,
   pgTable,
   smallint,
   text,
@@ -81,6 +82,8 @@ export const products = pgTable(
       .default(30),
     stock: integer("stock").notNull().default(0),
     minStock: integer("min_stock").notNull().default(0),
+    unlimitedStock: boolean("unlimited_stock").notNull().default(false),
+    isBulk: boolean("is_bulk").notNull().default(false),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -199,7 +202,7 @@ export const saleItems = pgTable(
     barcodeSnapshot: text("barcode_snapshot"),
     unitCostNetSnapshot: integer("unit_cost_net_snapshot").notNull(),
     unitPriceGross: integer("unit_price_gross").notNull(),
-    quantity: integer("quantity").notNull(),
+    quantity: numeric("quantity", { precision: 10, scale: 3 }).notNull(),
     lineTotalGross: integer("line_total_gross").notNull(),
   },
   (table) => [
@@ -215,8 +218,8 @@ export const saleItems = pgTable(
     ),
     check("chk_sale_items_quantity_positive", sql`${table.quantity} > 0`),
     check(
-      "chk_sale_items_line_total",
-      sql`${table.lineTotalGross} = ${table.unitPriceGross} * ${table.quantity}`
+      "chk_sale_items_line_total_positive",
+      sql`${table.lineTotalGross} > 0`
     ),
   ]
 );
