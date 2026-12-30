@@ -383,3 +383,61 @@ export const bulkRenameProductsSchema = z.object({
 });
 
 export type BulkRenameProductsInput = z.infer<typeof bulkRenameProductsSchema>;
+
+export const syncInventoryMutationSchema = z.discriminatedUnion("mutationType", [
+  z.object({
+    clientMutationId: z.string().uuid(),
+    mutationType: z.literal("create_product"),
+    clientProductId: z.string().uuid(),
+    createdAt: z.string().datetime({ offset: true }),
+    payload: createProductSchema,
+  }),
+  z.object({
+    clientMutationId: z.string().uuid(),
+    mutationType: z.literal("update_product"),
+    productId: z.number().int().positive(),
+    clientProductId: z.string().uuid().nullable().optional(),
+    createdAt: z.string().datetime({ offset: true }),
+    payload: z.object({
+      barcode: optionalBarcodeSchema,
+      name: z
+        .string()
+        .trim()
+        .min(1, "El nombre del producto es obligatorio")
+        .max(160, "El nombre no puede superar 160 caracteres"),
+      familyGroup: optionalFamilyGroupSchema,
+      costNet: z.number().int().min(0),
+      salePriceGross: z.number().int().min(0),
+      pricingMode: pricingModeSchema.default("margin"),
+      targetMarginPercent: z.number().int().min(0).max(500).default(30),
+      minStock: z.number().int().min(0),
+      isActive: z.boolean().optional(),
+    }),
+  }),
+  z.object({
+    clientMutationId: z.string().uuid(),
+    mutationType: z.literal("stock_entry"),
+    productId: z.number().int().positive(),
+    clientProductId: z.string().uuid().nullable().optional(),
+    createdAt: z.string().datetime({ offset: true }),
+    payload: z.object({
+      movementType: z.enum(["manual_entry", "adjustment"]),
+      quantityDelta: z
+        .number()
+        .int("Cantidad debe ser un número entero")
+        .refine((val) => val !== 0, "La variación de stock no puede ser 0"),
+      unitCostNet: z.number().int().min(0).nullable().optional(),
+      note: z
+        .string()
+        .trim()
+        .max(300, "La nota no puede superar 300 caracteres")
+        .optional()
+        .nullable()
+        .transform((v) => (v && v.length > 0 ? v : null)),
+    }),
+  }),
+]);
+
+export type SyncInventoryMutationPayload = z.infer<
+  typeof syncInventoryMutationSchema
+>;

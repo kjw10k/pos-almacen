@@ -1,5 +1,6 @@
 "use client";
 
+import { useLiveQuery } from "dexie-react-hooks";
 import {
   AlertTriangle,
   Barcode,
@@ -7,6 +8,7 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   FileText,
   FileUp,
@@ -26,6 +28,7 @@ import {
   Trash2,
   TrendingDown,
   TrendingUp,
+  WifiOff,
   X,
 } from "lucide-react";
 import {
@@ -45,6 +48,7 @@ import {
   calculateSuggestedGrossFromMarginCLP,
   calculateSurchargeOverGrossCost,
   formatCLP,
+  formatDateTimeCL,
   formatSurchargeLabel,
   type PricingMode,
 } from "@/lib/currency";
@@ -56,13 +60,25 @@ import type {
   InvoiceMatchReason,
   ProductMatchCandidate,
 } from "@/lib/invoice-types";
-import type { LocalProduct } from "@/lib/offline/db";
-import { pullCatalogDelta } from "@/lib/offline/sync-engine";
+import {
+  enqueueOfflineInvoice,
+  posDb,
+  removeQueuedInvoice,
+  type LocalProduct,
+  type LocalQueuedInvoice,
+} from "@/lib/offline/db";
+import {
+  getSyncEngineState,
+  pullCatalogDelta,
+  subscribeSyncEngine,
+  type SyncEngineState,
+} from "@/lib/offline/sync-engine";
 import { shouldShowPackUnpackAlert } from "@/lib/pack-heuristics";
 
 interface InvoiceScannerModalProps {
   open: boolean;
   products: LocalProduct[];
+  initialQueuedInvoice?: LocalQueuedInvoice | null;
   onClose: () => void;
   onConfirmed: (result: ConfirmInvoiceResult) => void;
 }
@@ -206,12 +222,31 @@ function applyPackUnpackToRow(
 export function InvoiceScannerModal({
   open,
   products,
+  initialQueuedInvoice = null,
   onClose,
   onConfirmed,
 }: InvoiceScannerModalProps) {
+  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
   const [step, setStep] = useState<ScannerStep>("choose");
   const [error, setError] = useState<string | null>(null);
+  const [queueSavedNotice, setQueueSavedNotice] = useState<string | null>(null);
+  const [queueingOffline, setQueueingOffline] = useState(false);
+  const [processingQueuedId, setProcessingQueuedId] = useState<string | null>(
+    null
+  );
   const [isDragging, setIsDragging] = useState(false);
+
+  const isOfflineNow =
+    !syncState.isOnline ||
+    (typeof navigator !== "undefined" && !navigator.onLine);
+
+  const queuedInvoices = useLiveQuery(async () => {
+    return posDb.queuedInvoices.orderBy("createdAt").reverse().toArray();
+  }, []);
+
+  useEffect(() => {
+    return subscribeSyncEngine(setSyncState);
+  }, []);
 
   // Estado de archivo / análisis
   const [previewDataUrl, setPreviewDataUrl] = useState<string | null>(null);
@@ -292,6 +327,9 @@ export function InvoiceScannerModal({
   const resetAll = useCallback(() => {
     setStep("choose");
     setError(null);
+    setQueueSavedNotice(null);
+    setQueueingOffline(false);
+    setProcessingQueuedId(null);
     setIsDragging(false);
     setPreviewDataUrl(null);
     setUploadedFileName("");
@@ -498,16 +536,40 @@ export function InvoiceScannerModal({
   );
 
   // Manejo de archivo directo (cámara / file picker / drag&drop)
+  // Si el navegador está sin internet, comprime y guarda la factura en Dexie.js (Facturas en cola).
   const handleDirectFile = useCallback(
     async (file: File) => {
       setError(null);
+      setQueueSavedNotice(null);
+      const offlineAtUpload =
+        (typeof navigator !== "undefined" && !navigator.onLine) ||
+        !syncState.isOnline;
+
       try {
+        if (offlineAtUpload) {
+          setQueueingOffline(true);
+        }
         const prepared = await prepareInvoiceFile(file);
         const compressionInfo =
           prepared.compressedSizeKB < prepared.originalSizeKB
             ? `Imagen optimizada: ${prepared.originalSizeKB} KB → ${prepared.compressedSizeKB} KB`
             : `${prepared.compressedSizeKB} KB`;
 
+        if (offlineAtUpload) {
+          await enqueueOfflineInvoice({
+            fileName: prepared.fileName,
+            mimeType: prepared.mimeType,
+            base64Data: prepared.base64Data,
+            previewDataUrl: prepared.previewDataUrl,
+            compressionLabel: compressionInfo,
+          });
+          setQueueSavedNotice(
+            `"${prepared.fileName}" guardada en Facturas en cola (${compressionInfo}). Podrás procesarla con Gemini en 1 clic apenas vuelva internet.`
+          );
+          return;
+        }
+
+        setProcessingQueuedId(null);
         await analyzeBase64Invoice({
           base64Data: prepared.base64Data,
           mimeType: prepared.mimeType,
@@ -521,10 +583,43 @@ export function InvoiceScannerModal({
             ? err.message
             : "No se pudo procesar el archivo seleccionado."
         );
+      } finally {
+        setQueueingOffline(false);
       }
+    },
+    [analyzeBase64Invoice, syncState.isOnline]
+  );
+
+  const handleProcessQueuedInvoice = useCallback(
+    (qi: LocalQueuedInvoice) => {
+      setQueueSavedNotice(null);
+      setProcessingQueuedId(qi.id);
+      void analyzeBase64Invoice({
+        base64Data: qi.base64Data,
+        mimeType: qi.mimeType,
+        fileName: qi.fileName,
+        previewUrl: qi.previewDataUrl,
+        compressionInfo: qi.compressionLabel,
+      });
     },
     [analyzeBase64Invoice]
   );
+
+  const autoStartedQueueRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!open) {
+      autoStartedQueueRef.current = null;
+      return;
+    }
+    if (
+      initialQueuedInvoice &&
+      autoStartedQueueRef.current !== initialQueuedInvoice.id &&
+      !isOfflineNow
+    ) {
+      autoStartedQueueRef.current = initialQueuedInvoice.id;
+      handleProcessQueuedInvoice(initialQueuedInvoice);
+    }
+  }, [open, initialQueuedInvoice, isOfflineNow, handleProcessQueuedInvoice]);
 
   function handleFileInputChange(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -940,6 +1035,12 @@ export function InvoiceScannerModal({
         );
       }
 
+      // Si esta factura provenía de la cola offline, eliminarla de Dexie.js tras confirmarse en Neon
+      if (processingQueuedId) {
+        await removeQueuedInvoice(processingQueuedId);
+        setProcessingQueuedId(null);
+      }
+
       // Refrescar espejo local Dexie.js inmediatamente para /inventario y /caja
       await pullCatalogDelta();
 
@@ -1046,18 +1147,46 @@ export function InvoiceScannerModal({
             <span className="min-w-[200px] flex-1">{error}</span>
             <div className="flex items-center gap-2">
               {step === "choose" && lastAnalyzeParamsRef.current && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (lastAnalyzeParamsRef.current) {
-                      void analyzeBase64Invoice(lastAnalyzeParamsRef.current);
-                    }
-                  }}
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-black text-white shadow-xs hover:bg-red-700"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  Reintentar
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (lastAnalyzeParamsRef.current) {
+                        void analyzeBase64Invoice(lastAnalyzeParamsRef.current);
+                      }
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-red-600 px-3.5 py-1.5 text-xs font-black text-white shadow-xs hover:bg-red-700"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    Reintentar
+                  </button>
+                  {!processingQueuedId && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const params = lastAnalyzeParamsRef.current;
+                        if (!params) return;
+                        void (async () => {
+                          await enqueueOfflineInvoice({
+                            fileName: params.fileName,
+                            mimeType: params.mimeType,
+                            base64Data: params.base64Data,
+                            previewDataUrl: params.previewUrl,
+                            compressionLabel: params.compressionInfo ?? null,
+                          });
+                          setError(null);
+                          setQueueSavedNotice(
+                            `"${params.fileName}" guardada en Facturas en cola para procesarla luego.`
+                          );
+                        })();
+                      }}
+                      className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3 py-1.5 text-xs font-extrabold text-red-800 hover:bg-red-100"
+                    >
+                      <Clock className="h-3.5 w-3.5" />
+                      Guardar en cola
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -1071,95 +1200,222 @@ export function InvoiceScannerModal({
           </div>
         )}
 
-        {/* PASO 1: Elegir método (Foto/Archivo directo o Código QR móvil) */}
+        {/* PASO 1: Elegir método (Foto/Archivo directo, Código QR móvil o Cola Offline) */}
         {step === "choose" && (
-          <div className="grid grid-cols-1 gap-4 overflow-y-auto p-5 md:grid-cols-2">
-            {/* Opción A: Tomar foto / subir archivo directo */}
-            <div
-              onDragOver={(e) => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={handleDrop}
-              className={`flex flex-col justify-between rounded-2xl border-2 p-5 transition-colors ${
-                isDragging
-                  ? "border-emerald-500 bg-emerald-50"
-                  : "border-slate-200 bg-slate-50/70"
-              }`}
-            >
-              <div>
-                <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
-                  <Camera className="h-6 w-6" />
+          <div className="space-y-4 overflow-y-auto p-5">
+            {isOfflineNow && (
+              <div className="flex items-start gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-950">
+                <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+                <div>
+                  <div className="font-black">
+                    Sin internet — Modo Cola Offline activado
+                  </div>
+                  <p className="mt-0.5 text-xs text-amber-900">
+                    Toma o sube las fotos de tus facturas igual. Se comprimirán
+                    y guardarán en este equipo en{" "}
+                    <strong>Facturas en cola</strong> para procesarlas con
+                    Gemini en 1 clic apenas vuelva la conexión.
+                  </p>
                 </div>
-                <h3 className="mt-3 text-lg font-black text-slate-900">
-                  1. Tomar Foto o Subir Archivo
-                </h3>
-                <p className="mt-1 text-sm text-slate-600">
-                  Ideal si estás en celular/tablet o si ya tienes la foto o PDF
-                  de la factura en este computador.
-                </p>
+              </div>
+            )}
+
+            {queueSavedNotice && (
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-3 text-xs font-bold text-emerald-900">
+                <span className="flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                  <span>{queueSavedNotice}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setQueueSavedNotice(null)}
+                  className="cursor-pointer rounded p-1 text-emerald-700 hover:bg-emerald-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Opción A: Tomar foto / subir archivo directo */}
+              <div
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                className={`flex flex-col justify-between rounded-2xl border-2 p-5 transition-colors ${
+                  isDragging
+                    ? "border-emerald-500 bg-emerald-50"
+                    : "border-slate-200 bg-slate-50/70"
+                }`}
+              >
+                <div>
+                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-emerald-100 text-emerald-700">
+                    <Camera className="h-6 w-6" />
+                  </div>
+                  <h3 className="mt-3 text-lg font-black text-slate-900">
+                    {isOfflineNow
+                      ? "1. Tomar Foto o Guardar en Cola Offline"
+                      : "1. Tomar Foto o Subir Archivo"}
+                  </h3>
+                  <p className="mt-1 text-sm text-slate-600">
+                    {isOfflineNow
+                      ? "Las fotos se comprimen y quedan guardadas en este equipo sin perderlas."
+                      : "Ideal si estás en celular/tablet o si ya tienes la foto o PDF de la factura en este computador."}
+                  </p>
+                </div>
+
+                <div className="mt-5 space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={queueingOffline}
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3.5 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700 disabled:opacity-60"
+                  >
+                    {queueingOffline ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <Camera className="h-5 w-5" />
+                    )}
+                    {queueingOffline
+                      ? "Comprimiendo y guardando..."
+                      : isOfflineNow
+                        ? "Tomar Foto y Encolar Offline"
+                        : "Tomar Foto con Cámara"}
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={queueingOffline}
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-3.5 text-sm font-bold text-slate-700 hover:border-emerald-500 hover:text-emerald-800 disabled:opacity-60"
+                  >
+                    <FileUp className="h-5 w-5" />
+                    {isOfflineNow
+                      ? "Elegir Foto o PDF para Encolar"
+                      : "Elegir Foto o PDF (o arrastra aquí)"}
+                  </button>
+                </div>
               </div>
 
-              <div className="mt-5 space-y-2.5">
-                <button
-                  type="button"
-                  onClick={() => cameraInputRef.current?.click()}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3.5 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700"
-                >
-                  <Camera className="h-5 w-5" />
-                  Tomar Foto con Cámara
-                </button>
+              {/* Opción B: Subir desde mi celular con Código QR */}
+              <div className="flex flex-col justify-between rounded-2xl border-2 border-sky-200 bg-sky-50/60 p-5">
+                <div>
+                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-sky-100 text-sky-700">
+                    <Smartphone className="h-6 w-6" />
+                  </div>
+                  <h3 className="mt-3 text-lg font-black text-slate-900">
+                    2. Usar mi Celular con Código QR
+                  </h3>
+                  <p className="mt-1 text-sm text-slate-600">
+                    ¿Estás en el computador del almacén? Escanea el QR con tu
+                    celular, toma la foto a la factura y llegará aquí sola, sin
+                    WhatsApp ni correos.
+                  </p>
+                </div>
 
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-dashed border-slate-300 bg-white px-4 py-3.5 text-sm font-bold text-slate-700 hover:border-emerald-500 hover:text-emerald-800"
-                >
-                  <FileUp className="h-5 w-5" />
-                  Elegir Foto o PDF (o arrastra aquí)
-                </button>
+                <div className="mt-5 space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={qrLoading || isOfflineNow}
+                    onClick={() => void handleStartQrSession()}
+                    className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3.5 text-sm font-extrabold text-white shadow-xs hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+                  >
+                    {qrLoading ? (
+                      <Loader2 className="h-5 w-5 animate-spin" />
+                    ) : (
+                      <QrCode className="h-5 w-5" />
+                    )}
+                    {isOfflineNow
+                      ? "Código QR requiere internet"
+                      : qrLoading
+                        ? "Generando código QR..."
+                        : "Generar Código QR para mi Celular"}
+                  </button>
+
+                  <div className="rounded-xl bg-white/80 px-3 py-2 text-center text-xs font-medium text-sky-900">
+                    {isOfflineNow
+                      ? "Usa la opción 1 para guardar fotos offline en este equipo"
+                      : "Código temporal válido por 15 minutos • Sin iniciar sesión"}
+                  </div>
+                </div>
               </div>
             </div>
 
-            {/* Opción B: Subir desde mi celular con Código QR */}
-            <div className="flex flex-col justify-between rounded-2xl border-2 border-sky-200 bg-sky-50/60 p-5">
-              <div>
-                <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-sky-100 text-sky-700">
-                  <Smartphone className="h-6 w-6" />
+            {/* Sección: Facturas en cola (esperando internet) */}
+            {queuedInvoices && queuedInvoices.length > 0 && (
+              <div className="rounded-2xl border-2 border-sky-200 bg-sky-50/70 p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="flex items-center gap-2 text-sm font-black text-sky-950">
+                    <Clock className="h-4 w-4 text-sky-700" />
+                    Facturas en cola ({queuedInvoices.length}){" "}
+                    {isOfflineNow ? "(esperando internet)" : "(listas para IA)"}
+                  </h4>
+                  <span className="text-[11px] font-semibold text-sky-800">
+                    Guardadas en Dexie.js
+                  </span>
                 </div>
-                <h3 className="mt-3 text-lg font-black text-slate-900">
-                  2. Usar mi Celular con Código QR
-                </h3>
-                <p className="mt-1 text-sm text-slate-600">
-                  ¿Estás en el computador del almacén? Escanea el QR con tu
-                  celular, toma la foto a la factura y llegará aquí sola, sin
-                  WhatsApp ni correos.
-                </p>
-              </div>
 
-              <div className="mt-5 space-y-2.5">
-                <button
-                  type="button"
-                  disabled={qrLoading}
-                  onClick={() => void handleStartQrSession()}
-                  className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3.5 text-sm font-extrabold text-white shadow-xs hover:bg-slate-800 disabled:opacity-60"
-                >
-                  {qrLoading ? (
-                    <Loader2 className="h-5 w-5 animate-spin" />
-                  ) : (
-                    <QrCode className="h-5 w-5" />
-                  )}
-                  {qrLoading
-                    ? "Generando código QR..."
-                    : "Generar Código QR para mi Celular"}
-                </button>
+                <div className="mt-3 space-y-2">
+                  {queuedInvoices.map((qi) => (
+                    <div
+                      key={qi.id}
+                      className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-sky-200 bg-white p-2.5"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        {qi.previewDataUrl ? (
+                          /* eslint-disable-next-line @next/next/no-img-element */
+                          <img
+                            src={qi.previewDataUrl}
+                            alt={qi.fileName}
+                            className="h-11 w-11 shrink-0 rounded-lg border border-slate-200 object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+                            <FileText className="h-5 w-5" />
+                          </div>
+                        )}
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-extrabold text-slate-900">
+                            {qi.fileName}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {formatDateTimeCL(qi.createdAt)}
+                            {qi.compressionLabel
+                              ? ` • ${qi.compressionLabel}`
+                              : ""}
+                          </div>
+                        </div>
+                      </div>
 
-                <div className="rounded-xl bg-white/80 px-3 py-2 text-center text-xs font-medium text-sky-900">
-                  Código temporal válido por 15 minutos • Sin iniciar sesión
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isOfflineNow}
+                          onClick={() => handleProcessQueuedInvoice(qi)}
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-black text-white hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {isOfflineNow
+                            ? "Esperando internet"
+                            : "Procesar con Gemini"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void removeQueuedInvoice(qi.id)}
+                          title="Eliminar factura en cola"
+                          className="cursor-pointer rounded-lg border border-slate-200 p-1.5 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
                 </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 

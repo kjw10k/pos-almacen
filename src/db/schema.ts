@@ -413,6 +413,42 @@ export const supplierProductAliases = pgTable(
   ]
 );
 
+// 10. Registro de Idempotencia para Mutaciones Offline de Inventario (inventoryOutbox -> Neon)
+export const inventorySyncMutations = pgTable(
+  "inventory_sync_mutations",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    clientMutationId: uuid("client_mutation_id").notNull(),
+    clientProductId: uuid("client_product_id"),
+    mutationType: text("mutation_type").notNull(),
+    productId: bigint("product_id", { mode: "number" })
+      .notNull()
+      .references(() => products.id, { onDelete: "cascade" }),
+    syncedAt: timestamp("synced_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("uq_inventory_sync_store_mutation_id").on(
+      table.storeId,
+      table.clientMutationId
+    ),
+    index("idx_inventory_sync_store_client_product").on(
+      table.storeId,
+      table.clientProductId
+    ),
+    check(
+      "chk_inventory_sync_mutation_type",
+      sql`${table.mutationType} IN ('create_product', 'update_product', 'stock_entry')`
+    ),
+  ]
+);
+
 export type StoreRow = typeof stores.$inferSelect;
 export type ProductRow = typeof products.$inferSelect;
 export type SaleRow = typeof sales.$inferSelect;
@@ -422,3 +458,5 @@ export type SupplierInvoiceRow = typeof supplierInvoices.$inferSelect;
 export type SupplierInvoiceItemRow = typeof supplierInvoiceItems.$inferSelect;
 export type InvoiceUploadSessionRow = typeof invoiceUploadSessions.$inferSelect;
 export type SupplierProductAliasRow = typeof supplierProductAliases.$inferSelect;
+export type InventorySyncMutationRow =
+  typeof inventorySyncMutations.$inferSelect;

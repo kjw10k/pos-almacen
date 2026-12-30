@@ -8,6 +8,8 @@ import {
 export interface LocalProduct {
   id: number;
   storeId: string;
+  clientProductId?: string | null;
+  isPendingSync?: boolean;
   barcode: string | null;
   name: string;
   familyGroup?: string | null;
@@ -19,6 +21,73 @@ export interface LocalProduct {
   minStock: number;
   isActive: boolean;
   updatedAt: string;
+}
+
+export type InventoryMutationType =
+  | "create_product"
+  | "update_product"
+  | "stock_entry";
+
+export interface CreateProductMutationPayload {
+  barcode: string | null;
+  name: string;
+  familyGroup: string | null;
+  costNet: number;
+  salePriceGross: number;
+  pricingMode: PricingMode;
+  targetMarginPercent: number;
+  stock: number;
+  minStock: number;
+}
+
+export interface UpdateProductMutationPayload {
+  barcode: string | null;
+  name: string;
+  familyGroup: string | null;
+  costNet: number;
+  salePriceGross: number;
+  pricingMode: PricingMode;
+  targetMarginPercent: number;
+  minStock: number;
+  isActive?: boolean;
+}
+
+export interface StockEntryMutationPayload {
+  movementType: "manual_entry" | "adjustment";
+  quantityDelta: number;
+  unitCostNet: number | null;
+  note: string | null;
+}
+
+export interface LocalInventoryOutbox {
+  clientMutationId: string;
+  storeId: string;
+  mutationType: InventoryMutationType;
+  /** ID local (negativo si el producto se creó offline) o ID real de Neon; se remapea al sincronizar create_product */
+  productId: number;
+  /** UUID temporal del producto cuando nació offline */
+  clientProductId: string | null;
+  productNameSnapshot: string;
+  createdAt: string;
+  syncedAt: string | null;
+  syncStatus: OutboxSyncStatus;
+  retryCount: number;
+  lastError: string | null;
+  payload:
+    | CreateProductMutationPayload
+    | UpdateProductMutationPayload
+    | StockEntryMutationPayload;
+}
+
+export interface LocalQueuedInvoice {
+  id: string;
+  storeId: string;
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+  previewDataUrl: string | null;
+  compressionLabel: string | null;
+  createdAt: string;
 }
 
 export interface LocalSaleItem {
@@ -150,6 +219,8 @@ export function getLastStoreBranding(): StoreBrandingCache | null {
 class PosLocalDB extends Dexie {
   products!: EntityTable<LocalProduct, "id">;
   salesOutbox!: EntityTable<LocalSaleOutbox, "clientSaleId">;
+  inventoryOutbox!: EntityTable<LocalInventoryOutbox, "clientMutationId">;
+  queuedInvoices!: EntityTable<LocalQueuedInvoice, "id">;
   syncMeta!: EntityTable<SyncMetaRecord, "key">;
   public readonly boundStoreId: string | null;
 
@@ -163,6 +234,15 @@ class PosLocalDB extends Dexie {
     this.version(1).stores({
       products: "id, barcode, name, isActive, updatedAt",
       salesOutbox: "clientSaleId, syncStatus, soldAt",
+      syncMeta: "key",
+    });
+
+    this.version(2).stores({
+      products: "id, barcode, name, isActive, updatedAt, clientProductId",
+      salesOutbox: "clientSaleId, syncStatus, soldAt",
+      inventoryOutbox:
+        "clientMutationId, syncStatus, createdAt, mutationType, productId, clientProductId",
+      queuedInvoices: "id, createdAt",
       syncMeta: "key",
     });
   }
@@ -313,4 +393,321 @@ export async function checkoutSaleOffline(
       return saleRecord;
     }
   );
+}
+
+async function resolveLocalStoreId(): Promise<string> {
+  const storeMeta = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
+  if (storeMeta?.value) {
+    try {
+      const parsed = JSON.parse(storeMeta.value) as LocalStoreInfo;
+      if (parsed?.id) return parsed.id;
+    } catch {
+      // fallback
+    }
+  }
+  return posDb.boundStoreId ?? "";
+}
+
+/**
+ * Crea un producto 100% offline en Dexie.js con un clientProductId UUID temporal
+ * y un id entero negativo único para poder venderlo de inmediato en /caja y /inventario.
+ */
+export async function createProductOffline(
+  input: CreateProductMutationPayload
+): Promise<{ product: LocalProduct; mutation: LocalInventoryOutbox }> {
+  const cleanName = input.name.trim();
+  const cleanBarcode = input.barcode?.trim() || null;
+  const cleanFamily = input.familyGroup?.trim() || null;
+
+  if (!cleanName) {
+    throw new Error("El nombre del producto es obligatorio.");
+  }
+
+  return posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.inventoryOutbox,
+    posDb.syncMeta,
+    async () => {
+      if (cleanBarcode) {
+        const duplicate = await posDb.products
+          .where("barcode")
+          .equals(cleanBarcode)
+          .first();
+        if (duplicate) {
+          throw new Error(
+            `Ya existe un producto con el código de barras ${cleanBarcode} ("${duplicate.name}").`
+          );
+        }
+      }
+
+      const storeId = await resolveLocalStoreId();
+      const existingProducts = await posDb.products.toArray();
+      let minId = 0;
+      for (const p of existingProducts) {
+        if (p.id < minId) minId = p.id;
+      }
+      const tempLocalId = minId - 1;
+      const clientProductId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+
+      const normalizedPayload: CreateProductMutationPayload = {
+        barcode: cleanBarcode,
+        name: cleanName,
+        familyGroup: cleanFamily,
+        costNet: Math.max(0, Math.round(input.costNet)),
+        salePriceGross: Math.max(0, Math.round(input.salePriceGross)),
+        pricingMode: input.pricingMode,
+        targetMarginPercent: Math.max(
+          0,
+          Math.min(500, Math.round(input.targetMarginPercent))
+        ),
+        stock: Math.max(0, Math.round(input.stock)),
+        minStock: Math.max(0, Math.round(input.minStock)),
+      };
+
+      const localProduct: LocalProduct = {
+        id: tempLocalId,
+        storeId,
+        clientProductId,
+        isPendingSync: true,
+        barcode: normalizedPayload.barcode,
+        name: normalizedPayload.name,
+        familyGroup: normalizedPayload.familyGroup,
+        costNet: normalizedPayload.costNet,
+        salePriceGross: normalizedPayload.salePriceGross,
+        pricingMode: normalizedPayload.pricingMode,
+        targetMarginPercent: normalizedPayload.targetMarginPercent,
+        stock: normalizedPayload.stock,
+        minStock: normalizedPayload.minStock,
+        isActive: true,
+        updatedAt: nowIso,
+      };
+
+      const mutation: LocalInventoryOutbox = {
+        clientMutationId: crypto.randomUUID(),
+        storeId,
+        mutationType: "create_product",
+        productId: tempLocalId,
+        clientProductId,
+        productNameSnapshot: normalizedPayload.name,
+        createdAt: nowIso,
+        syncedAt: null,
+        syncStatus: "pending",
+        retryCount: 0,
+        lastError: null,
+        payload: normalizedPayload,
+      };
+
+      await posDb.products.put(localProduct);
+      await posDb.inventoryOutbox.add(mutation);
+
+      return { product: localProduct, mutation };
+    }
+  );
+}
+
+/**
+ * Edita los datos y precios de un producto 100% offline en Dexie.js
+ * y encola la mutación en inventoryOutbox (sin tocar stock absoluto).
+ */
+export async function updateProductOffline(params: {
+  id: number;
+  payload: UpdateProductMutationPayload;
+}): Promise<{ product: LocalProduct; mutation: LocalInventoryOutbox }> {
+  const cleanName = params.payload.name.trim();
+  const cleanBarcode = params.payload.barcode?.trim() || null;
+  const cleanFamily = params.payload.familyGroup?.trim() || null;
+
+  if (!cleanName) {
+    throw new Error("El nombre del producto es obligatorio.");
+  }
+
+  return posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.inventoryOutbox,
+    posDb.syncMeta,
+    async () => {
+      const existing = await posDb.products.get(params.id);
+      if (!existing) {
+        throw new Error("Producto no encontrado en el catálogo local.");
+      }
+
+      if (cleanBarcode) {
+        const duplicate = await posDb.products
+          .where("barcode")
+          .equals(cleanBarcode)
+          .first();
+        if (duplicate && duplicate.id !== existing.id) {
+          throw new Error(
+            `El código de barras ${cleanBarcode} ya pertenece a "${duplicate.name}".`
+          );
+        }
+      }
+
+      const storeId = existing.storeId || (await resolveLocalStoreId());
+      const nowIso = new Date().toISOString();
+
+      const normalizedPayload: UpdateProductMutationPayload = {
+        barcode: cleanBarcode,
+        name: cleanName,
+        familyGroup: cleanFamily,
+        costNet: Math.max(0, Math.round(params.payload.costNet)),
+        salePriceGross: Math.max(0, Math.round(params.payload.salePriceGross)),
+        pricingMode: params.payload.pricingMode,
+        targetMarginPercent: Math.max(
+          0,
+          Math.min(500, Math.round(params.payload.targetMarginPercent))
+        ),
+        minStock: Math.max(0, Math.round(params.payload.minStock)),
+        isActive:
+          typeof params.payload.isActive === "boolean"
+            ? params.payload.isActive
+            : existing.isActive,
+      };
+
+      const updatedProduct: LocalProduct = {
+        ...existing,
+        barcode: normalizedPayload.barcode,
+        name: normalizedPayload.name,
+        familyGroup: normalizedPayload.familyGroup,
+        costNet: normalizedPayload.costNet,
+        salePriceGross: normalizedPayload.salePriceGross,
+        pricingMode: normalizedPayload.pricingMode,
+        targetMarginPercent: normalizedPayload.targetMarginPercent,
+        minStock: normalizedPayload.minStock,
+        isActive: normalizedPayload.isActive ?? existing.isActive,
+        isPendingSync: true,
+        updatedAt: nowIso,
+      };
+
+      const mutation: LocalInventoryOutbox = {
+        clientMutationId: crypto.randomUUID(),
+        storeId,
+        mutationType: "update_product",
+        productId: existing.id,
+        clientProductId: existing.clientProductId ?? null,
+        productNameSnapshot: normalizedPayload.name,
+        createdAt: nowIso,
+        syncedAt: null,
+        syncStatus: "pending",
+        retryCount: 0,
+        lastError: null,
+        payload: normalizedPayload,
+      };
+
+      await posDb.products.put(updatedProduct);
+      await posDb.inventoryOutbox.add(mutation);
+
+      return { product: updatedProduct, mutation };
+    }
+  );
+}
+
+/**
+ * Registra una entrada de mercadería (+N) o ajuste/merma (-N) 100% offline en Dexie.js
+ * aplicando el delta al instante en el stock local y encolando la variación inmutable en inventoryOutbox.
+ */
+export async function registerStockEntryOffline(params: {
+  productId: number;
+  payload: StockEntryMutationPayload;
+}): Promise<{ product: LocalProduct; mutation: LocalInventoryOutbox }> {
+  if (
+    !Number.isInteger(params.payload.quantityDelta) ||
+    params.payload.quantityDelta === 0
+  ) {
+    throw new Error("La variación de stock debe ser un número entero distinto de 0.");
+  }
+
+  return posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.inventoryOutbox,
+    posDb.syncMeta,
+    async () => {
+      const existing = await posDb.products.get(params.productId);
+      if (!existing) {
+        throw new Error("Producto no encontrado en el catálogo local.");
+      }
+
+      const nextStock = existing.stock + params.payload.quantityDelta;
+      if (nextStock < 0) {
+        throw new Error(
+          `El stock no puede quedar negativo (disponible local: ${existing.stock}).`
+        );
+      }
+
+      const storeId = existing.storeId || (await resolveLocalStoreId());
+      const nowIso = new Date().toISOString();
+      const hasNewCost =
+        typeof params.payload.unitCostNet === "number" &&
+        params.payload.unitCostNet >= 0;
+
+      const normalizedPayload: StockEntryMutationPayload = {
+        movementType: params.payload.movementType,
+        quantityDelta: params.payload.quantityDelta,
+        unitCostNet: hasNewCost ? Math.round(params.payload.unitCostNet!) : null,
+        note: params.payload.note?.trim() || null,
+      };
+
+      const updatedProduct: LocalProduct = {
+        ...existing,
+        stock: nextStock,
+        costNet: hasNewCost ? normalizedPayload.unitCostNet! : existing.costNet,
+        isPendingSync: true,
+        updatedAt: nowIso,
+      };
+
+      const mutation: LocalInventoryOutbox = {
+        clientMutationId: crypto.randomUUID(),
+        storeId,
+        mutationType: "stock_entry",
+        productId: existing.id,
+        clientProductId: existing.clientProductId ?? null,
+        productNameSnapshot: existing.name,
+        createdAt: nowIso,
+        syncedAt: null,
+        syncStatus: "pending",
+        retryCount: 0,
+        lastError: null,
+        payload: normalizedPayload,
+      };
+
+      await posDb.products.put(updatedProduct);
+      await posDb.inventoryOutbox.add(mutation);
+
+      return { product: updatedProduct, mutation };
+    }
+  );
+}
+
+/**
+ * Encola una foto o PDF de factura comprimido localmente en Dexie.js
+ * cuando no hay internet, para procesarla con Gemini apenas vuelva la conexión.
+ */
+export async function enqueueOfflineInvoice(input: {
+  fileName: string;
+  mimeType: string;
+  base64Data: string;
+  previewDataUrl: string | null;
+  compressionLabel: string | null;
+}): Promise<LocalQueuedInvoice> {
+  const storeId = await resolveLocalStoreId();
+  const record: LocalQueuedInvoice = {
+    id: crypto.randomUUID(),
+    storeId,
+    fileName: input.fileName,
+    mimeType: input.mimeType,
+    base64Data: input.base64Data,
+    previewDataUrl: input.previewDataUrl,
+    compressionLabel: input.compressionLabel,
+    createdAt: new Date().toISOString(),
+  };
+  await posDb.queuedInvoices.add(record);
+  return record;
+}
+
+export async function removeQueuedInvoice(id: string): Promise<void> {
+  await posDb.queuedInvoices.delete(id);
 }

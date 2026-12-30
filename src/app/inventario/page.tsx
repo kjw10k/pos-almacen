@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   ArrowDownUp,
   Barcode,
+  Clock,
+  FileText,
   History,
   Layers,
   Loader2,
@@ -17,6 +19,7 @@ import {
   Search,
   Sparkles,
   Tag,
+  Trash2,
   WifiOff,
   X,
 } from "lucide-react";
@@ -45,7 +48,15 @@ import {
   type PricingMode,
 } from "@/lib/currency";
 import { detectFamilyPriceMismatches } from "@/lib/family-pricing";
-import { posDb, type LocalProduct } from "@/lib/offline/db";
+import {
+  createProductOffline,
+  posDb,
+  registerStockEntryOffline,
+  removeQueuedInvoice,
+  updateProductOffline,
+  type LocalProduct,
+  type LocalQueuedInvoice,
+} from "@/lib/offline/db";
 import {
   getSyncEngineState,
   pullCatalogDelta,
@@ -176,8 +187,10 @@ export default function InventarioPage() {
   const [stockError, setStockError] = useState<string | null>(null);
   const [stockSaving, setStockSaving] = useState(false);
 
-  // Modal Escáner de Facturas IA (Fase 2)
+  // Modal Escáner de Facturas IA (Fase 2 + Cola Offline)
   const [invoiceModalOpen, setInvoiceModalOpen] = useState(false);
+  const [activeQueuedInvoice, setActiveQueuedInvoice] =
+    useState<LocalQueuedInvoice | null>(null);
 
   // Modales Importar Excel/CSV (eleventa) y Ordenar Nombres con IA
   const [importModalOpen, setImportModalOpen] = useState(false);
@@ -210,10 +223,17 @@ export default function InventarioPage() {
 
   // Calcular cuántas unidades están en ventas locales pendientes o en conflicto
   const outboxSnapshot = useLiveQuery(async () => {
-    const rows = await posDb.salesOutbox
-      .where("syncStatus")
-      .anyOf(["pending", "syncing", "conflict"])
-      .toArray();
+    const [rows, invRows, queuedInvoiceRows] = await Promise.all([
+      posDb.salesOutbox
+        .where("syncStatus")
+        .anyOf(["pending", "syncing", "conflict"])
+        .toArray(),
+      posDb.inventoryOutbox
+        .where("syncStatus")
+        .anyOf(["pending", "syncing", "conflict"])
+        .toArray(),
+      posDb.queuedInvoices.orderBy("createdAt").reverse().toArray(),
+    ]);
 
     const reservedByProduct = new Map<number, number>();
     let conflictCount = 0;
@@ -230,8 +250,26 @@ export default function InventarioPage() {
       }
     }
 
-    return { reservedByProduct, conflictCount };
+    const pendingInventoryProductIds = new Set<number>();
+    let pendingInventoryCount = 0;
+    for (const m of invRows) {
+      pendingInventoryProductIds.add(m.productId);
+      if (m.syncStatus === "pending" || m.syncStatus === "syncing") {
+        pendingInventoryCount += 1;
+      }
+    }
+
+    return {
+      reservedByProduct,
+      conflictCount,
+      pendingInventoryCount,
+      pendingInventoryProductIds,
+      queuedInvoices: queuedInvoiceRows,
+    };
   }, []);
+
+  const queuedInvoices = outboxSnapshot?.queuedInvoices ?? [];
+  const pendingInventoryCount = outboxSnapshot?.pendingInventoryCount ?? 0;
 
   const filteredProducts = useMemo(() => {
     const all = products ?? [];
@@ -319,9 +357,10 @@ export default function InventarioPage() {
   }
 
   const isOnline = syncState.isOnline;
+  const isEffectivelyOffline =
+    !isOnline || (typeof navigator !== "undefined" && !navigator.onLine);
 
   function openCreateModal() {
-    if (!isOnline) return;
     setEditingProduct(null);
     setFormBarcode("");
     setFormName("");
@@ -340,7 +379,6 @@ export default function InventarioPage() {
   }
 
   function openEditModal(product: LocalProduct) {
-    if (!isOnline) return;
     setEditingProduct(product);
     setFormBarcode(product.barcode ?? "");
     setFormName(product.name);
@@ -359,7 +397,6 @@ export default function InventarioPage() {
   }
 
   function openStockModal(product: LocalProduct) {
-    if (!isOnline) return;
     setStockModalProduct(product);
     setStockMode("entry");
     setStockQty("1");
@@ -394,13 +431,6 @@ export default function InventarioPage() {
 
   async function handleProductSubmit(e: FormEvent) {
     e.preventDefault();
-    if (!isOnline) {
-      setFormError(
-        "Sin conexión: se requiere internet para guardar cambios en Neon."
-      );
-      return;
-    }
-
     setFormSaving(true);
     setFormError(null);
 
@@ -412,36 +442,98 @@ export default function InventarioPage() {
         500,
         parseIntField(formTargetMarginPercent)
       );
+      const cleanName = formName.trim();
+      const cleanBarcode = formBarcode.trim() || null;
+      const cleanFamilyGroup = formFamilyGroup.trim() || null;
+      const shouldUseOffline =
+        isEffectivelyOffline ||
+        (editingProduct !== null && editingProduct.id < 0);
 
       if (editingProduct) {
-        const res = await updateProductAction({
-          id: editingProduct.id,
-          barcode: formBarcode.trim() || null,
-          name: formName.trim(),
-          familyGroup: formFamilyGroup.trim() || null,
-          costNet,
-          salePriceGross,
-          pricingMode: formPricingMode,
-          targetMarginPercent,
-          minStock,
-          isActive: formIsActive,
-        });
-        if (!res.ok) {
-          setFormError(res.error ?? "Error al actualizar producto.");
-          return;
+        if (!shouldUseOffline) {
+          try {
+            const res = await updateProductAction({
+              id: editingProduct.id,
+              barcode: cleanBarcode,
+              name: cleanName,
+              familyGroup: cleanFamilyGroup,
+              costNet,
+              salePriceGross,
+              pricingMode: formPricingMode,
+              targetMarginPercent,
+              minStock,
+              isActive: formIsActive,
+            });
+            if (!res.ok) {
+              setFormError(res.error ?? "Error al actualizar producto.");
+              return;
+            }
+            await pullCatalogDelta();
+            setProductModalOpen(false);
+            setToast({
+              type: "success",
+              text: `Producto "${cleanName}" actualizado y sincronizado en Caja.`,
+            });
+            return;
+          } catch {
+            // Si cayó internet en el envío, encolar automáticamente en Dexie.js
+          }
         }
-        await pullCatalogDelta();
+
+        await updateProductOffline({
+          id: editingProduct.id,
+          payload: {
+            barcode: cleanBarcode,
+            name: cleanName,
+            familyGroup: cleanFamilyGroup,
+            costNet,
+            salePriceGross,
+            pricingMode: formPricingMode,
+            targetMarginPercent,
+            minStock,
+            isActive: formIsActive,
+          },
+        });
         setProductModalOpen(false);
         setToast({
           type: "success",
-          text: `Producto "${formName.trim()}" actualizado y sincronizado en Caja.`,
+          text: `Producto "${cleanName}" actualizado offline en Caja e Inventario. Se sincronizará con Neon al volver internet.`,
         });
       } else {
         const stock = parseIntField(formStock);
-        const res = await createProductAction({
-          barcode: formBarcode.trim() || null,
-          name: formName.trim(),
-          familyGroup: formFamilyGroup.trim() || null,
+        if (!shouldUseOffline) {
+          try {
+            const res = await createProductAction({
+              barcode: cleanBarcode,
+              name: cleanName,
+              familyGroup: cleanFamilyGroup,
+              costNet,
+              salePriceGross,
+              pricingMode: formPricingMode,
+              targetMarginPercent,
+              stock,
+              minStock,
+            });
+            if (!res.ok) {
+              setFormError(res.error ?? "Error al crear producto.");
+              return;
+            }
+            await pullCatalogDelta();
+            setProductModalOpen(false);
+            setToast({
+              type: "success",
+              text: `Producto "${cleanName}" creado en Neon y disponible en Caja.`,
+            });
+            return;
+          } catch {
+            // Caída de red durante la solicitud: crear offline en Dexie.js
+          }
+        }
+
+        await createProductOffline({
+          barcode: cleanBarcode,
+          name: cleanName,
+          familyGroup: cleanFamilyGroup,
           costNet,
           salePriceGross,
           pricingMode: formPricingMode,
@@ -449,17 +541,18 @@ export default function InventarioPage() {
           stock,
           minStock,
         });
-        if (!res.ok) {
-          setFormError(res.error ?? "Error al crear producto.");
-          return;
-        }
-        await pullCatalogDelta();
         setProductModalOpen(false);
         setToast({
           type: "success",
-          text: `Producto "${formName.trim()}" creado en Neon y disponible en Caja.`,
+          text: `Producto "${cleanName}" creado offline. Ya puedes venderlo en Caja y se subirá a Neon apenas vuelva internet.`,
         });
       }
+    } catch (err) {
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : "No fue posible guardar el producto."
+      );
     } finally {
       setFormSaving(false);
     }
@@ -468,12 +561,6 @@ export default function InventarioPage() {
   async function handleStockSubmit(e: FormEvent) {
     e.preventDefault();
     if (!stockModalProduct) return;
-    if (!isOnline) {
-      setStockError(
-        "Sin conexión: ingresar o ajustar stock requiere conexión con Neon."
-      );
-      return;
-    }
 
     const qty = parseIntField(stockQty);
     if (qty <= 0) {
@@ -492,34 +579,69 @@ export default function InventarioPage() {
     setStockSaving(true);
     setStockError(null);
 
-    try {
-      const res = await registerStockEntryAction({
-        productId: stockModalProduct.id,
-        movementType: stockMode === "entry" ? "manual_entry" : "adjustment",
-        quantityDelta,
-        unitCostNet:
-          stockMode === "entry" && stockNewCostNet.trim() !== ""
-            ? parseIntField(stockNewCostNet)
-            : null,
-        note: stockNote.trim() || null,
-      });
+    const movementType = stockMode === "entry" ? "manual_entry" : "adjustment";
+    const unitCostNet =
+      stockMode === "entry" && stockNewCostNet.trim() !== ""
+        ? parseIntField(stockNewCostNet)
+        : null;
+    const note = stockNote.trim() || null;
+    const shouldUseOffline = isEffectivelyOffline || stockModalProduct.id < 0;
 
-      if (!res.ok) {
-        setStockError(res.error ?? "No se pudo registrar el movimiento.");
-        return;
+    try {
+      if (!shouldUseOffline) {
+        try {
+          const res = await registerStockEntryAction({
+            productId: stockModalProduct.id,
+            movementType,
+            quantityDelta,
+            unitCostNet,
+            note,
+          });
+
+          if (!res.ok) {
+            setStockError(res.error ?? "No se pudo registrar el movimiento.");
+            return;
+          }
+
+          await pullCatalogDelta();
+          const updatedName = stockModalProduct.name;
+          const newStock =
+            res.data?.stock ?? stockModalProduct.stock + quantityDelta;
+          const hasConflicts = (outboxSnapshot?.conflictCount ?? 0) > 0;
+
+          setStockModalProduct(null);
+          setToast({
+            type: "success",
+            text: `Stock de "${updatedName}" actualizado a ${newStock} un. en Neon y Caja.`,
+            showRetryConflicts: stockMode === "entry" && hasConflicts,
+          });
+          return;
+        } catch {
+          // Si falló la red al enviar, encolar en Dexie.js
+        }
       }
 
-      await pullCatalogDelta();
-      const updatedName = stockModalProduct.name;
-      const newStock = res.data?.stock ?? stockModalProduct.stock + quantityDelta;
-      const hasConflicts = (outboxSnapshot?.conflictCount ?? 0) > 0;
+      const { product: updatedLocal } = await registerStockEntryOffline({
+        productId: stockModalProduct.id,
+        payload: {
+          movementType,
+          quantityDelta,
+          unitCostNet,
+          note,
+        },
+      });
 
       setStockModalProduct(null);
       setToast({
         type: "success",
-        text: `Stock de "${updatedName}" actualizado a ${newStock} un. en Neon y Caja.`,
-        showRetryConflicts: stockMode === "entry" && hasConflicts,
+        text: `Stock de "${updatedLocal.name}" actualizado offline a ${updatedLocal.stock} un. Ya disponible en Caja; se sincronizará con Neon al volver internet.`,
       });
+    } catch (err) {
+      setStockError(
+        err instanceof Error
+          ? err.message
+          : "No fue posible registrar el movimiento."
+      );
     } finally {
       setStockSaving(false);
     }
@@ -543,16 +665,29 @@ export default function InventarioPage() {
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6">
-      {/* Banner explícito de modo Offline en /inventario */}
-      {!isOnline && (
-        <div className="flex flex-wrap items-center gap-3 rounded-xl border-2 border-orange-300 bg-orange-50 px-4 py-3 text-orange-950">
-          <WifiOff className="h-5 w-5 shrink-0 text-orange-600" />
-          <div className="text-sm">
-            <span className="font-extrabold">Modo solo lectura (Sin internet):</span>{" "}
-            Puedes consultar todo el inventario desde el espejo local de Dexie.js,
-            pero crear/editar productos o ingresar stock requiere conexión activa
-            con Neon Postgres.
+      {/* Banner explícito de modo Offline activo (100% operativo en Dexie.js) */}
+      {isEffectivelyOffline && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-amber-950">
+          <div className="flex items-start gap-3">
+            <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
+            <div className="text-sm">
+              <span className="font-extrabold">
+                Modo Offline activo (Sin internet):
+              </span>{" "}
+              Puedes crear productos nuevos, editar precios, ingresar stock y
+              tomar/encolar fotos de facturas normalmente. Todo se refleja al
+              instante en <strong>Caja</strong> y se sincronizará con Neon
+              automáticamente (antes que las ventas) apenas vuelva la conexión.
+            </div>
           </div>
+          {pendingInventoryCount > 0 && (
+            <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-extrabold text-amber-950">
+              {pendingInventoryCount}{" "}
+              {pendingInventoryCount === 1
+                ? "cambio de inventario en cola"
+                : "cambios de inventario en cola"}
+            </span>
+          )}
         </div>
       )}
 
@@ -604,19 +739,30 @@ export default function InventarioPage() {
         <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            disabled={!isOnline}
-            onClick={() => setInvoiceModalOpen(true)}
+            onClick={() => {
+              setActiveQueuedInvoice(null);
+              setInvoiceModalOpen(true);
+            }}
             title={
-              isOnline
-                ? "Escanear factura de proveedor con IA (Gemini 4 Hydrogen)"
-                : "Requiere conexión a internet para analizar facturas con IA"
+              isEffectivelyOffline
+                ? "Sin internet: toma o sube fotos de facturas para encolarlas y procesarlas luego con Gemini"
+                : "Escanear factura de proveedor con IA"
             }
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-black text-white shadow-md transition-colors hover:bg-slate-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-black text-white shadow-md transition-colors hover:bg-slate-800"
           >
             <span className="text-base leading-none" aria-hidden="true">
               📸
             </span>
-            <span>Escanear Factura</span>
+            <span>
+              {isEffectivelyOffline
+                ? "Encolar Factura (Offline)"
+                : "Escanear Factura"}
+            </span>
+            {queuedInvoices.length > 0 && (
+              <span className="rounded-full bg-amber-400 px-2 py-0.5 text-xs font-black text-slate-950">
+                {queuedInvoices.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -640,7 +786,7 @@ export default function InventarioPage() {
             onClick={() => setStandardizeModalOpen(true)}
             title={
               isOnline
-                ? "Estandarizar nombres del catálogo con Gemini 4 Hydrogen"
+                ? "Estandarizar nombres del catálogo con IA"
                 : "Requiere conexión a internet para usar IA"
             }
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-indigo-200 bg-indigo-50 px-3.5 py-3 text-sm font-extrabold text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
@@ -651,14 +797,13 @@ export default function InventarioPage() {
 
           <button
             type="button"
-            disabled={!isOnline}
             onClick={openCreateModal}
             title={
-              isOnline
-                ? "Crear un nuevo producto en Neon"
-                : "Requiere conexión a internet para crear productos"
+              isEffectivelyOffline
+                ? "Crear producto nuevo offline (disponible de inmediato en Caja)"
+                : "Crear un nuevo producto en Neon"
             }
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
             Nuevo Producto
@@ -677,6 +822,102 @@ export default function InventarioPage() {
           </button>
         </div>
       </div>
+
+      {/* Sección: Facturas en cola (esperando internet) */}
+      {queuedInvoices.length > 0 && (
+        <section className="rounded-2xl border-2 border-sky-300 bg-sky-50/80 p-4 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5">
+              <Clock className="h-5 w-5 text-sky-700" />
+              <div>
+                <h2 className="text-sm font-black text-sky-950">
+                  Facturas en cola ({queuedInvoices.length}){" "}
+                  {isEffectivelyOffline
+                    ? "— Esperando internet"
+                    : "— ¡Listas para procesar con Gemini!"}
+                </h2>
+                <p className="text-xs text-sky-900/80">
+                  Guardadas comprimidas localmente en este equipo.{" "}
+                  {isEffectivelyOffline
+                    ? "Apenas vuelva la conexión podrás leerlas con IA en 1 clic."
+                    : "Presiona Procesar con Gemini en cada factura para revisar e ingresar su stock."}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveQueuedInvoice(null);
+                setInvoiceModalOpen(true);
+              }}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-sky-300 bg-white px-3 py-2 text-xs font-extrabold text-sky-900 hover:bg-sky-100"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Agregar otra foto
+            </button>
+          </div>
+
+          <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2 xl:grid-cols-3">
+            {queuedInvoices.map((qi) => (
+              <div
+                key={qi.id}
+                className="flex items-center justify-between gap-3 rounded-xl border border-sky-200 bg-white p-3 shadow-2xs"
+              >
+                <div className="flex min-w-0 items-center gap-3">
+                  {qi.previewDataUrl ? (
+                    /* eslint-disable-next-line @next/next/no-img-element */
+                    <img
+                      src={qi.previewDataUrl}
+                      alt={qi.fileName}
+                      className="h-12 w-12 shrink-0 rounded-lg border border-slate-200 object-cover"
+                    />
+                  ) : (
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+                      <FileText className="h-6 w-6" />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <div className="truncate text-xs font-extrabold text-slate-900">
+                      {qi.fileName}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {formatDateTimeCL(qi.createdAt)}
+                    </div>
+                    {qi.compressionLabel && (
+                      <div className="truncate text-[10px] font-semibold text-emerald-700">
+                        {qi.compressionLabel}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isEffectivelyOffline}
+                    onClick={() => {
+                      setActiveQueuedInvoice(qi);
+                      setInvoiceModalOpen(true);
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-black text-white shadow-2xs hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {isEffectivelyOffline ? "Esperando red" : "Procesar"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void removeQueuedInvoice(qi.id)}
+                    title="Eliminar de la cola"
+                    className="cursor-pointer rounded-lg border border-slate-200 p-2 text-slate-400 hover:border-red-200 hover:bg-red-50 hover:text-red-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Banner de Alerta: Precios desfasados dentro de una misma Familia */}
       {familyMismatches.length > 0 && (
@@ -880,8 +1121,18 @@ export default function InventarioPage() {
                       </td>
 
                       <td className="px-4 py-3">
-                        <div className="font-bold text-slate-900">
-                          {product.name}
+                        <div className="flex flex-wrap items-center gap-1.5 font-bold text-slate-900">
+                          <span>{product.name}</span>
+                          {(product.id < 0 ||
+                            product.isPendingSync ||
+                            outboxSnapshot?.pendingInventoryProductIds.has(
+                              product.id
+                            )) && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-extrabold text-amber-900">
+                              <Clock className="h-2.5 w-2.5" />
+                              Pendiente sync
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
                           {pricingMode === "fixed_suggested" ? (
@@ -959,14 +1210,13 @@ export default function InventarioPage() {
                         <div className="inline-flex items-center justify-end gap-1.5">
                           <button
                             type="button"
-                            disabled={!isOnline}
                             onClick={() => openStockModal(product)}
                             title={
-                              isOnline
-                                ? "Ingresar mercadería o ajustar stock"
-                                : "Requiere conexión a internet"
+                              isEffectivelyOffline
+                                ? "Ingresar o ajustar stock offline (se sincronizará al volver internet)"
+                                : "Ingresar mercadería o ajustar stock"
                             }
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
                           >
                             <ArrowDownUp className="h-3.5 w-3.5" />
                             Stock
@@ -974,14 +1224,13 @@ export default function InventarioPage() {
 
                           <button
                             type="button"
-                            disabled={!isOnline}
                             onClick={() => openEditModal(product)}
                             title={
-                              isOnline
-                                ? "Editar ficha del producto"
-                                : "Requiere conexión a internet"
+                              isEffectivelyOffline
+                                ? "Editar producto offline (se sincronizará al volver internet)"
+                                : "Editar ficha del producto"
                             }
-                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 disabled:cursor-not-allowed disabled:opacity-40"
+                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                           >
                             <Pencil className="h-3.5 w-3.5" />
                             Editar
@@ -1703,12 +1952,17 @@ export default function InventarioPage() {
           </div>
         </div>
       )}
-      {/* MODAL 4: Escáner de Facturas IA (Gemini 4 Hydrogen + Revisión Humana) */}
+      {/* MODAL 4: Escáner de Facturas IA (Gemini + Revisión Humana + Cola Offline) */}
       <InvoiceScannerModal
         open={invoiceModalOpen}
         products={products ?? []}
-        onClose={() => setInvoiceModalOpen(false)}
+        initialQueuedInvoice={activeQueuedInvoice}
+        onClose={() => {
+          setInvoiceModalOpen(false);
+          setActiveQueuedInvoice(null);
+        }}
         onConfirmed={(result) => {
+          setActiveQueuedInvoice(null);
           setToast({
             type: "success",
             text: `Factura de "${result.supplierName}" ingresada: +${result.totalUnitsAdded} un. (${result.updatedProductsCount} actualizados, ${result.createdProductsCount} nuevos).`,

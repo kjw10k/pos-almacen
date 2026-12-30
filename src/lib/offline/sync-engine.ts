@@ -6,6 +6,7 @@ import {
   saveLastStoreBranding,
   setActiveLocalStoreId,
   SYNC_META_KEYS,
+  type LocalInventoryOutbox,
   type LocalProduct,
   type LocalSaleOutbox,
   type LocalStoreInfo,
@@ -44,6 +45,13 @@ interface SyncSaleApiConflict {
   error: string;
   code: "INSUFFICIENT_STOCK";
   conflicts: SaleConflictItem[];
+}
+
+interface SyncInventoryApiSuccess {
+  status: "synced" | "already_synced";
+  serverProductId: number;
+  syncedAt: string;
+  product: LocalProduct | null;
 }
 
 interface CatalogDeltaResponse {
@@ -149,7 +157,282 @@ export async function checkRealConnectivity(): Promise<boolean> {
 }
 
 /**
- * 1° PASO ESTRICTO: Push FIFO de ventas pendientes en salesOutbox hacia Neon.
+ * Remapea atómicamente en IndexedDB un ID temporal negativo (producto creado offline)
+ * al serverProductId asignado por Neon Postgres, actualizando el catálogo local,
+ * mutaciones pendientes posteriores en inventoryOutbox y ventas pendientes en salesOutbox.
+ */
+async function remapTempProductIdInDexie(params: {
+  oldLocalId: number;
+  serverProductId: number;
+  clientProductId: string | null;
+  serverProduct: LocalProduct | null;
+}): Promise<void> {
+  const { oldLocalId, serverProductId, clientProductId, serverProduct } = params;
+  if (oldLocalId === serverProductId) return;
+
+  await posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.inventoryOutbox,
+    posDb.salesOutbox,
+    async () => {
+      const localProd = await posDb.products.get(oldLocalId);
+
+      // 1. Remapear mutaciones restantes en inventoryOutbox que apuntaban al ID temporal
+      const allInvMutations = await posDb.inventoryOutbox.toArray();
+      const invUpdates: LocalInventoryOutbox[] = [];
+      let hasMorePendingInvForProduct = false;
+
+      for (const m of allInvMutations) {
+        const matches =
+          m.productId === oldLocalId ||
+          (clientProductId !== null && m.clientProductId === clientProductId);
+        if (!matches) continue;
+
+        if (m.syncStatus === "pending" || m.syncStatus === "syncing") {
+          hasMorePendingInvForProduct = true;
+        }
+        if (m.productId !== serverProductId) {
+          invUpdates.push({ ...m, productId: serverProductId });
+        }
+      }
+      if (invUpdates.length > 0) {
+        await posDb.inventoryOutbox.bulkPut(invUpdates);
+      }
+
+      // 2. Remapear líneas de ventas pendientes/conflicto en salesOutbox que vendieron este producto offline
+      const allSales = await posDb.salesOutbox.toArray();
+      const saleUpdates: LocalSaleOutbox[] = [];
+      let hasPendingSalesForProduct = false;
+
+      for (const sale of allSales) {
+        let touched = false;
+        const nextItems = sale.items.map((item) => {
+          if (item.productId === oldLocalId) {
+            touched = true;
+            return { ...item, productId: serverProductId };
+          }
+          return item;
+        });
+
+        if (touched) {
+          if (sale.syncStatus === "pending" || sale.syncStatus === "syncing") {
+            hasPendingSalesForProduct = true;
+          }
+          saleUpdates.push({ ...sale, items: nextItems });
+        }
+      }
+      if (saleUpdates.length > 0) {
+        await posDb.salesOutbox.bulkPut(saleUpdates);
+      }
+
+      // 3. Mover el producto en posDb.products al ID real de Neon preservando el stock local
+      // si todavía quedan mutaciones de inventario o ventas pendientes por sincronizar
+      await posDb.products.delete(oldLocalId);
+
+      if (localProd) {
+        const preserveLocalState =
+          hasMorePendingInvForProduct || hasPendingSalesForProduct;
+        const merged: LocalProduct =
+          serverProduct && !preserveLocalState
+            ? {
+                ...serverProduct,
+                clientProductId: clientProductId ?? localProd.clientProductId,
+                isPendingSync: false,
+              }
+            : {
+                ...(serverProduct ?? localProd),
+                id: serverProductId,
+                name: localProd.name,
+                barcode: localProd.barcode,
+                familyGroup: localProd.familyGroup,
+                costNet: localProd.costNet,
+                salePriceGross: localProd.salePriceGross,
+                pricingMode: localProd.pricingMode,
+                targetMarginPercent: localProd.targetMarginPercent,
+                stock: localProd.stock,
+                minStock: localProd.minStock,
+                isActive: localProd.isActive,
+                clientProductId: clientProductId ?? localProd.clientProductId,
+                isPendingSync: preserveLocalState,
+              };
+        await posDb.products.put(merged);
+      } else if (serverProduct) {
+        await posDb.products.put({
+          ...serverProduct,
+          clientProductId,
+          isPendingSync: false,
+        });
+      }
+    }
+  );
+}
+
+/**
+ * 1° PASO ESTRICTO: Push FIFO de mutaciones de inventario pendientes (inventoryOutbox)
+ * ANTES de subir ventas, para que productos nuevos y entradas de stock offline existan en Neon
+ * antes de descontar ventas realizadas sin internet.
+ */
+async function pushPendingInventoryFIFO(): Promise<{
+  networkFailed: boolean;
+  pushedCount: number;
+}> {
+  const stuckSyncing = await posDb.inventoryOutbox
+    .where("syncStatus")
+    .equals("syncing")
+    .toArray();
+  if (stuckSyncing.length > 0) {
+    await posDb.inventoryOutbox.bulkPut(
+      stuckSyncing.map((m) => ({ ...m, syncStatus: "pending" as const }))
+    );
+  }
+
+  const pendingOrder = await posDb.inventoryOutbox
+    .where("syncStatus")
+    .equals("pending")
+    .sortBy("createdAt");
+
+  let pushedCount = 0;
+
+  for (const stub of pendingOrder) {
+    // Releer desde Dexie en cada iteración para recibir productId recién remapeado
+    const mutation = await posDb.inventoryOutbox.get(stub.clientMutationId);
+    if (!mutation || mutation.syncStatus !== "pending") continue;
+
+    // Si es una edición o entrada de stock sobre un producto creado offline cuyo create_product aún no tiene ID real
+    if (mutation.mutationType !== "create_product" && mutation.productId <= 0) {
+      await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+        syncStatus: "conflict",
+        retryCount: mutation.retryCount + 1,
+        lastError:
+          "Depende de la creación de un producto offline que aún no pudo sincronizarse en Neon.",
+      });
+      continue;
+    }
+
+    await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+      syncStatus: "syncing",
+      lastError: null,
+    });
+
+    try {
+      const bodyPayload =
+        mutation.mutationType === "create_product"
+          ? {
+              clientMutationId: mutation.clientMutationId,
+              mutationType: "create_product" as const,
+              clientProductId: mutation.clientProductId ?? crypto.randomUUID(),
+              createdAt: mutation.createdAt,
+              payload: mutation.payload,
+            }
+          : {
+              clientMutationId: mutation.clientMutationId,
+              mutationType: mutation.mutationType,
+              productId: mutation.productId,
+              clientProductId: mutation.clientProductId,
+              createdAt: mutation.createdAt,
+              payload: mutation.payload,
+            };
+
+      const response = await fetch("/api/sync/inventory", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify(bodyPayload),
+      });
+
+      if (response.ok) {
+        const data = (await response.json()) as SyncInventoryApiSuccess;
+
+        await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+          syncStatus: "synced",
+          productId: data.serverProductId,
+          syncedAt: data.syncedAt,
+          lastError: null,
+        });
+
+        if (
+          mutation.mutationType === "create_product" &&
+          mutation.productId < 0 &&
+          data.serverProductId > 0
+        ) {
+          await remapTempProductIdInDexie({
+            oldLocalId: mutation.productId,
+            serverProductId: data.serverProductId,
+            clientProductId: mutation.clientProductId,
+            serverProduct: data.product,
+          });
+        } else if (data.product) {
+          // Si ya no quedan más mutaciones ni ventas pendientes para este producto, quitar marca pendiente
+          const remainingForProd = await posDb.inventoryOutbox
+            .where("syncStatus")
+            .anyOf(["pending", "syncing"])
+            .filter((m) => m.productId === data.serverProductId)
+            .count();
+          if (remainingForProd === 0) {
+            const currentLocal = await posDb.products.get(data.serverProductId);
+            if (currentLocal) {
+              await posDb.products.put({
+                ...currentLocal,
+                isPendingSync: false,
+              });
+            }
+          }
+        }
+
+        pushedCount += 1;
+        continue;
+      }
+
+      if (response.status === 401) {
+        await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+          syncStatus: "pending",
+        });
+        handleUnauthorizedSession();
+        return { networkFailed: true, pushedCount };
+      }
+
+      if (
+        response.status === 409 ||
+        response.status === 400 ||
+        response.status === 422
+      ) {
+        const errBody = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+          syncStatus: "conflict",
+          retryCount: mutation.retryCount + 1,
+          lastError:
+            errBody?.error ||
+            `Conflicto al sincronizar inventario (HTTP ${response.status}).`,
+        });
+        continue;
+      }
+
+      // 5xx: reintento automático con backoff
+      await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+        syncStatus: "pending",
+        retryCount: mutation.retryCount + 1,
+        lastError: `Error temporal del servidor (HTTP ${response.status}). Se reintentará automáticamente.`,
+      });
+      return { networkFailed: true, pushedCount };
+    } catch {
+      await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+        syncStatus: "pending",
+        retryCount: mutation.retryCount + 1,
+        lastError:
+          "Sin conexión al sincronizar inventario. Se reintentará automáticamente.",
+      });
+      return { networkFailed: true, pushedCount };
+    }
+  }
+
+  return { networkFailed: false, pushedCount };
+}
+
+/**
+ * 2° PASO ESTRICTO: Push FIFO de ventas pendientes en salesOutbox hacia Neon.
  */
 async function pushPendingSalesFIFO(): Promise<{
   networkFailed: boolean;
@@ -173,7 +456,22 @@ async function pushPendingSalesFIFO(): Promise<{
 
   let pushedCount = 0;
 
-  for (const sale of pendingSales) {
+  for (const stub of pendingSales) {
+    // Releer desde Dexie por si un producto offline recién fue remapeado a su ID real
+    const sale = await posDb.salesOutbox.get(stub.clientSaleId);
+    if (!sale || sale.syncStatus !== "pending") continue;
+
+    // Si algún ítem todavía tiene ID temporal negativo, la creación del producto falló y requiere resolver conflicto primero
+    if (sale.items.some((item) => item.productId <= 0)) {
+      await posDb.salesOutbox.update(sale.clientSaleId, {
+        syncStatus: "conflict",
+        retryCount: sale.retryCount + 1,
+        lastError:
+          "Esta venta incluye un producto creado sin internet cuya sincronización en Neon tiene un conflicto pendiente.",
+      });
+      continue;
+    }
+
     await posDb.salesOutbox.update(sale.clientSaleId, {
       syncStatus: "syncing",
       lastError: null,
@@ -267,17 +565,23 @@ async function pushPendingSalesFIFO(): Promise<{
 }
 
 /**
- * 2° PASO ESTRICTO: Pull incremental del catálogo por cursor updated_at.
- * Jamás pisa descuentos locales de ventas todavía pendientes.
+ * 3° PASO ESTRICTO: Pull incremental del catálogo por cursor updated_at.
+ * Jamás pisa cambios locales de inventario ni ventas todavía pendientes.
  */
 async function pullCatalogDeltaInternal(): Promise<void> {
-  // Seguridad: si aún hay ventas pendientes sin subir, no pisar el stock local
-  const remainingPending = await posDb.salesOutbox
-    .where("syncStatus")
-    .anyOf(["pending", "syncing"])
-    .count();
+  // Seguridad: si aún hay mutaciones de inventario o ventas pendientes sin subir, no pisar el estado local
+  const [remainingPendingSales, remainingPendingInventory] = await Promise.all([
+    posDb.salesOutbox
+      .where("syncStatus")
+      .anyOf(["pending", "syncing"])
+      .count(),
+    posDb.inventoryOutbox
+      .where("syncStatus")
+      .anyOf(["pending", "syncing"])
+      .count(),
+  ]);
 
-  if (remainingPending > 0) {
+  if (remainingPendingSales > 0 || remainingPendingInventory > 0) {
     return;
   }
 
@@ -371,7 +675,8 @@ function scheduleNextBackoff() {
 }
 
 /**
- * Ejecuta un ciclo completo de sincronización (1° Health -> 2° Push FIFO -> 3° Pull Delta).
+ * Ejecuta un ciclo completo de sincronización:
+ * 1° Health -> 2° Push FIFO Inventario -> 3° Push FIFO Ventas -> 4° Pull Delta Catálogo.
  */
 export async function runSyncCycle(): Promise<boolean> {
   const result = await withSyncLock(async () => {
@@ -384,6 +689,19 @@ export async function runSyncCycle(): Promise<boolean> {
         emitState({
           isOnline: false,
           isSyncing: false,
+        });
+        scheduleNextBackoff();
+        return false;
+      }
+
+      const invPushResult = await pushPendingInventoryFIFO();
+      if (invPushResult.networkFailed) {
+        consecutiveFailures += 1;
+        emitState({
+          isOnline: false,
+          isSyncing: false,
+          lastError:
+            "Conexión interrumpida al sincronizar cambios de inventario.",
         });
         scheduleNextBackoff();
         return false;
@@ -472,6 +790,54 @@ export async function retryAllConflictSales(): Promise<boolean> {
 }
 
 /**
+ * Reintenta con 1 clic una mutación de inventario en conflicto.
+ */
+export async function retryConflictInventoryMutation(
+  clientMutationId: string
+): Promise<boolean> {
+  const existing = await posDb.inventoryOutbox.get(clientMutationId);
+  if (!existing) return false;
+
+  await posDb.inventoryOutbox.update(clientMutationId, {
+    syncStatus: "pending",
+    lastError: null,
+  });
+
+  return runSyncCycle();
+}
+
+/**
+ * Descarta una mutación de inventario en conflicto si el usuario decide omitirla.
+ */
+export async function discardConflictInventoryMutation(
+  clientMutationId: string
+): Promise<void> {
+  await posDb.inventoryOutbox.delete(clientMutationId);
+}
+
+/**
+ * Reintenta todas las mutaciones de inventario en conflicto.
+ */
+export async function retryAllConflictInventoryMutations(): Promise<boolean> {
+  const conflicts = await posDb.inventoryOutbox
+    .where("syncStatus")
+    .equals("conflict")
+    .toArray();
+
+  if (conflicts.length === 0) return true;
+
+  await posDb.inventoryOutbox.bulkPut(
+    conflicts.map((m) => ({
+      ...m,
+      syncStatus: "pending" as const,
+      lastError: null,
+    }))
+  );
+
+  return runSyncCycle();
+}
+
+/**
  * Inicia listeners globales del navegador y verificación periódica cuando hay cola pendiente.
  */
 export function startSyncEngine(): () => void {
@@ -511,15 +877,15 @@ export function startSyncEngine(): () => void {
     }
   };
 
-  // Latido cada 45s para confirmar salida real a internet o drenar cola pendiente
+  // Latido cada 45s para confirmar salida real a internet o drenar colas pendientes
   const heartbeatId = setInterval(() => {
     if (document.visibilityState === "visible") {
       void (async () => {
-        const pending = await posDb.salesOutbox
-          .where("syncStatus")
-          .equals("pending")
-          .count();
-        if (pending > 0 || !engineState.isOnline) {
+        const [pendingSales, pendingInv] = await Promise.all([
+          posDb.salesOutbox.where("syncStatus").equals("pending").count(),
+          posDb.inventoryOutbox.where("syncStatus").equals("pending").count(),
+        ]);
+        if (pendingSales > 0 || pendingInv > 0 || !engineState.isOnline) {
           await runSyncCycle();
         } else {
           await checkRealConnectivity();

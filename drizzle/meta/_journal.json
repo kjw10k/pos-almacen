@@ -50,6 +50,13 @@
       "when": 1798577415077,
       "tag": "0006_saas_multi_tenant_stores",
       "breakpoints": true
+    },
+    {
+      "idx": 7,
+      "version": "7",
+      "when": 1798596984297,
+      "tag": "0007_add_inventory_sync_mutations",
+      "breakpoints": true
     }
   ]
 }

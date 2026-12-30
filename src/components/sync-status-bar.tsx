@@ -31,12 +31,16 @@ import {
   clearActiveLocalStoreSession,
   posDb,
   SYNC_META_KEYS,
+  type LocalInventoryOutbox,
   type LocalSaleOutbox,
   type LocalStoreInfo,
 } from "@/lib/offline/db";
 import {
+  discardConflictInventoryMutation,
   getSyncEngineState,
+  retryAllConflictInventoryMutations,
   retryAllConflictSales,
+  retryConflictInventoryMutation,
   retryConflictSale,
   runSyncCycle,
   startSyncEngine,
@@ -119,27 +123,49 @@ export function SyncStatusBar() {
   }, []);
 
   const outboxSummary = useLiveQuery(async () => {
-    const [pending, syncing, conflicts] = await Promise.all([
+    const [
+      pendingSalesRows,
+      syncingSalesRows,
+      conflictSalesRows,
+      pendingInvRows,
+      syncingInvRows,
+      conflictInvRows,
+    ] = await Promise.all([
       posDb.salesOutbox.where("syncStatus").equals("pending").toArray(),
       posDb.salesOutbox.where("syncStatus").equals("syncing").toArray(),
       posDb.salesOutbox.where("syncStatus").equals("conflict").toArray(),
+      posDb.inventoryOutbox.where("syncStatus").equals("pending").toArray(),
+      posDb.inventoryOutbox.where("syncStatus").equals("syncing").toArray(),
+      posDb.inventoryOutbox.where("syncStatus").equals("conflict").toArray(),
     ]);
 
-    conflicts.sort((a, b) => b.soldAt.localeCompare(a.soldAt));
-    pending.sort((a, b) => a.soldAt.localeCompare(b.soldAt));
+    conflictSalesRows.sort((a, b) => b.soldAt.localeCompare(a.soldAt));
+    pendingSalesRows.sort((a, b) => a.soldAt.localeCompare(b.soldAt));
+    conflictInvRows.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    pendingInvRows.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 
     return {
-      pendingSales: [...syncing, ...pending],
-      conflictSales: conflicts,
-      pendingCount: pending.length + syncing.length,
-      conflictCount: conflicts.length,
+      pendingSales: [...syncingSalesRows, ...pendingSalesRows],
+      conflictSales: conflictSalesRows,
+      pendingSalesCount: pendingSalesRows.length + syncingSalesRows.length,
+      conflictSalesCount: conflictSalesRows.length,
+      pendingInventory: [...syncingInvRows, ...pendingInvRows],
+      conflictInventory: conflictInvRows,
+      pendingInventoryCount: pendingInvRows.length + syncingInvRows.length,
+      conflictInventoryCount: conflictInvRows.length,
     };
   }, []);
 
-  const pendingCount = outboxSummary?.pendingCount ?? 0;
-  const conflictCount = outboxSummary?.conflictCount ?? 0;
+  const pendingSalesCount = outboxSummary?.pendingSalesCount ?? 0;
+  const conflictSalesCount = outboxSummary?.conflictSalesCount ?? 0;
+  const pendingInventoryCount = outboxSummary?.pendingInventoryCount ?? 0;
+  const conflictInventoryCount = outboxSummary?.conflictInventoryCount ?? 0;
+  const pendingCount = pendingSalesCount + pendingInventoryCount;
+  const conflictCount = conflictSalesCount + conflictInventoryCount;
   const conflictSales = outboxSummary?.conflictSales ?? [];
   const pendingSales = outboxSummary?.pendingSales ?? [];
+  const pendingInventory = outboxSummary?.pendingInventory ?? [];
+  const conflictInventory = outboxSummary?.conflictInventory ?? [];
 
   async function handleInstallPwa() {
     if (!installPrompt) return;
@@ -162,10 +188,24 @@ export function SyncStatusBar() {
   async function handleRetryAll() {
     setRetryingAll(true);
     try {
+      await retryAllConflictInventoryMutations();
       await retryAllConflictSales();
     } finally {
       setRetryingAll(false);
     }
+  }
+
+  async function handleRetrySingleInventory(mutation: LocalInventoryOutbox) {
+    setRetryingId(mutation.clientMutationId);
+    try {
+      await retryConflictInventoryMutation(mutation.clientMutationId);
+    } finally {
+      setRetryingId(null);
+    }
+  }
+
+  async function handleDiscardInventory(mutation: LocalInventoryOutbox) {
+    await discardConflictInventoryMutation(mutation.clientMutationId);
   }
 
   async function handleLogout() {
@@ -194,14 +234,14 @@ export function SyncStatusBar() {
   if (conflictCount > 0) {
     statusBadgeClass =
       "bg-red-600 text-white border-red-400 hover:bg-red-500 shadow-sm shadow-red-950/60";
-    statusLabel = `${conflictCount} ${conflictCount === 1 ? "venta requiere" : "ventas requieren"} ajuste de stock`;
+    statusLabel = `${conflictCount} ${conflictCount === 1 ? "operación requiere" : "operaciones requieren"} revisión`;
     StatusIcon = AlertTriangle;
   } else if (!syncState.isOnline) {
     statusBadgeClass =
       "bg-orange-500/20 text-orange-200 border-orange-400/60 hover:bg-orange-500/30";
     statusLabel =
       pendingCount > 0
-        ? `Sin internet — Modo Offline (${pendingCount} ${pendingCount === 1 ? "venta guardada" : "ventas guardadas"} en este PC)`
+        ? `Sin internet — Modo Offline (${pendingCount} ${pendingCount === 1 ? "pendiente" : "pendientes"} en este PC)`
         : "Sin internet — Modo Offline activo";
     StatusIcon = WifiOff;
   } else if (syncState.isSyncing || pendingCount > 0) {
@@ -209,7 +249,7 @@ export function SyncStatusBar() {
       "bg-amber-500/20 text-amber-200 border-amber-400/50 hover:bg-amber-500/30";
     statusLabel =
       pendingCount > 0
-        ? `Sincronizando ${pendingCount} ${pendingCount === 1 ? "venta" : "ventas"} con la nube...`
+        ? `Sincronizando ${pendingCount} ${pendingCount === 1 ? "pendiente" : "pendientes"} con la nube...`
         : "Sincronizando catálogo...";
     StatusIcon = RefreshCw;
     spinIcon = true;
@@ -393,7 +433,7 @@ export function SyncStatusBar() {
                 <div className="mb-2.5 flex items-center justify-between">
                   <h3 className="flex items-center gap-2 text-sm font-bold text-red-700">
                     <AlertTriangle className="h-4 w-4" />
-                    Conflictos de Stock ({conflictCount})
+                    Conflictos de Ventas ({conflictSalesCount})
                   </h3>
                   {conflictCount > 1 && (
                     <button
@@ -407,7 +447,7 @@ export function SyncStatusBar() {
                   )}
                 </div>
 
-                {conflictCount === 0 ? (
+                {conflictSalesCount === 0 ? (
                   <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3.5 text-xs font-medium text-emerald-800">
                     No hay ventas con conflicto de stock. Todo cuadra con Neon.
                   </div>
@@ -516,12 +556,104 @@ export function SyncStatusBar() {
                 )}
               </section>
 
-              {/* Sección 2: Cola Pendiente (FIFO) */}
+              {/* Sección 2: Inventario Offline Pendiente / Conflictos (FIFO antes que ventas) */}
               <section>
                 <h3 className="mb-2.5 text-sm font-bold text-slate-800">
-                  Cola Pendiente de Envío ({pendingCount})
+                  Cambios de Inventario Offline ({pendingInventoryCount + conflictInventoryCount})
                 </h3>
-                {pendingCount === 0 ? (
+                {pendingInventoryCount === 0 && conflictInventoryCount === 0 ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+                    No hay productos ni entradas de stock pendientes de subir a Neon.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {conflictInventory.map((mut) => (
+                      <div
+                        key={mut.clientMutationId}
+                        className="rounded-xl border-2 border-red-300 bg-white p-3.5 shadow-sm"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <div className="text-xs font-extrabold text-slate-900">
+                              {mut.mutationType === "create_product"
+                                ? "Nuevo producto"
+                                : mut.mutationType === "update_product"
+                                  ? "Edición de producto"
+                                  : "Movimiento de stock"}{" "}
+                              • {mut.productNameSnapshot}
+                            </div>
+                            <div className="text-[11px] text-slate-500">
+                              {formatDateTimeCL(mut.createdAt)}
+                            </div>
+                          </div>
+                          <span className="rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold text-red-700">
+                            CONFLICTO
+                          </span>
+                        </div>
+                        {mut.lastError && (
+                          <p className="mt-1.5 rounded bg-red-50 px-2 py-1 text-xs text-red-800">
+                            {mut.lastError}
+                          </p>
+                        )}
+                        <div className="mt-2.5 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={
+                              retryingId === mut.clientMutationId ||
+                              !syncState.isOnline
+                            }
+                            onClick={() => void handleRetrySingleInventory(mut)}
+                            className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1 rounded-lg bg-red-600 px-2.5 py-1.5 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                          >
+                            <RefreshCw className="h-3.5 w-3.5" />
+                            Reintentar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDiscardInventory(mut)}
+                            className="cursor-pointer rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100"
+                          >
+                            Descartar
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+
+                    {pendingInventory.map((mut) => (
+                      <div
+                        key={mut.clientMutationId}
+                        className="flex items-center justify-between rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5"
+                      >
+                        <div>
+                          <div className="text-xs font-bold text-slate-900">
+                            {mut.mutationType === "create_product"
+                              ? "Nuevo producto"
+                              : mut.mutationType === "update_product"
+                                ? "Editar producto"
+                                : "Stock"}{" "}
+                            • {mut.productNameSnapshot}
+                          </div>
+                          <div className="text-[11px] text-slate-600">
+                            {formatDateTimeCL(mut.createdAt)} • Se sube antes que las ventas
+                          </div>
+                        </div>
+                        <span className="rounded-full bg-emerald-200 px-2.5 py-0.5 text-[10px] font-bold text-emerald-900">
+                          {mut.syncStatus === "syncing"
+                            ? "SUBIENDO..."
+                            : "EN COLA"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              {/* Sección 3: Cola Pendiente de Ventas (FIFO) */}
+              <section>
+                <h3 className="mb-2.5 text-sm font-bold text-slate-800">
+                  Cola Pendiente de Ventas ({pendingSalesCount})
+                </h3>
+                {pendingSalesCount === 0 ? (
                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
                     No hay ventas pendientes esperando conexión.
                   </div>
