@@ -2241,7 +2241,9 @@ export default function CajaPage() {
               >
                 <Smartphone className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span className="truncate">
-                  📲 Enviar cobro a Point · {formatCLP(mpChargeAmount)}
+                  {paymentMethod === "mixed"
+                    ? `📲 Cobrar en Point (Tarjeta + Efectivo)`
+                    : `📲 Enviar cobro a Point · ${formatCLP(mpChargeAmount)}`}
                 </span>
               </button>
 

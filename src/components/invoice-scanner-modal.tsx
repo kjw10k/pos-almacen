@@ -110,6 +110,9 @@ interface EditableReviewRow {
   hasSupplierAlias: boolean;
   mode: "match_existing" | "create_new";
   productId: number | null;
+  scanBarcodeInput: string;
+  scanStatus: "idle" | "matched" | "not_found";
+  costAlertDismissed: boolean;
   existingBarcode: string;
   newProductName: string;
   newBarcode: string;
@@ -185,24 +188,6 @@ function applyBulkKgToRow(
       ? calculateSuggestedGrossFromMarginCLP(costPerKg, row.newTargetMarginPercent)
       : row.newSalePriceGross;
 
-  let nextUpdateExisting = row.updateExistingSalePrice;
-  let nextExistingSalePrice = row.existingSalePriceGross;
-  if (matchedProd && row.mode === "match_existing") {
-    const prodMode = matchedProd.pricingMode ?? "margin";
-    const prodMargin = matchedProd.targetMarginPercent ?? 30;
-    if (prodMode === "margin" && costPerKg > 0) {
-      const suggested = calculateSuggestedGrossFromMarginCLP(
-        costPerKg,
-        prodMargin
-      );
-      const changed =
-        costPerKg !== matchedProd.costNet &&
-        suggested !== matchedProd.salePriceGross;
-      nextUpdateExisting = changed;
-      nextExistingSalePrice = changed ? suggested : matchedProd.salePriceGross;
-    }
-  }
-
   return {
     ...row,
     entryMode: "bulk_kg",
@@ -212,8 +197,10 @@ function applyBulkKgToRow(
     bulkLineTotalNet: safeTotalNet,
     unitCostNet: costPerKg,
     newSalePriceGross: nextNewSalePrice,
-    updateExistingSalePrice: nextUpdateExisting,
-    existingSalePriceGross: nextExistingSalePrice,
+    costAlertDismissed:
+      matchedProd && costPerKg !== matchedProd.costNet
+        ? false
+        : row.costAlertDismissed,
   };
 }
 
@@ -272,24 +259,6 @@ function applyPackUnpackToRow(
     nextNewProductName = row.rawDescription;
   }
 
-  let nextUpdateExisting = row.updateExistingSalePrice;
-  let nextExistingSalePrice = row.existingSalePriceGross;
-  if (matchedProd && row.mode === "match_existing") {
-    const prodMode = matchedProd.pricingMode ?? "margin";
-    const prodMargin = matchedProd.targetMarginPercent ?? 30;
-    if (prodMode === "margin" && effectiveUnitCost > 0) {
-      const suggested = calculateSuggestedGrossFromMarginCLP(
-        effectiveUnitCost,
-        prodMargin
-      );
-      const changed =
-        effectiveUnitCost !== matchedProd.costNet &&
-        suggested !== matchedProd.salePriceGross;
-      nextUpdateExisting = changed;
-      nextExistingSalePrice = changed ? suggested : matchedProd.salePriceGross;
-    }
-  }
-
   return {
     ...row,
     entryMode: nextUnpack ? "unpack" : "unit",
@@ -300,8 +269,10 @@ function applyPackUnpackToRow(
     bulkLineTotalNet: lineNet,
     newSalePriceGross: nextNewSalePrice,
     newProductName: nextNewProductName,
-    updateExistingSalePrice: nextUpdateExisting,
-    existingSalePriceGross: nextExistingSalePrice,
+    costAlertDismissed:
+      matchedProd && effectiveUnitCost !== matchedProd.costNet
+        ? false
+        : row.costAlertDismissed,
   };
 }
 
@@ -362,7 +333,7 @@ export function InvoiceScannerModal({
   // Escáner de código de barras con cámara trasera
   const [barcodeScanTarget, setBarcodeScanTarget] = useState<{
     tempId: string;
-    field: "existing" | "new";
+    field: "scan" | "existing" | "new";
   } | null>(null);
   // Cambio de precios en lote desde revisión de factura (ej. variantes con precio sugerido fijo)
   const [invoiceBulkProducts, setInvoiceBulkProducts] = useState<
@@ -404,7 +375,7 @@ export function InvoiceScannerModal({
     const map = new Map<string, LocalProduct>();
     for (const p of products) {
       if (p.barcode && p.isActive) {
-        map.set(p.barcode.trim(), p);
+        map.set(p.barcode.trim().toLowerCase(), p);
       }
     }
     return map;
@@ -550,23 +521,10 @@ export function InvoiceScannerModal({
                 ? Math.round(lineNet / finalQty)
                 : finalUnitCostNet;
 
-          const prodPricingMode: PricingMode =
-            matchedProd?.pricingMode ?? "margin";
-          const prodTargetMargin = matchedProd?.targetMarginPercent ?? 30;
-          const costChanged =
-            matchedProd !== null && effectiveUnitCost !== matchedProd.costNet;
-          const suggestedMarginGross =
-            matchedProd && prodPricingMode === "margin" && effectiveUnitCost > 0
-              ? calculateSuggestedGrossFromMarginCLP(
-                  effectiveUnitCost,
-                  prodTargetMargin
-                )
-              : matchedProd?.salePriceGross ?? item.suggestedSalePriceGross;
-          const shouldAutoSuggestPrice =
-            matchedProd !== null &&
-            prodPricingMode === "margin" &&
-            costChanged &&
-            suggestedMarginGross !== matchedProd.salePriceGross;
+          const isDeterministicMatch =
+            (item.matchReason === "supplier_alias" ||
+              item.matchReason === "barcode") &&
+            matchedProd !== null;
 
           const cleanUnitName = item.cleanUnitName || item.rawDescription;
 
@@ -586,15 +544,21 @@ export function InvoiceScannerModal({
             unpackToUnits,
             unpackFromMemory: !isBulkKg && Boolean(item.unpackFromMemory),
             hasSupplierAlias: Boolean(item.hasSupplierAlias),
-            mode:
-              item.suggestedAction === "match_existing" && matchedProd
-                ? "match_existing"
-                : "create_new",
-            productId: matchedProd ? matchedProd.id : null,
-            existingBarcode: matchedProd?.barcode ?? "",
+            mode: isDeterministicMatch ? "match_existing" : "create_new",
+            productId: isDeterministicMatch && matchedProd ? matchedProd.id : null,
+            scanBarcodeInput:
+              isDeterministicMatch && matchedProd?.barcode
+                ? matchedProd.barcode
+                : "",
+            scanStatus: isDeterministicMatch ? "matched" : "idle",
+            costAlertDismissed: false,
+            existingBarcode:
+              isDeterministicMatch && matchedProd?.barcode
+                ? matchedProd.barcode
+                : "",
             newProductName:
               unpackToUnits || isBulkKg ? cleanUnitName : item.rawDescription,
-            newBarcode: item.rawCode ?? "",
+            newBarcode: "",
             newSalePriceGross: calculateSuggestedGrossFromMarginCLP(
               effectiveUnitCost,
               30
@@ -602,18 +566,17 @@ export function InvoiceScannerModal({
             newPricingMode: "margin",
             newTargetMarginPercent: 30,
             newMinStock: isBulkKg ? 0 : 5,
-            updateExistingSalePrice: shouldAutoSuggestPrice,
-            existingSalePriceGross: shouldAutoSuggestPrice
-              ? suggestedMarginGross
-              : matchedProd
+            updateExistingSalePrice: false,
+            existingSalePriceGross:
+              isDeterministicMatch && matchedProd
                 ? matchedProd.salePriceGross
                 : item.suggestedSalePriceGross,
             quantity: finalQty,
             unitCostNet: isBulkKg ? effectiveUnitCost : finalUnitCostNet,
             discountNet: isBulkKg ? 0 : item.discountNet,
-            matchConfidence: item.matchConfidence,
-            matchReason: item.matchReason,
-            candidates: item.candidates,
+            matchConfidence: isDeterministicMatch ? item.matchConfidence : 0,
+            matchReason: isDeterministicMatch ? item.matchReason : "none",
+            candidates: [],
             offLoading: false,
             offSuggestedName: null,
             offCheckedBarcode: null,
@@ -928,6 +891,9 @@ export function InvoiceScannerModal({
         hasSupplierAlias: false,
         mode: "create_new",
         productId: null,
+        scanBarcodeInput: "",
+        scanStatus: "idle",
+        costAlertDismissed: false,
         existingBarcode: "",
         newProductName: "",
         newBarcode: "",
@@ -952,35 +918,88 @@ export function InvoiceScannerModal({
 
   function selectExistingProductForRow(tempId: string, product: LocalProduct) {
     updateRow(tempId, (row) => {
-      const { effectiveUnitCost } = getRowFinancials(row);
-      const pricingMode: PricingMode = product.pricingMode ?? "margin";
-      const targetMargin = product.targetMarginPercent ?? 30;
-      const costChanged = effectiveUnitCost !== product.costNet;
-      const suggestedGross =
-        pricingMode === "margin" && effectiveUnitCost > 0
-          ? calculateSuggestedGrossFromMarginCLP(
-              effectiveUnitCost,
-              targetMargin
-            )
-          : product.salePriceGross;
-      const autoSuggest =
-        pricingMode === "margin" &&
-        costChanged &&
-        suggestedGross !== product.salePriceGross;
-
       return {
         ...row,
         mode: "match_existing",
         productId: product.id,
+        scanBarcodeInput: product.barcode ?? row.scanBarcodeInput,
+        scanStatus: "matched",
         existingBarcode: product.barcode ?? "",
-        existingSalePriceGross: autoSuggest
-          ? suggestedGross
-          : product.salePriceGross,
-        updateExistingSalePrice: autoSuggest,
+        existingSalePriceGross: product.salePriceGross,
+        updateExistingSalePrice: false,
+        costAlertDismissed: false,
       };
     });
     setPickerRowId(null);
     setPickerQuery("");
+  }
+
+  /**
+   * Asociación directa por pistola láser USB o cámara:
+   * - Si el código existe en el catálogo local, vincula automáticamente al producto existente
+   *   (conservando su nombre, precio actual y guardando el alias del proveedor al confirmar).
+   * - Si no existe y el escaneo se confirmó (Enter / cámara / blur), lo marca automáticamente
+   *   como "Producto Nuevo" con el código ya asignado y consulta Open Food Facts.
+   */
+  function handlePhysicalBarcodeScan(
+    tempId: string,
+    rawCode: string,
+    commitNotFound: boolean
+  ) {
+    const clean = rawCode.trim();
+    if (!clean) {
+      updateRow(tempId, (r) => ({
+        ...r,
+        scanBarcodeInput: rawCode,
+        scanStatus: r.mode === "match_existing" && r.productId ? "matched" : "idle",
+      }));
+      return;
+    }
+
+    const found = productsByBarcode.get(clean.toLowerCase()) ?? null;
+    if (found) {
+      updateRow(tempId, (r) => ({
+        ...r,
+        mode: "match_existing",
+        productId: found.id,
+        scanBarcodeInput: clean,
+        scanStatus: "matched",
+        matchReason: "barcode",
+        existingBarcode: found.barcode ?? clean,
+        existingSalePriceGross: found.salePriceGross,
+        updateExistingSalePrice: false,
+        costAlertDismissed: false,
+      }));
+      return;
+    }
+
+    if (commitNotFound) {
+      updateRow(tempId, (r) => {
+        const { effectiveUnitCost } = getRowFinancials(r);
+        return {
+          ...r,
+          mode: "create_new",
+          productId: null,
+          scanBarcodeInput: clean,
+          scanStatus: "not_found",
+          matchReason: "none",
+          newBarcode: clean,
+          newProductName:
+            r.newProductName.trim() || r.cleanUnitName || r.rawDescription,
+          newSalePriceGross:
+            r.newSalePriceGross > 0
+              ? r.newSalePriceGross
+              : suggestGrossWithMargin(effectiveUnitCost, 0.3),
+        };
+      });
+      triggerOpenFoodFactsLookup(tempId, clean, true);
+    } else {
+      updateRow(tempId, (r) => ({
+        ...r,
+        scanBarcodeInput: rawCode,
+        scanStatus: "idle",
+      }));
+    }
   }
 
   // Productos existentes en la factura cuyo costo neto varió respecto al catálogo
@@ -1886,24 +1905,18 @@ export function InvoiceScannerModal({
                                   )}
                                   {row.matchReason === "supplier_alias" && (
                                     <span className="rounded-full bg-purple-100 px-2.5 py-0.5 text-[11px] font-bold text-purple-800">
-                                      Aprendido del proveedor
+                                      Alias del proveedor
                                     </span>
                                   )}
-                                  {row.matchReason === "barcode" && (
-                                    <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
-                                      Cruce exacto por código
-                                    </span>
-                                  )}
-                                  {row.matchReason === "name_similarity" &&
-                                    row.matchConfidence >= 0.42 && (
+                                  {row.matchReason === "barcode" &&
+                                    row.mode === "match_existing" && (
                                       <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-[11px] font-bold text-emerald-800">
-                                        Sugerido (
-                                        {Math.round(row.matchConfidence * 100)}%)
+                                        Vinculado por código
                                       </span>
                                     )}
                                   {row.mode === "create_new" && (
                                     <span className="rounded-full bg-sky-100 px-2.5 py-0.5 text-[11px] font-bold text-sky-800">
-                                      Producto Nuevo
+                                      🆕 Producto Nuevo
                                     </span>
                                   )}
                                 </div>
@@ -2442,15 +2455,96 @@ export function InvoiceScannerModal({
                           </div>
                           )}
 
-                          {/* Fila inferior: Destino en el catálogo (Existente vs Nuevo) */}
-                          <div className="mt-3 border-t border-slate-200/80 pt-3">
+                          {/* Fila inferior: Pistoleo físico + Destino en el catálogo (Existente vs Nuevo) */}
+                          <div className="mt-3 space-y-3 border-t border-slate-200/80 pt-3">
+                            {/* Barra principal de asociación por Pistola Láser o Cámara */}
+                            <div className="flex flex-wrap items-center gap-2 rounded-xl border-2 border-slate-300 bg-slate-50 px-3 py-2">
+                              <label className="flex items-center gap-1.5 text-xs font-black text-slate-800 whitespace-nowrap">
+                                <span aria-hidden="true">🔫</span>
+                                <span>Pistolear código del producto físico:</span>
+                              </label>
+                              <div className="flex min-w-[220px] flex-1 items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={row.scanBarcodeInput}
+                                  onChange={(e) =>
+                                    handlePhysicalBarcodeScan(
+                                      row.tempId,
+                                      e.target.value,
+                                      false
+                                    )
+                                  }
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter") {
+                                      e.preventDefault();
+                                      handlePhysicalBarcodeScan(
+                                        row.tempId,
+                                        row.scanBarcodeInput,
+                                        true
+                                      );
+                                    }
+                                  }}
+                                  onBlur={() => {
+                                    if (row.scanBarcodeInput.trim()) {
+                                      handlePhysicalBarcodeScan(
+                                        row.tempId,
+                                        row.scanBarcodeInput,
+                                        true
+                                      );
+                                    }
+                                  }}
+                                  placeholder="Escanea el envase físico con pistola USB o escribe el código + Enter..."
+                                  className="h-9 min-w-0 flex-1 rounded-lg border-2 border-slate-300 bg-white px-3 font-mono text-xs font-bold text-slate-950 focus:border-emerald-600 focus:outline-none"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setBarcodeScanTarget({
+                                      tempId: row.tempId,
+                                      field: "scan",
+                                    })
+                                  }
+                                  title="Escanear código del producto físico con la cámara"
+                                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
+                                >
+                                  <span aria-hidden="true">📷</span>
+                                  <span>Cámara</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setPickerRowId(row.tempId);
+                                    setPickerQuery("");
+                                  }}
+                                  className="inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-extrabold text-slate-700 hover:border-slate-900 hover:text-slate-950"
+                                >
+                                  <Search className="h-3.5 w-3.5" />
+                                  <span>Buscar</span>
+                                </button>
+                              </div>
+                            </div>
+
+                            {row.scanStatus === "not_found" &&
+                              row.mode === "create_new" &&
+                              row.newBarcode && (
+                                <div className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-bold text-sky-900">
+                                  🆕 Código{" "}
+                                  <span className="font-mono">
+                                    {row.newBarcode}
+                                  </span>{" "}
+                                  no existe en tu inventario — marcado como{" "}
+                                  <strong>Producto Nuevo</strong> listo para
+                                  crear al confirmar.
+                                </div>
+                              )}
+
                             {row.mode === "match_existing" ? (
                               <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                                 <div className="flex-1">
                                   {linkedProduct ? (
                                     <div className="flex flex-wrap items-center gap-2 text-xs">
                                       <span className="font-bold text-emerald-800">
-                                        Se sumará a:
+                                        Vinculado a:
                                       </span>
                                       <span className="rounded-lg bg-emerald-100 px-2.5 py-1 text-sm font-black text-emerald-950">
                                         {linkedProduct.name}
@@ -2487,138 +2581,96 @@ export function InvoiceScannerModal({
                                     </div>
                                   ) : (
                                     <div className="text-xs font-bold text-amber-800">
-                                      Selecciona a qué producto de tu catálogo
-                                      corresponde esta línea:
-                                    </div>
-                                  )}
-
-                                  {/* Sugerencias rápidas pg_trgm */}
-                                  {row.candidates.length > 0 && (
-                                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                      <span className="text-[11px] font-semibold text-slate-500">
-                                        Sugerencias:
-                                      </span>
-                                      {row.candidates.map((cand) => {
-                                        const isSelected =
-                                          row.productId === cand.id;
-                                        return (
-                                          <button
-                                            key={cand.id}
-                                            type="button"
-                                            onClick={() => {
-                                              const prod = productsById.get(
-                                                cand.id
-                                              );
-                                              if (prod) {
-                                                selectExistingProductForRow(
-                                                  row.tempId,
-                                                  prod
-                                                );
-                                              }
-                                            }}
-                                            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-bold transition-colors ${
-                                              isSelected
-                                                ? "border-emerald-600 bg-emerald-600 text-white"
-                                                : "border-slate-300 bg-white text-slate-700 hover:border-emerald-500"
-                                            }`}
-                                          >
-                                            {cand.name} (
-                                            {Math.round(
-                                              cand.similarityScore * 100
-                                            )}
-                                            %)
-                                          </button>
-                                        );
-                                      })}
+                                      Pistolea el código de barras del producto
+                                      físico o búscalo manualmente en tu
+                                      catálogo.
                                     </div>
                                   )}
                                 </div>
 
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {linkedProduct && (
-                                    <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs">
-                                      <label className="inline-flex cursor-pointer items-center gap-1.5 font-semibold text-slate-700">
-                                        <input
-                                          type="checkbox"
-                                          checked={row.updateExistingSalePrice}
-                                          onChange={(e) =>
+                                {linkedProduct && (
+                                  <div className="flex flex-wrap items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+                                    <span className="font-extrabold text-slate-700">
+                                      Precio Venta c/IVA:
+                                    </span>
+                                    <div className="relative">
+                                      <span className="pointer-events-none absolute top-1/2 left-2 -translate-y-1/2 text-xs font-bold text-slate-400">
+                                        $
+                                      </span>
+                                      <input
+                                        type="text"
+                                        inputMode="numeric"
+                                        value={String(
+                                          row.existingSalePriceGross
+                                        )}
+                                        onChange={(e) => {
+                                          const nextPrice = parseIntField(
+                                            e.target.value
+                                          );
+                                          updateRow(row.tempId, (r) => ({
+                                            ...r,
+                                            existingSalePriceGross: nextPrice,
+                                            updateExistingSalePrice:
+                                              nextPrice !==
+                                              linkedProduct.salePriceGross,
+                                          }));
+                                        }}
+                                        aria-label="Precio de venta con IVA"
+                                        className={`h-8 w-24 rounded-lg border bg-white pr-2 pl-5 text-right text-sm font-black tabular-nums focus:outline-none ${
+                                          row.updateExistingSalePrice &&
+                                          row.existingSalePriceGross !==
+                                            linkedProduct.salePriceGross
+                                            ? "border-emerald-600 text-emerald-900 ring-1 ring-emerald-500"
+                                            : "border-slate-300 text-slate-900 focus:border-emerald-600"
+                                        }`}
+                                      />
+                                    </div>
+                                    {row.updateExistingSalePrice &&
+                                      row.existingSalePriceGross !==
+                                        linkedProduct.salePriceGross && (
+                                        <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[10px] font-black text-emerald-800">
+                                          Nuevo precio
+                                        </span>
+                                      )}
+                                    {effectiveUnitCost <= 0 ? (
+                                      <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
+                                        Costo $0
+                                      </span>
+                                    ) : (
+                                      MARGIN_PRESETS.map((preset) => (
+                                        <button
+                                          key={preset.label}
+                                          type="button"
+                                          onClick={() => {
+                                            const nextPrice =
+                                              suggestGrossWithMargin(
+                                                effectiveUnitCost,
+                                                preset.ratio
+                                              );
                                             updateRow(row.tempId, (r) => ({
                                               ...r,
+                                              existingSalePriceGross: nextPrice,
                                               updateExistingSalePrice:
-                                                e.target.checked,
-                                            }))
-                                          }
-                                          className="accent-emerald-600"
-                                        />
-                                        Cambiar venta:
-                                      </label>
-                                      {row.updateExistingSalePrice && (
-                                        <>
-                                          <input
-                                            type="text"
-                                            inputMode="numeric"
-                                            value={String(
-                                              row.existingSalePriceGross
-                                            )}
-                                            onChange={(e) =>
-                                              updateRow(row.tempId, (r) => ({
-                                                ...r,
-                                                existingSalePriceGross:
-                                                  parseIntField(e.target.value),
-                                              }))
-                                            }
-                                            className="w-20 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-bold tabular-nums"
-                                          />
-                                          {effectiveUnitCost <= 0 ? (
-                                            <span className="rounded bg-amber-100 px-2 py-0.5 text-[11px] font-bold text-amber-900">
-                                              Costo $0 — Ingresa precio manual
-                                            </span>
-                                          ) : (
-                                            MARGIN_PRESETS.map((preset) => (
-                                              <button
-                                                key={preset.label}
-                                                type="button"
-                                                onClick={() =>
-                                                  updateRow(row.tempId, (r) => ({
-                                                    ...r,
-                                                    existingSalePriceGross:
-                                                      suggestGrossWithMargin(
-                                                        effectiveUnitCost,
-                                                        preset.ratio
-                                                      ),
-                                                  }))
-                                                }
-                                                className="cursor-pointer rounded bg-emerald-100 px-1.5 py-0.5 text-[11px] font-bold text-emerald-900 hover:bg-emerald-200"
-                                              >
-                                                {preset.label}
-                                              </button>
-                                            ))
-                                          )}
-                                        </>
-                                      )}
-                                    </div>
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setPickerRowId(row.tempId);
-                                      setPickerQuery("");
-                                    }}
-                                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-slate-300 bg-white px-3.5 py-2 text-xs font-extrabold text-slate-800 hover:border-slate-900"
-                                  >
-                                    <Search className="h-3.5 w-3.5" />
-                                    {linkedProduct
-                                      ? "Cambiar Producto"
-                                      : "Buscar en Catálogo"}
-                                  </button>
-                                </div>
+                                                nextPrice !==
+                                                linkedProduct.salePriceGross,
+                                              costAlertDismissed: true,
+                                            }));
+                                          }}
+                                          className="cursor-pointer rounded bg-emerald-100 px-1.5 py-1 text-[11px] font-bold text-emerald-900 hover:bg-emerald-200"
+                                        >
+                                          {preset.label}
+                                        </button>
+                                      ))
+                                    )}
+                                  </div>
+                                )}
                               </div>
                             ) : null}
 
-                            {/* Alerta inteligente de variación de costo neto (Por Margen vs Precio Sugerido Fijo) */}
+                            {/* Alerta inteligente de variación de costo neto con botones funcionales Ajustar / Ignorar */}
                             {row.mode === "match_existing" &&
                               linkedProduct &&
+                              !row.costAlertDismissed &&
                               effectiveUnitCost !== linkedProduct.costNet &&
                               (() => {
                                 const costDiff =
@@ -2637,14 +2689,12 @@ export function InvoiceScannerModal({
                                 const targetMargin =
                                   linkedProduct.targetMarginPercent ?? 30;
                                 const suggestedMarginGross =
-                                  calculateSuggestedGrossFromMarginCLP(
-                                    effectiveUnitCost,
-                                    targetMargin
-                                  );
-                                const oldMargin = calculateSurchargeOverGrossCost(
-                                  linkedProduct.costNet,
-                                  linkedProduct.salePriceGross
-                                );
+                                  effectiveUnitCost > 0
+                                    ? calculateSuggestedGrossFromMarginCLP(
+                                        effectiveUnitCost,
+                                        targetMargin
+                                      )
+                                    : linkedProduct.salePriceGross;
                                 const newMarginAtCurrentPrice =
                                   calculateSurchargeOverGrossCost(
                                     effectiveUnitCost,
@@ -2653,7 +2703,7 @@ export function InvoiceScannerModal({
 
                                 return (
                                   <div
-                                    className={`mt-2.5 flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 px-3.5 py-2.5 text-xs ${
+                                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 px-3.5 py-2.5 text-xs ${
                                       costUp
                                         ? prodPricingMode === "fixed_suggested"
                                           ? "border-amber-300 bg-amber-50 text-amber-950"
@@ -2682,14 +2732,23 @@ export function InvoiceScannerModal({
                                         </span>
                                       </div>
 
-                                      {prodPricingMode === "margin" ? (
-                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                                        {prodPricingMode === "fixed_suggested" ? (
+                                          <span className="inline-flex items-center gap-1 rounded bg-amber-200/80 px-1.5 py-0.5 font-bold text-amber-950">
+                                            <Lock className="h-3 w-3" />
+                                            Precio Fijo (margen actual: +
+                                            {newMarginAtCurrentPrice.surchargePercent}
+                                            %)
+                                          </span>
+                                        ) : (
                                           <span className="inline-flex items-center gap-1 rounded bg-white/80 px-1.5 py-0.5 font-bold text-emerald-900">
                                             <Percent className="h-3 w-3" />
-                                            Recargo +{targetMargin}%
+                                            Margen +{targetMargin}%
                                           </span>
+                                        )}
+                                        {effectiveUnitCost > 0 && (
                                           <span>
-                                            Precio sugerido actualizado:{" "}
+                                            Sugerido:{" "}
                                             <strong className="tabular-nums">
                                               {formatCLP(
                                                 linkedProduct.salePriceGross
@@ -2698,79 +2757,59 @@ export function InvoiceScannerModal({
                                               {formatCLP(suggestedMarginGross)}
                                             </strong>
                                           </span>
-                                        </div>
-                                      ) : (
-                                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                          <span className="inline-flex items-center gap-1 rounded bg-amber-200/80 px-1.5 py-0.5 font-bold text-amber-950">
-                                            <Lock className="h-3 w-3" />
-                                            Precio Sugerido Fijo (
-                                            {formatCLP(
-                                              linkedProduct.salePriceGross
-                                            )}
-                                            )
-                                          </span>
-                                          <span>
-                                            Se mantiene tu precio actual (recargo
-                                            sobre costo c/IVA: +{oldMargin.surchargePercent}% →{" "}
-                                            <strong>
-                                              +
-                                              {
-                                                newMarginAtCurrentPrice.surchargePercent
-                                              }
-                                              %
-                                            </strong>
-                                            ).
-                                          </span>
-                                        </div>
-                                      )}
+                                        )}
+                                      </div>
                                     </div>
 
                                     <div className="flex flex-wrap items-center gap-1.5">
-                                      {prodPricingMode === "margin" ? (
+                                      {effectiveUnitCost > 0 && (
                                         <button
                                           type="button"
                                           onClick={() =>
                                             updateRow(row.tempId, (r) => ({
                                               ...r,
-                                              updateExistingSalePrice: true,
+                                              updateExistingSalePrice:
+                                                suggestedMarginGross !==
+                                                linkedProduct.salePriceGross,
                                               existingSalePriceGross:
                                                 suggestedMarginGross,
+                                              costAlertDismissed: true,
                                             }))
                                           }
-                                          className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1.5 text-xs font-extrabold text-white hover:bg-emerald-700"
+                                          className="cursor-pointer rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-black text-white shadow-2xs hover:bg-emerald-700"
                                         >
-                                          Usar sugerido{" "}
+                                          ✅ Ajustar a{" "}
                                           {formatCLP(suggestedMarginGross)}
                                         </button>
-                                      ) : (
-                                        <>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              updateRow(row.tempId, (r) => ({
-                                                ...r,
-                                                updateExistingSalePrice: true,
-                                                existingSalePriceGross:
-                                                  linkedProduct.salePriceGross,
-                                              }))
-                                            }
-                                            className="cursor-pointer rounded-lg border border-amber-400 bg-white px-2.5 py-1.5 text-xs font-extrabold text-amber-950 hover:bg-amber-100"
-                                          >
-                                            Editar precio manual
-                                          </button>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              setInvoiceBulkProducts([
-                                                linkedProduct,
-                                              ])
-                                            }
-                                            className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800"
-                                          >
-                                            <Tag className="h-3 w-3" />
-                                            Cambiar en lote
-                                          </button>
-                                        </>
+                                      )}
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          updateRow(row.tempId, (r) => ({
+                                            ...r,
+                                            updateExistingSalePrice: false,
+                                            existingSalePriceGross:
+                                              linkedProduct.salePriceGross,
+                                            costAlertDismissed: true,
+                                          }))
+                                        }
+                                        className="cursor-pointer rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-extrabold text-slate-700 hover:bg-slate-100"
+                                      >
+                                        Ignorar
+                                      </button>
+                                      {prodPricingMode === "fixed_suggested" && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setInvoiceBulkProducts([
+                                              linkedProduct,
+                                            ])
+                                          }
+                                          className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-xs font-extrabold text-white hover:bg-slate-800"
+                                        >
+                                          <Tag className="h-3 w-3" />
+                                          En lote
+                                        </button>
                                       )}
                                     </div>
                                   </div>
@@ -3328,15 +3367,19 @@ export function InvoiceScannerModal({
           setBarcodeScanTarget(null);
           if (!target) return;
 
-          if (target.field === "existing") {
+          if (target.field === "scan") {
+            handlePhysicalBarcodeScan(target.tempId, scannedCode, true);
+          } else if (target.field === "existing") {
             updateRow(target.tempId, (r) => ({
               ...r,
               existingBarcode: scannedCode,
+              scanBarcodeInput: scannedCode,
             }));
           } else {
             updateRow(target.tempId, (r) => ({
               ...r,
               newBarcode: scannedCode,
+              scanBarcodeInput: scannedCode,
             }));
             triggerOpenFoodFactsLookup(target.tempId, scannedCode, true);
           }

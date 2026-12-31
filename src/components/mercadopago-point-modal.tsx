@@ -31,6 +31,7 @@ interface MercadoPagoPointModalProps {
 type ModalPhase =
   | "creating"
   | "waiting"
+  | "transitioning"
   | "canceling"
   | "processed"
   | "canceled"
@@ -39,6 +40,7 @@ type ModalPhase =
   | "error";
 
 type ApiMode = "order" | "payment_intent";
+type MixedStep = "card" | "cash";
 
 interface ApiErrorDetails {
   message: string;
@@ -49,35 +51,59 @@ interface ApiErrorDetails {
 
 const INITIAL_CREATE_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 2000;
+const MIXED_STEP_DELAY_MS = 900;
 
 function getStatusHeadline(
   phase: ModalPhase,
   mpStatus: string,
-  isCash: boolean
+  activeStepIsCash: boolean,
+  isMixedTwoStep: boolean,
+  mixedStep: MixedStep
 ): string {
-  if (phase === "creating") return "Enviando cobro a la máquina Point...";
-  if (phase === "canceling") return "Cancelando cobro en la máquina Point...";
+  const stepPrefix = isMixedTwoStep
+    ? mixedStep === "card"
+      ? "Paso 1/2 (Tarjeta): "
+      : "Paso 2/2 (Efectivo SII): "
+    : "";
+
+  if (phase === "transitioning") {
+    return "✓ Tarjeta aprobada — enviando Efectivo a Point...";
+  }
+  if (phase === "creating") {
+    return `${stepPrefix}Enviando cobro a la máquina Point...`;
+  }
+  if (phase === "canceling") {
+    return `${stepPrefix}Cancelando cobro en la máquina Point...`;
+  }
   if (phase === "processed") {
-    return isCash
+    return activeStepIsCash
       ? "¡Boleta SII emitida en Mercado Pago Point!"
       : "¡Pago aprobado en Mercado Pago Point!";
   }
-  if (phase === "canceled") return "Cobro cancelado en la máquina Point";
-  if (phase === "failed") return "Operación rechazada en la máquina Point";
-  if (phase === "expired") return "Tiempo agotado en la máquina Point";
-  if (phase === "error") return "No fue posible enviar el cobro a Point";
+  if (phase === "canceled") {
+    return `${stepPrefix}Cobro cancelado en la máquina Point`;
+  }
+  if (phase === "failed") {
+    return `${stepPrefix}Operación rechazada en la máquina Point`;
+  }
+  if (phase === "expired") {
+    return `${stepPrefix}Tiempo agotado en la máquina Point`;
+  }
+  if (phase === "error") {
+    return `${stepPrefix}No fue posible enviar el cobro a Point`;
+  }
 
   if (mpStatus === "at_terminal") {
-    return isCash
-      ? "Cobro en pantalla — elige «Efectivo» en la máquina Point"
-      : "Cobro en pantalla — acerca o inserta la tarjeta";
+    return activeStepIsCash
+      ? `${stepPrefix}Toca «Efectivo» en Point para emitir Boleta SII`
+      : `${stepPrefix}Acerca o inserta la tarjeta en Point`;
   }
   if (mpStatus === "action_required") {
-    return "Verifica la confirmación en la pantalla de la máquina Point";
+    return `${stepPrefix}Confirma la operación en la pantalla de Point`;
   }
-  return isCash
-    ? "Esperando emisión de boleta en la máquina Point..."
-    : "Esperando pago en la máquina Point...";
+  return activeStepIsCash
+    ? `${stepPrefix}Esperando selección de Efectivo en Point...`
+    : `${stepPrefix}Esperando pago con tarjeta en Point...`;
 }
 
 export function MercadoPagoPointModal({
@@ -95,7 +121,9 @@ export function MercadoPagoPointModal({
   onClose,
 }: MercadoPagoPointModalProps) {
   const isCash = paymentMethod === "cash";
-  const isMixedPayment = paymentMethod === "mixed";
+  const isMixedTwoStep = paymentMethod === "mixed" && mixedCashAmount > 0;
+  const [mixedStep, setMixedStep] = useState<MixedStep>("card");
+  const [cardStepApproved, setCardStepApproved] = useState(false);
   const [phase, setPhase] = useState<ModalPhase>("creating");
   const [mpStatus, setMpStatus] = useState<string>("created");
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -103,10 +131,19 @@ export function MercadoPagoPointModal({
   const [errorInfo, setErrorInfo] = useState<ApiErrorDetails | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
+  const activeStepIsCash = isCash || (isMixedTwoStep && mixedStep === "cash");
+  const activeStepAmountCLP =
+    isMixedTwoStep && mixedStep === "cash" ? mixedCashAmount : amountCLP;
+
   const processedFiredRef = useRef(false);
+  const resolvedCardTypeRef = useRef<CardType | null>(null);
+  const mixedStepRef = useRef<MixedStep>("card");
   const createAbortRef = useRef<AbortController | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const elapsedTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const stepTransitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null
+  );
   const onPaymentProcessedRef = useRef(onPaymentProcessed);
   onPaymentProcessedRef.current = onPaymentProcessed;
 
@@ -123,114 +160,138 @@ export function MercadoPagoPointModal({
       clearInterval(elapsedTimerRef.current);
       elapsedTimerRef.current = null;
     }
+    if (stepTransitionTimerRef.current) {
+      clearTimeout(stepTransitionTimerRef.current);
+      stepTransitionTimerRef.current = null;
+    }
   }, []);
 
-  const createOrder = useCallback(async () => {
-    stopAllAsync();
-    processedFiredRef.current = false;
-    setPhase("creating");
-    setMpStatus("created");
-    setOrderId(null);
-    setApiMode("order");
-    setErrorInfo(null);
-    setElapsedSeconds(0);
+  const createOrderForStep = useCallback(
+    async (step: MixedStep) => {
+      stopAllAsync();
+      mixedStepRef.current = step;
+      setMixedStep(step);
+      processedFiredRef.current = false;
+      setPhase("creating");
+      setMpStatus("created");
+      setOrderId(null);
+      setApiMode("order");
+      setErrorInfo(null);
+      setElapsedSeconds(0);
 
-    const controller = new AbortController();
-    createAbortRef.current = controller;
-    let didTimeout = false;
-    const timeoutId = setTimeout(() => {
-      didTimeout = true;
-      controller.abort();
-    }, INITIAL_CREATE_TIMEOUT_MS);
+      const stepIsCash = isCash || (isMixedTwoStep && step === "cash");
+      const stepAmountCLP =
+        isMixedTwoStep && step === "cash" ? mixedCashAmount : amountCLP;
+      const stepDesc = isMixedTwoStep
+        ? stepIsCash
+          ? `Venta ${storeName} (Efectivo)`
+          : `Venta ${storeName} (Tarjeta)`
+        : `Venta ${storeName}`;
 
-    try {
-      const res = await fetch("/api/mercadopago/order", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-        cache: "no-store",
-        body: JSON.stringify({
-          amountCLP,
-          payment_type: isCash ? "cash" : "card",
-          cardType,
-          description: `Venta ${storeName}`.slice(0, 120),
-        }),
-      });
+      const controller = new AbortController();
+      createAbortRef.current = controller;
+      let didTimeout = false;
+      const timeoutId = setTimeout(() => {
+        didTimeout = true;
+        controller.abort();
+      }, INITIAL_CREATE_TIMEOUT_MS);
 
-      const data = (await res.json().catch(() => null)) as
-        | {
-            orderId?: string;
-            apiMode?: ApiMode;
-            status?: string;
-            error?: string;
-            httpStatus?: number;
-            code?: string;
-            rawDetail?: string;
-          }
-        | null;
-
-      if (controller.signal.aborted && !didTimeout) return;
-
-      if (!res.ok || !data?.orderId) {
-        setPhase("error");
-        setErrorInfo({
-          message:
-            data?.error ??
-            `Mercado Pago respondió con error HTTP ${res.status} al crear la orden.`,
-          httpStatus: data?.httpStatus ?? res.status,
-          code: data?.code ?? `http_${res.status}`,
-          rawDetail: data?.rawDetail ?? null,
+      try {
+        const res = await fetch("/api/mercadopago/order", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          signal: controller.signal,
+          cache: "no-store",
+          body: JSON.stringify({
+            amountCLP: stepAmountCLP,
+            payment_type: stepIsCash ? "cash" : "card",
+            cardType,
+            description: stepDesc.slice(0, 120),
+          }),
         });
-        return;
-      }
 
-      setOrderId(data.orderId);
-      setApiMode(
-        data.apiMode === "payment_intent" ? "payment_intent" : "order"
-      );
-      setMpStatus(data.status ?? "created");
-      setPhase("waiting");
-    } catch (err) {
-      if (controller.signal.aborted && !didTimeout) {
-        return;
-      }
-      setPhase("error");
-      setErrorInfo(
-        didTimeout
-          ? {
-              message:
-                "Tiempo de espera agotado (15 s) al enviar el cobro a Mercado Pago Point. Verifica que la máquina tenga señal Wi-Fi/4G e intenta nuevamente.",
-              httpStatus: 504,
-              code: "client_timeout_15s",
-              rawDetail: null,
+        const data = (await res.json().catch(() => null)) as
+          | {
+              orderId?: string;
+              apiMode?: ApiMode;
+              status?: string;
+              error?: string;
+              httpStatus?: number;
+              code?: string;
+              rawDetail?: string;
             }
-          : {
-              message:
-                "No fue posible contactar al servidor para enviar el cobro a Mercado Pago Point.",
-              httpStatus: null,
-              code: "network_error",
-              rawDetail: err instanceof Error ? err.message : null,
-            }
-      );
-    } finally {
-      clearTimeout(timeoutId);
-      if (createAbortRef.current === controller) {
-        createAbortRef.current = null;
-      }
-    }
-  }, [amountCLP, isCash, cardType, storeName, stopAllAsync]);
+          | null;
 
-  const createOrderRef = useRef(createOrder);
-  createOrderRef.current = createOrder;
+        if (controller.signal.aborted && !didTimeout) return;
+
+        if (!res.ok || !data?.orderId) {
+          setPhase("error");
+          setErrorInfo({
+            message:
+              data?.error ??
+              `Mercado Pago respondió con error HTTP ${res.status} al crear la orden.`,
+            httpStatus: data?.httpStatus ?? res.status,
+            code: data?.code ?? `http_${res.status}`,
+            rawDetail: data?.rawDetail ?? null,
+          });
+          return;
+        }
+
+        setOrderId(data.orderId);
+        setApiMode(
+          data.apiMode === "payment_intent" ? "payment_intent" : "order"
+        );
+        setMpStatus(data.status ?? "created");
+        setPhase("waiting");
+      } catch (err) {
+        if (controller.signal.aborted && !didTimeout) {
+          return;
+        }
+        setPhase("error");
+        setErrorInfo(
+          didTimeout
+            ? {
+                message:
+                  "Tiempo de espera agotado (15 s) al enviar el cobro a Mercado Pago Point. Verifica que la máquina tenga señal Wi-Fi/4G e intenta nuevamente.",
+                httpStatus: 504,
+                code: "client_timeout_15s",
+                rawDetail: null,
+              }
+            : {
+                message:
+                  "No fue posible contactar al servidor para enviar el cobro a Mercado Pago Point.",
+                httpStatus: null,
+                code: "network_error",
+                rawDetail: err instanceof Error ? err.message : null,
+              }
+        );
+      } finally {
+        clearTimeout(timeoutId);
+        if (createAbortRef.current === controller) {
+          createAbortRef.current = null;
+        }
+      }
+    },
+    [amountCLP, isCash, isMixedTwoStep, mixedCashAmount, cardType, storeName, stopAllAsync]
+  );
+
+  const createOrderForStepRef = useRef(createOrderForStep);
+  createOrderForStepRef.current = createOrderForStep;
 
   useEffect(() => {
     if (!open) {
       processedFiredRef.current = false;
+      resolvedCardTypeRef.current = null;
+      mixedStepRef.current = "card";
+      setMixedStep("card");
+      setCardStepApproved(false);
       stopAllAsync();
       return;
     }
 
-    void createOrderRef.current();
+    resolvedCardTypeRef.current = null;
+    setCardStepApproved(false);
+    void createOrderForStepRef.current("card");
 
     return () => {
       stopAllAsync();
@@ -291,8 +352,24 @@ export function MercadoPagoPointModal({
           if (processedFiredRef.current) return;
           processedFiredRef.current = true;
           stopAllAsync();
+
+          // Pago Mixto Paso 1 (Tarjeta) aprobado -> disparar automáticamente Paso 2 (Efectivo para Boleta SII)
+          if (isMixedTwoStep && mixedStepRef.current === "card") {
+            resolvedCardTypeRef.current = data?.resolvedCardType ?? null;
+            setCardStepApproved(true);
+            setPhase("transitioning");
+            stepTransitionTimerRef.current = setTimeout(() => {
+              stepTransitionTimerRef.current = null;
+              void createOrderForStepRef.current("cash");
+            }, MIXED_STEP_DELAY_MS);
+            return;
+          }
+
           setPhase("processed");
-          onPaymentProcessedRef.current(data?.resolvedCardType ?? null);
+          const finalCardType = isMixedTwoStep
+            ? resolvedCardTypeRef.current
+            : (data?.resolvedCardType ?? null);
+          onPaymentProcessedRef.current(finalCardType);
         } else if (st === "canceled") {
           stopAllAsync();
           setPhase("canceled");
@@ -301,7 +378,9 @@ export function MercadoPagoPointModal({
           setPhase("failed");
           setErrorInfo({
             message:
-              "La tarjeta fue rechazada o la operación falló en la terminal.",
+              mixedStepRef.current === "cash" && isMixedTwoStep
+                ? "La emisión en efectivo fue rechazada o falló en la terminal."
+                : "La tarjeta fue rechazada o la operación falló en la terminal.",
             code: data?.statusDetail ?? "failed",
             rawDetail: null,
           });
@@ -329,7 +408,7 @@ export function MercadoPagoPointModal({
         elapsedTimerRef.current = null;
       }
     };
-  }, [open, phase, orderId, apiMode, stopAllAsync]);
+  }, [open, phase, orderId, apiMode, isMixedTwoStep, stopAllAsync]);
 
   async function handleCancelOnMachine() {
     if (!orderId) {
@@ -387,7 +466,10 @@ export function MercadoPagoPointModal({
   if (!open) return null;
 
   const isBusyWaiting =
-    phase === "creating" || phase === "waiting" || phase === "canceling";
+    phase === "creating" ||
+    phase === "waiting" ||
+    phase === "transitioning" ||
+    phase === "canceling";
   const isTerminalFailure =
     phase === "canceled" ||
     phase === "failed" ||
@@ -413,13 +495,15 @@ export function MercadoPagoPointModal({
                 id="mp-point-modal-title"
                 className="text-base font-black leading-tight"
               >
-                Mercado Pago Point
+                {isMixedTwoStep
+                  ? "Pago Mixto en Point (2 pasos)"
+                  : "Mercado Pago Point"}
               </h2>
               <p className="font-mono text-[11px] text-sky-100">{terminalId}</p>
             </div>
           </div>
 
-          {!isBusyWaiting && (
+          {!isBusyWaiting && !cardStepApproved && (
             <button
               type="button"
               onClick={onClose}
@@ -431,10 +515,41 @@ export function MercadoPagoPointModal({
           )}
         </div>
 
+        {/* Indicador de 2 pasos para Pago Mixto (Tarjeta -> Efectivo SII) */}
+        {isMixedTwoStep && (
+          <div className="grid grid-cols-2 gap-2 border-b border-slate-200 bg-slate-50 px-5 py-3 text-xs font-extrabold">
+            <div
+              className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
+                cardStepApproved
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                  : "border-sky-300 bg-sky-50 text-sky-950"
+              }`}
+            >
+              <span>1. Tarjeta</span>
+              <span className="tabular-nums">
+                {cardStepApproved ? "✓ " : ""}
+                {formatCLP(amountCLP)}
+              </span>
+            </div>
+            <div
+              className={`flex items-center justify-between rounded-xl border px-3 py-2 ${
+                mixedStep === "cash" && phase === "processed"
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-900"
+                  : mixedStep === "cash"
+                    ? "border-emerald-400 bg-emerald-50 text-emerald-950"
+                    : "border-slate-200 bg-white text-slate-400"
+              }`}
+            >
+              <span>2. Efectivo SII</span>
+              <span className="tabular-nums">{formatCLP(mixedCashAmount)}</span>
+            </div>
+          </div>
+        )}
+
         {/* Cuerpo */}
         <div className="space-y-4 p-6 text-center">
           <div className="flex justify-center">
-            {phase === "processed" ? (
+            {phase === "processed" || phase === "transitioning" ? (
               <div className="flex h-16 w-16 items-center justify-center rounded-full bg-emerald-100 text-emerald-600">
                 <CheckCircle2 className="h-10 w-10" />
               </div>
@@ -455,11 +570,23 @@ export function MercadoPagoPointModal({
 
           <div>
             <h3 className="text-xl font-black text-slate-950">
-              {getStatusHeadline(phase, mpStatus, isCash)}
+              {getStatusHeadline(
+                phase,
+                mpStatus,
+                activeStepIsCash,
+                isMixedTwoStep,
+                mixedStep
+              )}
             </h3>
             {phase === "creating" && (
               <p className="mt-1 text-xs font-semibold text-slate-500">
                 Conectando con Mercado Pago (máx. 15 s)...
+              </p>
+            )}
+            {phase === "transitioning" && (
+              <p className="mt-1 text-xs font-bold text-emerald-700">
+                Enviando automáticamente {formatCLP(mixedCashAmount)} en
+                Efectivo para Boleta SII...
               </p>
             )}
             {phase === "waiting" && (
@@ -470,28 +597,28 @@ export function MercadoPagoPointModal({
             )}
           </div>
 
-          {/* Monto enviado a la máquina */}
+          {/* Monto enviado a la máquina en el paso actual */}
           <div
             className={`rounded-2xl border-2 px-4 py-3.5 ${
-              isCash
+              activeStepIsCash
                 ? "border-emerald-200 bg-emerald-50"
                 : "border-sky-200 bg-sky-50"
             }`}
           >
             <div
               className={`flex items-center justify-center gap-1.5 text-xs font-extrabold uppercase tracking-wider ${
-                isCash ? "text-emerald-900/75" : "text-sky-900/70"
+                activeStepIsCash ? "text-emerald-900/75" : "text-sky-900/70"
               }`}
             >
               <CreditCard className="h-3.5 w-3.5" />
               <span>
-                {isCash
-                  ? "Total en Point (toca Efectivo para Boleta SII)"
+                {activeStepIsCash
+                  ? "Efectivo en Point (toca Efectivo para Boleta SII)"
                   : `Monto tarjeta en Point (${CARD_TYPE_LABELS[cardType]})`}
               </span>
             </div>
             <div className="mt-1 text-4xl font-black text-slate-950 tabular-nums">
-              {formatCLP(amountCLP)}
+              {formatCLP(activeStepAmountCLP)}
             </div>
             {isCash && cashReceived !== null && (
               <div className="mt-2 flex items-center justify-center gap-3 rounded-lg bg-white/90 px-3 py-1.5 text-xs font-bold text-slate-700 tabular-nums">
@@ -501,13 +628,19 @@ export function MercadoPagoPointModal({
                 </span>
               </div>
             )}
-            {isMixedPayment && mixedCashAmount > 0 && (
+            {isMixedTwoStep && mixedStep === "card" && (
               <div className="mt-1.5 rounded-lg bg-white/80 px-2.5 py-1 text-xs font-bold text-slate-700 tabular-nums">
-                Pago mixto: cobra además{" "}
-                <strong className="text-slate-950">
+                Luego se enviará automáticamente{" "}
+                <strong className="text-emerald-800">
                   {formatCLP(mixedCashAmount)}
                 </strong>{" "}
-                en efectivo en caja
+                en Efectivo para Boleta SII
+              </div>
+            )}
+            {isMixedTwoStep && mixedStep === "cash" && (
+              <div className="mt-1.5 rounded-lg bg-white/90 px-2.5 py-1 text-xs font-bold text-emerald-800 tabular-nums">
+                ✓ Tarjeta ({formatCLP(amountCLP)}) ya aprobada — emite ahora la
+                boleta por el efectivo
               </div>
             )}
           </div>
@@ -535,7 +668,7 @@ export function MercadoPagoPointModal({
             </div>
           )}
 
-          {phase === "creating" && (
+          {phase === "creating" && !cardStepApproved && (
             <button
               type="button"
               onClick={() => {
@@ -559,8 +692,9 @@ export function MercadoPagoPointModal({
                 Cancelar en máquina
               </button>
               <p className="text-[11px] text-slate-500">
-                La venta se confirmará automáticamente apenas el cliente apruebe
-                el pago en la terminal.
+                {isMixedTwoStep && mixedStep === "card"
+                  ? "Al aprobarse la tarjeta, se enviará automáticamente el efectivo a la máquina."
+                  : "La venta se confirmará automáticamente apenas completes la operación en la terminal."}
               </p>
             </div>
           )}
@@ -569,28 +703,46 @@ export function MercadoPagoPointModal({
             <div className="space-y-2 pt-1">
               <button
                 type="button"
-                onClick={() => void createOrder()}
+                onClick={() =>
+                  void createOrderForStep(cardStepApproved ? "cash" : "card")
+                }
                 className="flex h-12 w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-sky-600 text-sm font-black text-white shadow-sm hover:bg-sky-700"
               >
                 <RefreshCw className="h-4 w-4" />
-                Reintentar envío a Point
+                {cardStepApproved
+                  ? `Reintentar Paso 2 (Efectivo ${formatCLP(mixedCashAmount)})`
+                  : "Reintentar envío a Point"}
               </button>
 
-              <button
-                type="button"
-                onClick={onFallbackManual}
-                className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
-              >
-                Registrar solo en POS
-              </button>
+              {cardStepApproved ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPaymentProcessedRef.current(resolvedCardTypeRef.current)
+                  }
+                  className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-emerald-400 bg-emerald-50 text-xs font-extrabold text-emerald-900 hover:bg-emerald-100"
+                >
+                  Finalizar venta en POS (tarjeta ya cobrada)
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={onFallbackManual}
+                    className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
+                  >
+                    Registrar solo en POS
+                  </button>
 
-              <button
-                type="button"
-                onClick={onClose}
-                className="w-full cursor-pointer py-1.5 text-xs font-bold text-slate-500 hover:text-slate-800"
-              >
-                Volver al carrito
-              </button>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="w-full cursor-pointer py-1.5 text-xs font-bold text-slate-500 hover:text-slate-800"
+                  >
+                    Volver al carrito
+                  </button>
+                </>
+              )}
             </div>
           )}
         </div>

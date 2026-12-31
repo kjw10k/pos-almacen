@@ -465,6 +465,25 @@ export async function bulkUpdatePricesAction(
     );
 
     const updatedCount = await db.transaction(async (tx) => {
+      if (data.mode === "set_exact") {
+        const nextPrice = Math.max(1, data.exactPriceGross);
+        const updatedRows = await tx
+          .update(products)
+          .set({
+            salePriceGross: nextPrice,
+            updatedAt: sql`now()`,
+          })
+          .where(
+            and(
+              eq(products.storeId, store.id),
+              inArray(products.id, uniqueOrderedIds)
+            )
+          )
+          .returning({ id: products.id });
+
+        return updatedRows.length;
+      }
+
       const currentRows = await tx
         .select({
           id: products.id,
@@ -486,13 +505,11 @@ export async function bulkUpdatePricesAction(
         if (currentPrice === undefined) continue;
 
         let nextPrice = currentPrice;
-        if (data.mode === "set_exact") {
-          nextPrice = Math.max(0, data.exactPriceGross);
-        } else if (data.mode === "adjust_fixed") {
-          nextPrice = Math.max(0, currentPrice + data.deltaAmount);
+        if (data.mode === "adjust_fixed") {
+          nextPrice = Math.max(1, currentPrice + data.deltaAmount);
         } else {
           const raw = currentPrice * (1 + data.percentDelta / 100);
-          nextPrice = roundToTenCLP(raw);
+          nextPrice = Math.max(1, roundToTenCLP(raw));
         }
 
         await tx

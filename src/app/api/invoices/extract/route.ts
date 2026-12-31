@@ -23,7 +23,6 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB
-const AUTO_MATCH_THRESHOLD = 0.42;
 
 function getChileMonthStartUtc(): Date {
   const now = new Date();
@@ -54,19 +53,6 @@ function suggestSalePriceGross(effectiveUnitCostNet: number): number {
   // Sugerencia por defecto: +30% sobre costo neto + 19% IVA (entero CLP)
   return Math.max(1, Math.round(effectiveUnitCostNet * 1.3 * 1.19));
 }
-
-type TrgmRow = {
-  id: number | string;
-  name: string;
-  barcode: string | null;
-  cost_net: number;
-  sale_price_gross: number;
-  pricing_mode: string;
-  target_margin_percent: number;
-  stock: number;
-  min_stock: number;
-  sim_score: number | string;
-};
 
 type AliasMatchRow = {
   id: number | string;
@@ -202,10 +188,10 @@ export async function POST(request: NextRequest) {
 
     const normalizedRut = normalizeSupplierRut(extracted.parsed.supplier_rut);
 
-    // Cruce inteligente contra Neon:
-    // 0° Memoria aprendida del proveedor (supplier_product_aliases)
-    // 1° Código de barras exacto en products
-    // 2° Similitud difusa de nombre con pg_trgm
+    // Cruce determinista contra Neon (sin sugerencias difusas de IA):
+    // 0° Memoria aprendida del proveedor (supplier_product_aliases exacto)
+    // 1° Código de barras exacto en products (si la factura trae el EAN)
+    // El resto se vincula directamente pistoleando el producto físico en la pantalla de revisión.
     const matchedItems: ExtractedInvoiceItemDraft[] = [];
 
     for (let idx = 0; idx < extracted.parsed.items.length; idx++) {
@@ -259,9 +245,6 @@ export async function POST(request: NextRequest) {
                    AND a.supplier_sku IS NOT NULL
                    AND lower(a.supplier_sku) = lower(${normalizedSku}::text)
                 THEN 0.95
-              WHEN (${normalizedRut}::text IS NOT NULL AND a.supplier_rut = ${normalizedRut}::text)
-                   AND similarity(lower(a.supplier_description), lower(${item.description})) >= 0.65
-                THEN similarity(lower(a.supplier_description), lower(${item.description})) * 0.96
               ELSE 0
             END AS match_score
           FROM supplier_product_aliases a
@@ -345,63 +328,11 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      // 2° Prioridad: similitud difusa de nombre usando pg_trgm en Neon Postgres (descripción y nombre unitario limpio)
-      const trgmResult = await db.execute<TrgmRow>(sql`
-        SELECT
-          id,
-          name,
-          barcode,
-          cost_net,
-          sale_price_gross,
-          pricing_mode,
-          target_margin_percent,
-          stock,
-          min_stock,
-          GREATEST(
-            similarity(lower(name), lower(${item.description})),
-            similarity(lower(name), lower(${cleanUnitName})),
-            word_similarity(lower(${cleanUnitName}), lower(name)) * 0.92,
-            word_similarity(lower(name), lower(${cleanUnitName})) * 0.92
-          ) AS sim_score
-        FROM products
-        WHERE store_id = ${store.id}::uuid
-          AND is_active = true
-        ORDER BY sim_score DESC
-        LIMIT 4
-      `);
-
-      for (const row of trgmResult.rows) {
-        const numericId = Number(row.id);
-        const score = Number(row.sim_score);
-        if (
-          score >= 0.18 &&
-          !candidates.some((c) => c.id === numericId)
-        ) {
-          candidates.push({
-            id: numericId,
-            name: row.name,
-            barcode: row.barcode,
-            costNet: Number(row.cost_net),
-            salePriceGross: Number(row.sale_price_gross),
-            pricingMode:
-              row.pricing_mode === "fixed_suggested"
-                ? "fixed_suggested"
-                : "margin",
-            targetMarginPercent: Number(row.target_margin_percent ?? 30),
-            stock: Number(row.stock),
-            minStock: Number(row.min_stock),
-            similarityScore: Math.round(score * 100) / 100,
-            matchReason: "name_similarity",
-          });
-        }
-      }
-
       const best = candidates[0] ?? null;
       const shouldAutoMatch =
         best !== null &&
         (best.matchReason === "supplier_alias" ||
-          best.matchReason === "barcode" ||
-          best.similarityScore >= AUTO_MATCH_THRESHOLD);
+          best.matchReason === "barcode");
 
       const isBulkKg = Boolean(item.is_bulk_kg && item.weight_kg && item.weight_kg > 0);
       const weightKg = isBulkKg ? item.weight_kg : null;

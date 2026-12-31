@@ -33,6 +33,16 @@ function parseIntOnly(val: string): number {
   return digits ? Number.parseInt(digits, 10) : 0;
 }
 
+function getLowestValidPrice(
+  mismatch: FamilyPriceMismatch<LocalProduct>
+): number {
+  if (mismatch.minPrice > 0) return mismatch.minPrice;
+  const positives = mismatch.items
+    .map((item) => item.salePriceGross)
+    .filter((price) => price > 0);
+  return positives.length > 0 ? Math.min(...positives) : mismatch.maxPrice;
+}
+
 export function FamilyMismatchModal({
   open,
   mismatches,
@@ -63,9 +73,18 @@ export function FamilyMismatchModal({
     setError(null);
     setBusyFamilyKey(mismatch.familyKey);
     try {
+      const serverProductIds = mismatch.items
+        .map((p) => p.id)
+        .filter((id) => Number.isInteger(id) && id > 0);
+
+      if (serverProductIds.length === 0) {
+        setError("Los productos de esta familia aún no están sincronizados en Neon.");
+        return;
+      }
+
       const res = await bulkUpdatePricesAction({
         mode: "set_exact",
-        productIds: mismatch.items.map((p) => p.id),
+        productIds: serverProductIds,
         exactPriceGross: targetPrice,
       });
 
@@ -74,9 +93,25 @@ export function FamilyMismatchModal({
         return;
       }
 
-      await pullCatalogDelta();
+      // Actualizar Dexie.js al instante para refrescar /inventario y el modal sin esperar al sync lock
+      const nowIso = new Date().toISOString();
+      await posDb.products.bulkPut(
+        mismatch.items.map((p) => ({
+          ...p,
+          salePriceGross: targetPrice,
+          updatedAt: nowIso,
+        }))
+      );
+      void pullCatalogDelta();
+
       onLeveled(
         `Familia "${mismatch.familyName}" nivelada a ${formatCLP(targetPrice)} (${mismatch.items.length} variantes).`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "No se pudo nivelar el precio de esta familia."
       );
     } finally {
       setBusyFamilyKey(null);
@@ -126,12 +161,22 @@ export function FamilyMismatchModal({
     setBusyAll(true);
     try {
       let totalProductsUpdated = 0;
+      const updatedLocalRows: LocalProduct[] = [];
+      const nowIso = new Date().toISOString();
+
       for (const mismatch of mismatches) {
         const price =
-          target === "highest" ? mismatch.maxPrice : mismatch.minPrice;
+          target === "highest"
+            ? mismatch.maxPrice
+            : getLowestValidPrice(mismatch);
+        const serverProductIds = mismatch.items
+          .map((p) => p.id)
+          .filter((id) => Number.isInteger(id) && id > 0);
+        if (serverProductIds.length === 0 || price <= 0) continue;
+
         const res = await bulkUpdatePricesAction({
           mode: "set_exact",
-          productIds: mismatch.items.map((p) => p.id),
+          productIds: serverProductIds,
           exactPriceGross: price,
         });
         if (!res.ok) {
@@ -141,14 +186,31 @@ export function FamilyMismatchModal({
           );
           return;
         }
-        totalProductsUpdated += res.data?.updatedCount ?? mismatch.items.length;
+        totalProductsUpdated += res.data?.updatedCount ?? serverProductIds.length;
+        for (const p of mismatch.items) {
+          updatedLocalRows.push({
+            ...p,
+            salePriceGross: price,
+            updatedAt: nowIso,
+          });
+        }
       }
 
-      await pullCatalogDelta();
+      if (updatedLocalRows.length > 0) {
+        await posDb.products.bulkPut(updatedLocalRows);
+      }
+      void pullCatalogDelta();
+
       onLeveled(
         `${mismatches.length} ${mismatches.length === 1 ? "familia nivelada" : "familias niveladas"} al precio más ${target === "highest" ? "alto" : "bajo"} (${totalProductsUpdated} productos actualizados).`
       );
       onClose();
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "No fue posible nivelar todas las familias."
+      );
     } finally {
       setBusyAll(false);
     }
@@ -242,6 +304,7 @@ export function FamilyMismatchModal({
           ) : (
             mismatches.map((mismatch) => {
               const isBusy = busyFamilyKey === mismatch.familyKey || busyAll;
+              const lowestTargetPrice = getLowestValidPrice(mismatch);
               const manualValue =
                 manualPrices[mismatch.familyKey] ?? String(mismatch.maxPrice);
 
@@ -336,7 +399,7 @@ export function FamilyMismatchModal({
                         type="button"
                         disabled={!isOnline || isBusy}
                         onClick={() =>
-                          void levelSingleFamily(mismatch, mismatch.minPrice)
+                          void levelSingleFamily(mismatch, lowestTargetPrice)
                         }
                         className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-sky-600 px-3.5 py-2 text-xs font-black text-white shadow-xs hover:bg-sky-700 disabled:opacity-50"
                       >
@@ -345,7 +408,7 @@ export function FamilyMismatchModal({
                         ) : (
                           <ArrowDownCircle className="h-4 w-4" />
                         )}
-                        Nivelar al precio más bajo ({formatCLP(mismatch.minPrice)})
+                        Nivelar al precio más bajo ({formatCLP(lowestTargetPrice)})
                       </button>
                     </div>
 
