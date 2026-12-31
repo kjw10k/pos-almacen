@@ -16,10 +16,12 @@ import { CARD_TYPE_LABELS, formatCLP, type CardType } from "@/lib/currency";
 interface MercadoPagoPointModalProps {
   open: boolean;
   amountCLP: number;
+  paymentMethod: "cash" | "card" | "mixed";
   cardType: CardType;
   terminalId: string;
-  isMixedPayment: boolean;
   mixedCashAmount: number;
+  cashReceived?: number | null;
+  changeAmount?: number;
   storeName: string;
   onPaymentProcessed: (resolvedCardType: CardType | null) => void;
   onFallbackManual: () => void;
@@ -48,36 +50,52 @@ interface ApiErrorDetails {
 const INITIAL_CREATE_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 2000;
 
-function getStatusHeadline(phase: ModalPhase, mpStatus: string): string {
+function getStatusHeadline(
+  phase: ModalPhase,
+  mpStatus: string,
+  isCash: boolean
+): string {
   if (phase === "creating") return "Enviando cobro a la máquina Point...";
   if (phase === "canceling") return "Cancelando cobro en la máquina Point...";
-  if (phase === "processed") return "¡Pago aprobado en Mercado Pago Point!";
+  if (phase === "processed") {
+    return isCash
+      ? "¡Boleta SII emitida en Mercado Pago Point!"
+      : "¡Pago aprobado en Mercado Pago Point!";
+  }
   if (phase === "canceled") return "Cobro cancelado en la máquina Point";
-  if (phase === "failed") return "Pago rechazado en la máquina Point";
+  if (phase === "failed") return "Operación rechazada en la máquina Point";
   if (phase === "expired") return "Tiempo agotado en la máquina Point";
   if (phase === "error") return "No fue posible enviar el cobro a Point";
 
   if (mpStatus === "at_terminal") {
-    return "Cobro en pantalla — acerca o inserta la tarjeta";
+    return isCash
+      ? "Cobro en pantalla — elige «Efectivo» en la máquina Point"
+      : "Cobro en pantalla — acerca o inserta la tarjeta";
   }
   if (mpStatus === "action_required") {
     return "Verifica la confirmación en la pantalla de la máquina Point";
   }
-  return "Esperando pago en la máquina Point...";
+  return isCash
+    ? "Esperando emisión de boleta en la máquina Point..."
+    : "Esperando pago en la máquina Point...";
 }
 
 export function MercadoPagoPointModal({
   open,
   amountCLP,
+  paymentMethod,
   cardType,
   terminalId,
-  isMixedPayment,
   mixedCashAmount,
+  cashReceived = null,
+  changeAmount = 0,
   storeName,
   onPaymentProcessed,
   onFallbackManual,
   onClose,
 }: MercadoPagoPointModalProps) {
+  const isCash = paymentMethod === "cash";
+  const isMixedPayment = paymentMethod === "mixed";
   const [phase, setPhase] = useState<ModalPhase>("creating");
   const [mpStatus, setMpStatus] = useState<string>("created");
   const [orderId, setOrderId] = useState<string | null>(null);
@@ -436,7 +454,7 @@ export function MercadoPagoPointModal({
 
           <div>
             <h3 className="text-xl font-black text-slate-950">
-              {getStatusHeadline(phase, mpStatus)}
+              {getStatusHeadline(phase, mpStatus, isCash)}
             </h3>
             {phase === "creating" && (
               <p className="mt-1 text-xs font-semibold text-slate-500">
@@ -452,16 +470,36 @@ export function MercadoPagoPointModal({
           </div>
 
           {/* Monto enviado a la máquina */}
-          <div className="rounded-2xl border-2 border-sky-200 bg-sky-50 px-4 py-3.5">
-            <div className="flex items-center justify-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-sky-900/70">
+          <div
+            className={`rounded-2xl border-2 px-4 py-3.5 ${
+              isCash
+                ? "border-emerald-200 bg-emerald-50"
+                : "border-sky-200 bg-sky-50"
+            }`}
+          >
+            <div
+              className={`flex items-center justify-center gap-1.5 text-xs font-extrabold uppercase tracking-wider ${
+                isCash ? "text-emerald-900/75" : "text-sky-900/70"
+              }`}
+            >
               <CreditCard className="h-3.5 w-3.5" />
               <span>
-                Monto tarjeta en Point ({CARD_TYPE_LABELS[cardType]})
+                {isCash
+                  ? "Total en Point (toca Efectivo para Boleta SII)"
+                  : `Monto tarjeta en Point (${CARD_TYPE_LABELS[cardType]})`}
               </span>
             </div>
             <div className="mt-1 text-4xl font-black text-slate-950 tabular-nums">
               {formatCLP(amountCLP)}
             </div>
+            {isCash && cashReceived !== null && (
+              <div className="mt-2 flex items-center justify-center gap-3 rounded-lg bg-white/90 px-3 py-1.5 text-xs font-bold text-slate-700 tabular-nums">
+                <span>Recibido: {formatCLP(cashReceived)}</span>
+                <span className="text-emerald-800">
+                  Vuelto: <strong>{formatCLP(changeAmount)}</strong>
+                </span>
+              </div>
+            )}
             {isMixedPayment && mixedCashAmount > 0 && (
               <div className="mt-1.5 rounded-lg bg-white/80 px-2.5 py-1 text-xs font-bold text-slate-700 tabular-nums">
                 Pago mixto: cobra además{" "}
@@ -542,7 +580,9 @@ export function MercadoPagoPointModal({
                 onClick={onFallbackManual}
                 className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
               >
-                Registro manual (sin terminal)
+                {isCash
+                  ? "Registrar solo en POS (sin boleta Point)"
+                  : "Registro manual (sin terminal)"}
               </button>
 
               <button

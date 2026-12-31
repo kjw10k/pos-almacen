@@ -255,11 +255,13 @@ export default function CajaPage() {
   );
   const isMpInPdvMode =
     hasLinkedMpTerminal && resolvedStore.mpOperatingMode !== "STANDALONE";
-  // Solo Tarjeta y porción con tarjeta de Pago Mixto se envían por API a Point (Efectivo va directo en POS)
+  // Efectivo, Tarjeta y Pago Mixto envían orden estándar a Point Smart (la terminal permite elegir Efectivo o Tarjeta y emite boleta SII)
   const canUseMercadoPagoPoint =
     isMpInPdvMode &&
     syncState.isOnline &&
-    (paymentMethod === "card" || paymentMethod === "mixed");
+    (paymentMethod === "cash" ||
+      paymentMethod === "card" ||
+      paymentMethod === "mixed");
 
   function handlePrintCompletedSale() {
     if (!completedSale) return;
@@ -493,12 +495,9 @@ export default function CajaPage() {
     }
   }, [completedSale]);
 
-  // Alternar terminal Mercado Pago Point entre PDV (cobro automático tarjeta) y Manual (STANDALONE para boleta efectivo)
-  const switchPointModeInCaja = useCallback(
-    async (
-      targetMode: "PDV" | "STANDALONE",
-      reason: "manual_toggle" | "online_reconnect" | "after_cash" = "manual_toggle"
-    ) => {
+  // Mantener terminal Mercado Pago Point estable en Modo PDV (y permitir reactivarla en 1 clic si estaba en STANDALONE)
+  const ensurePointPdvModeInCaja = useCallback(
+    async (reason: "manual_activate" | "online_reconnect" = "manual_activate") => {
       if (!resolvedStore.mpTerminalId || !syncState.isOnline) return;
       if (switchingMpMode) return;
 
@@ -510,7 +509,7 @@ export default function CajaPage() {
           cache: "no-store",
           body: JSON.stringify({
             terminalId: resolvedStore.mpTerminalId,
-            operatingMode: targetMode,
+            operatingMode: "PDV",
           }),
         });
         const data = (await res.json().catch(() => null)) as
@@ -518,11 +517,11 @@ export default function CajaPage() {
           | null;
 
         if (!res.ok || !data?.ok) {
-          if (reason === "manual_toggle") {
+          if (reason === "manual_activate") {
             flashFeedback(
               "error",
               data?.error ??
-                "No fue posible cambiar el modo de la máquina Point."
+                "No fue posible activar la máquina Point en Modo PDV."
             );
           }
           return;
@@ -530,31 +529,19 @@ export default function CajaPage() {
 
         const nextStore: LocalStoreInfo = {
           ...resolvedStore,
-          mpOperatingMode: targetMode,
+          mpOperatingMode: "PDV",
         };
         await saveLocalStoreConfig(nextStore);
 
-        if (reason === "online_reconnect") {
-          flashFeedback(
-            "success",
-            "📡 Internet recuperado: Point reconectada en Modo PDV"
-          );
-        } else if (reason === "after_cash") {
-          flashFeedback(
-            "success",
-            "📡 Point volvió automáticamente a Modo PDV"
-          );
-        } else {
-          flashFeedback(
-            "success",
-            targetMode === "PDV"
-              ? "📡 Point activada en Modo PDV (cobro automático tarjeta)"
-              : "📱 Point en Modo Manual (digita boleta efectivo en terminal)"
-          );
-        }
+        flashFeedback(
+          "success",
+          reason === "online_reconnect"
+            ? "📡 Internet recuperado: Point conectada en Modo PDV"
+            : "📡 Point activada y fija en Modo PDV"
+        );
       } catch {
-        if (reason === "manual_toggle") {
-          flashFeedback("error", "Sin conexión para cambiar el modo de Point.");
+        if (reason === "manual_activate") {
+          flashFeedback("error", "Sin conexión para conectar la máquina Point.");
         }
       } finally {
         setSwitchingMpMode(false);
@@ -565,38 +552,21 @@ export default function CajaPage() {
 
   // Auto-reconexión a PDV al recuperar conexión a internet (offline -> online)
   const prevOnlineRef = useRef<boolean>(syncState.isOnline);
-  const switchPointModeRef = useRef(switchPointModeInCaja);
-  switchPointModeRef.current = switchPointModeInCaja;
+  const ensurePointPdvModeRef = useRef(ensurePointPdvModeInCaja);
+  ensurePointPdvModeRef.current = ensurePointPdvModeInCaja;
 
   useEffect(() => {
     const wasOnline = prevOnlineRef.current;
     prevOnlineRef.current = syncState.isOnline;
 
     if (!wasOnline && syncState.isOnline && hasLinkedMpTerminal) {
-      void switchPointModeRef.current("PDV", "online_reconnect");
+      void ensurePointPdvModeRef.current("online_reconnect");
     }
   }, [syncState.isOnline, hasLinkedMpTerminal]);
 
   const handleCloseCompletedSaleModal = useCallback(() => {
-    const closedSale = completedSale;
     setCompletedSale(null);
-
-    // Si finalizó una venta en Efectivo con la terminal en Modo Manual (STANDALONE),
-    // reconectar automáticamente a PDV para el próximo cliente con tarjeta.
-    if (
-      closedSale?.paymentMethod === "cash" &&
-      hasLinkedMpTerminal &&
-      resolvedStore.mpOperatingMode === "STANDALONE" &&
-      syncState.isOnline
-    ) {
-      void switchPointModeRef.current("PDV", "after_cash");
-    }
-  }, [
-    completedSale,
-    hasLinkedMpTerminal,
-    resolvedStore.mpOperatingMode,
-    syncState.isOnline,
-  ]);
+  }, []);
 
   const openBulkWeightModal = useCallback(
     (product: LocalProduct, existingLine?: CartLine) => {
@@ -1421,43 +1391,37 @@ export default function CajaPage() {
                 Pitido {soundOn ? "activado" : "silenciado"}
               </button>
 
-              {hasLinkedMpTerminal && (
-                <button
-                  type="button"
-                  disabled={!syncState.isOnline || switchingMpMode}
-                  onClick={() =>
-                    void switchPointModeInCaja(
-                      isMpInPdvMode ? "STANDALONE" : "PDV",
-                      "manual_toggle"
-                    )
-                  }
-                  title={
-                    isMpInPdvMode
-                      ? "Point conectada en Modo PDV (cobro automático tarjeta). Clic para pasar a Manual y digitar boleta efectivo."
-                      : "Point en Modo Manual (STANDALONE). Clic para volver a Modo PDV (cobro automático tarjeta)."
-                  }
-                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-extrabold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
-                    isMpInPdvMode
-                      ? "border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100"
-                      : "border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100"
-                  }`}
-                >
-                  {switchingMpMode ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : isMpInPdvMode ? (
+              {hasLinkedMpTerminal &&
+                (isMpInPdvMode ? (
+                  <span
+                    title="Terminal Mercado Pago Point fija en Modo PDV (Efectivo y Tarjeta con boleta SII)"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-300 bg-sky-50 px-3 py-1 text-xs font-extrabold text-sky-900"
+                  >
                     <Radio className="h-3.5 w-3.5 text-sky-600" />
-                  ) : (
-                    <Smartphone className="h-3.5 w-3.5 text-amber-600" />
-                  )}
-                  <span>
-                    {switchingMpMode
-                      ? "Cambiando Point..."
-                      : isMpInPdvMode
-                        ? "Point: PDV (Tarjeta auto)"
-                        : "Point: Manual (Efectivo)"}
+                    <span>Point: PDV activo</span>
                   </span>
-                </button>
-              )}
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!syncState.isOnline || switchingMpMode}
+                    onClick={() =>
+                      void ensurePointPdvModeInCaja("manual_activate")
+                    }
+                    title="La terminal está en Modo Standalone. Clic para fijarla en Modo PDV."
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-amber-400 bg-amber-50 px-3 py-1 text-xs font-extrabold text-amber-950 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {switchingMpMode ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Smartphone className="h-3.5 w-3.5 text-amber-600" />
+                    )}
+                    <span>
+                      {switchingMpMode
+                        ? "Activando PDV..."
+                        : "Point: Activar PDV"}
+                    </span>
+                  </button>
+                ))}
             </div>
 
             <div aria-live="polite" className="min-h-8">
@@ -2129,13 +2093,16 @@ export default function CajaPage() {
                 type="button"
                 disabled={!canConfirmSale}
                 onClick={() => setMpPointModalOpen(true)}
-                className="flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl bg-sky-600 px-4 text-lg font-black text-white shadow-md hover:bg-sky-700 active:bg-sky-800 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none sm:text-xl"
+                className={`flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl px-4 text-lg font-black text-white shadow-md disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none sm:text-xl ${
+                  paymentMethod === "cash"
+                    ? "bg-cta hover:bg-emerald-800 active:bg-emerald-900"
+                    : "bg-sky-600 hover:bg-sky-700 active:bg-sky-800"
+                }`}
               >
                 <Smartphone className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span className="truncate">
-                  {paymentMethod === "mixed"
-                    ? `📲 Enviar tarjeta a Point (${formatCLP(mpChargeAmount)})`
-                    : `📲 Enviar cobro a Mercado Pago Point (${formatCLP(mpChargeAmount)})`}
+                  📲 Enviar cobro a Point (Boleta SII) ·{" "}
+                  {formatCLP(mpChargeAmount)}
                 </span>
               </button>
 
@@ -2149,7 +2116,9 @@ export default function CajaPage() {
                 <span>
                   {isSubmitting
                     ? "Registrando cobro…"
-                    : "Registro manual (sin terminal)"}
+                    : paymentMethod === "cash"
+                      ? "Registrar solo en POS (sin boleta Point)"
+                      : "Registro manual (sin terminal)"}
                 </span>
               </button>
             </>
@@ -2297,38 +2266,6 @@ export default function CajaPage() {
                 ))}
               </div>
             </div>
-
-            {completedSale.paymentMethod === "cash" &&
-              hasLinkedMpTerminal &&
-              syncState.isOnline && (
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2 text-xs">
-                  <span className="font-bold text-amber-950">
-                    {isMpInPdvMode
-                      ? "¿Boleta efectivo en Point?"
-                      : "Point en Manual — volverá a PDV al continuar"}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={switchingMpMode}
-                    onClick={() =>
-                      void switchPointModeInCaja(
-                        isMpInPdvMode ? "STANDALONE" : "PDV",
-                        "manual_toggle"
-                      )
-                    }
-                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-xs font-extrabold text-slate-900 shadow-2xs ring-1 ring-slate-300 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    {switchingMpMode ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : isMpInPdvMode ? (
-                      <Smartphone className="h-3.5 w-3.5 text-amber-600" />
-                    ) : (
-                      <Radio className="h-3.5 w-3.5 text-sky-600" />
-                    )}
-                    {isMpInPdvMode ? "Pasar a Manual" : "Volver a PDV ya"}
-                  </button>
-                </div>
-              )}
 
             <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
               <button
@@ -2618,18 +2555,27 @@ export default function CajaPage() {
         );
       })()}
 
-      {/* Modal de cobro presencial Mercado Pago Point Smart (solo Tarjeta y porción Tarjeta de Mixto) */}
+      {/* Modal de cobro presencial Mercado Pago Point Smart (Efectivo, Tarjeta y porción Tarjeta de Mixto — Boleta SII) */}
       <MercadoPagoPointModal
         open={
           mpPointModalOpen &&
           Boolean(resolvedStore.mpTerminalId) &&
-          mpChargeAmount > 0
+          mpChargeAmount > 0 &&
+          (paymentMethod === "cash" ||
+            paymentMethod === "card" ||
+            paymentMethod === "mixed")
         }
         amountCLP={mpChargeAmount}
+        paymentMethod={
+          paymentMethod === "cash" || paymentMethod === "mixed"
+            ? paymentMethod
+            : "card"
+        }
         cardType={cardType}
         terminalId={resolvedStore.mpTerminalId ?? ""}
-        isMixedPayment={paymentMethod === "mixed"}
         mixedCashAmount={paymentMethod === "mixed" ? parsedMixedCash : 0}
+        cashReceived={paymentMethod === "cash" ? parsedCashReceived : null}
+        changeAmount={paymentMethod === "cash" ? changeAmount : 0}
         storeName={resolvedStore.name}
         onPaymentProcessed={(resolvedCardType) => {
           setMpPointModalOpen(false);
