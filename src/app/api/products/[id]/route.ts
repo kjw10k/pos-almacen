@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { lightweightMetadataSchema } from "@/config/verticals";
 import { db } from "@/db";
 import { products, stockMovements } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
@@ -54,6 +55,7 @@ const patchProductSchema = z
     unlimitedStock: z.boolean().optional(),
     isBulk: z.boolean().optional(),
     isActive: z.boolean().optional(),
+    metadata: lightweightMetadataSchema.optional(),
   })
   .refine((obj) => Object.keys(obj).length > 0, {
     message: "Debes enviar al menos un campo para actualizar.",
@@ -83,6 +85,7 @@ function serializeProduct(row: typeof products.$inferSelect): LocalProduct {
     unlimitedStock: row.unlimitedStock,
     isBulk: row.isBulk,
     ignorePriceAlert: row.ignorePriceAlert,
+    metadata: row.metadata ?? {},
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -195,6 +198,7 @@ export async function PATCH(
             ? { targetMarginPercent: data.targetMarginPercent }
             : {}),
           ...(data.isActive !== undefined ? { isActive: data.isActive } : {}),
+          ...(data.metadata !== undefined ? { metadata: data.metadata } : {}),
           stock: nextStock,
           minStock: nextMinStock,
           unlimitedStock: nextUnlimitedStock,

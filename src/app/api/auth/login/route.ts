@@ -20,6 +20,7 @@ import {
   formatRetryMinutes,
   recordFailedAuthAttempt,
 } from "@/lib/rate-limit";
+import { serializeStoreForClient } from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -138,28 +139,7 @@ export async function POST(request: NextRequest) {
 
     const response = NextResponse.json(
       {
-        store: {
-          id: matchedStore.id,
-          name: matchedStore.name,
-          accessCodeHint: matchedStore.accessCodeHint,
-          rut: matchedStore.rut,
-          address: matchedStore.address,
-          logoUrl: matchedStore.logoUrl,
-          primaryColor: matchedStore.primaryColor || "#10b981",
-          ticketFooter: matchedStore.ticketFooter,
-          ticketWidthMm: matchedStore.ticketWidthMm === 58 ? 58 : 80,
-          taxRate: matchedStore.taxRate,
-          mpHasAccessToken: Boolean(
-            matchedStore.mpAccessToken &&
-              matchedStore.mpAccessToken.trim().length > 0
-          ),
-          mpTerminalId: matchedStore.mpTerminalId ?? null,
-          mpOperatingMode:
-            matchedStore.mpOperatingMode === "PDV" ||
-            matchedStore.mpOperatingMode === "STANDALONE"
-              ? matchedStore.mpOperatingMode
-              : null,
-        },
+        store: serializeStoreForClient(matchedStore),
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );

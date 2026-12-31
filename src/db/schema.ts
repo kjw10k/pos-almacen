@@ -5,6 +5,7 @@ import {
   check,
   index,
   integer,
+  jsonb,
   numeric,
   pgTable,
   smallint,
@@ -33,6 +34,19 @@ export const stores = pgTable(
     mpAccessToken: text("mp_access_token"),
     mpTerminalId: text("mp_terminal_id"),
     mpOperatingMode: text("mp_operating_mode"),
+    businessType: text("business_type").notNull().default("almacen"),
+    featureOverrides: jsonb("feature_overrides")
+      .$type<Record<string, boolean>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    uiOverrides: jsonb("ui_overrides")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
+    moduleConfigs: jsonb("module_configs")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -65,6 +79,10 @@ export const stores = pgTable(
       "chk_stores_mp_operating_mode",
       sql`${table.mpOperatingMode} IS NULL OR ${table.mpOperatingMode} IN ('PDV', 'STANDALONE')`
     ),
+    check(
+      "chk_stores_business_type",
+      sql`${table.businessType} ~ '^[a-z0-9_-]{2,32}$'`
+    ),
   ]
 );
 
@@ -93,6 +111,10 @@ export const products = pgTable(
     unlimitedStock: boolean("unlimited_stock").notNull().default(false),
     isBulk: boolean("is_bulk").notNull().default(false),
     ignorePriceAlert: boolean("ignore_price_alert").notNull().default(false),
+    metadata: jsonb("metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     isActive: boolean("is_active").notNull().default(true),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -156,6 +178,10 @@ export const sales = pgTable(
     ),
     cashReceived: integer("cash_received"),
     changeGiven: integer("change_given"),
+    metadata: jsonb("metadata")
+      .$type<Record<string, unknown>>()
+      .notNull()
+      .default(sql`'{}'::jsonb`),
     status: text("status").notNull().default("completed"),
     soldAt: timestamp("sold_at", { withTimezone: true })
       .notNull()

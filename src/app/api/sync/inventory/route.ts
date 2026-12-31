@@ -44,6 +44,7 @@ function serializeProduct(row: {
   unlimitedStock: boolean;
   isBulk: boolean;
   ignorePriceAlert: boolean;
+  metadata?: Record<string, unknown>;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -64,6 +65,7 @@ function serializeProduct(row: {
     unlimitedStock: row.unlimitedStock,
     isBulk: row.isBulk,
     ignorePriceAlert: row.ignorePriceAlert,
+    metadata: row.metadata ?? {},
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -197,6 +199,7 @@ export async function POST(request: NextRequest) {
             minStock: data.unlimitedStock ? 0 : data.minStock,
             unlimitedStock: data.unlimitedStock,
             isBulk: data.isBulk,
+            metadata: data.metadata ?? {},
             isActive: true,
           })
           .returning();
@@ -250,6 +253,7 @@ export async function POST(request: NextRequest) {
             minStock: data.unlimitedStock ? 0 : data.minStock,
             unlimitedStock: data.unlimitedStock,
             isBulk: data.isBulk,
+            ...(data.metadata !== undefined ? { metadata: data.metadata } : {}),
             ...(typeof data.isActive === "boolean"
               ? { isActive: data.isActive }
               : {}),

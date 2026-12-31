@@ -1,6 +1,7 @@
+import type { PosLayout } from "@/config/verticals";
 import type { LocalProduct } from "@/lib/offline/db";
 
-export type PosLayout = "scanner-list";
+export type { PosLayout };
 
 export interface CartLine {
   productId: number;

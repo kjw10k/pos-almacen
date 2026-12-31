@@ -2,7 +2,13 @@ import { and, desc, eq, gte, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { creditCustomers, creditTransactions } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { createCreditCustomerSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
@@ -32,7 +38,9 @@ function getTodayChileStartUtc(): Date {
 
 export async function GET() {
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "fiados");
+    const { store } = tenant;
     const todayStart = getTodayChileStartUtc();
 
     const [rows, todayPaymentsRes] = await Promise.all([
@@ -96,6 +104,9 @@ export async function GET() {
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
+    }
     console.error("[GET /api/credit-customers] Error:", err);
     return NextResponse.json(
       { error: "No fue posible cargar los clientes de fiados." },
@@ -125,7 +136,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "fiados");
+    const { store } = tenant;
     const data = parsed.data;
 
     const created = await db.transaction(async (tx) => {
@@ -182,6 +195,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/credit-customers] Error:", err);
     return NextResponse.json(

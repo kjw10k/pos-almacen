@@ -1,3 +1,4 @@
+import { VERTICAL_PRESETS } from "@/config/verticals";
 import type { LocalProduct } from "@/lib/offline/db";
 
 export type FilterMode = "active" | "perishables" | "low_stock" | "all";
@@ -14,18 +15,8 @@ export interface QuickPriceChange {
   nextIsBulk: boolean;
 }
 
-export const DEFAULT_ALMACEN_DEPARTMENTS = [
-  "Abarrotes",
-  "Bebidas",
-  "Lácteos",
-  "Panadería",
-  "Frutas y Verduras",
-  "Fiambres y Quesos",
-  "Helados",
-  "Snacks y Confites",
-  "Aseo y Limpieza",
-  "Huevos",
-] as const;
+export const DEFAULT_ALMACEN_DEPARTMENTS =
+  VERTICAL_PRESETS.almacen.defaultDepartments;
 
 export const MOVEMENT_TYPE_LABELS: Record<
   string,

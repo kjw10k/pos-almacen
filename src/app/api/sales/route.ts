@@ -114,6 +114,7 @@ export async function GET(request: NextRequest) {
           creditCustomerId: sales.creditCustomerId,
           cashReceived: sales.cashReceived,
           changeGiven: sales.changeGiven,
+          metadata: sales.metadata,
           status: sales.status,
           soldAt: sales.soldAt,
           syncedAt: sales.syncedAt,

@@ -1,7 +1,13 @@
 import { sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -95,7 +101,9 @@ const WEEKDAY_LABELS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
 
 export async function GET(request: NextRequest) {
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "analyticsAdvanced");
+    const { store } = tenant;
     const todayChile = getTodayChileDateString();
 
     const fromParam = request.nextUrl.searchParams.get("from");
@@ -383,6 +391,9 @@ export async function GET(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[GET /api/analytics] Error:", err);
     return NextResponse.json(

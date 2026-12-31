@@ -1,35 +1,19 @@
 import { NextResponse } from "next/server";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  requireTenant,
+  serializeStoreForClient,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
 export async function GET() {
   try {
-    const store = await getActiveStore();
+    const { store } = await requireTenant();
     return NextResponse.json(
       {
         authenticated: true,
-        store: {
-          id: store.id,
-          name: store.name,
-          accessCodeHint: store.accessCodeHint,
-          rut: store.rut,
-          address: store.address,
-          logoUrl: store.logoUrl,
-          primaryColor: store.primaryColor || "#10b981",
-          ticketFooter: store.ticketFooter,
-          ticketWidthMm: store.ticketWidthMm === 58 ? 58 : 80,
-          taxRate: store.taxRate,
-          mpHasAccessToken: Boolean(
-            store.mpAccessToken && store.mpAccessToken.trim().length > 0
-          ),
-          mpTerminalId: store.mpTerminalId ?? null,
-          mpOperatingMode:
-            store.mpOperatingMode === "PDV" ||
-            store.mpOperatingMode === "STANDALONE"
-              ? store.mpOperatingMode
-              : null,
-        },
+        store: serializeStoreForClient(store),
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );

@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { standardizeProductNamesWithGemini } from "@/lib/gemini-names";
 import { sanitizeText, toSafeClientErrorMessage } from "@/lib/sanitize";
 
@@ -49,7 +55,8 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiCatalogTools");
     const result = await standardizeProductNamesWithGemini(parsed.data.items);
     return NextResponse.json(result, {
       status: 200,
@@ -61,6 +68,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/products/standardize-names] Error:", err);
     return NextResponse.json(

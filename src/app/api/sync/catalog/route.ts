@@ -2,13 +2,18 @@ import { and, asc, eq, gte, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { creditCustomers, products } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  requireTenant,
+  serializeStoreForClient,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request: NextRequest) {
   try {
-    const store = await getActiveStore(true);
+    const tenant = await requireTenant(true);
+    const { store, storeConfig } = tenant;
     const sinceParam = request.nextUrl.searchParams.get("since");
 
     let sinceDate: Date | null = null;
@@ -50,55 +55,39 @@ export async function GET(request: NextRequest) {
           unlimitedStock: products.unlimitedStock,
           isBulk: products.isBulk,
           ignorePriceAlert: products.ignorePriceAlert,
+          metadata: products.metadata,
           isActive: products.isActive,
           updatedAt: products.updatedAt,
         })
         .from(products)
         .where(whereClause)
         .orderBy(asc(products.name)),
-      db
-        .select({
-          id: creditCustomers.id,
-          storeId: creditCustomers.storeId,
-          name: creditCustomers.name,
-          phone: creditCustomers.phone,
-          notes: creditCustomers.notes,
-          creditLimit: creditCustomers.creditLimit,
-          currentBalance: creditCustomers.currentBalance,
-          isActive: creditCustomers.isActive,
-          createdAt: creditCustomers.createdAt,
-          updatedAt: creditCustomers.updatedAt,
-        })
-        .from(creditCustomers)
-        .where(eq(creditCustomers.storeId, store.id))
-        .orderBy(asc(creditCustomers.name)),
+      storeConfig.features.fiados
+        ? db
+            .select({
+              id: creditCustomers.id,
+              storeId: creditCustomers.storeId,
+              name: creditCustomers.name,
+              phone: creditCustomers.phone,
+              notes: creditCustomers.notes,
+              creditLimit: creditCustomers.creditLimit,
+              currentBalance: creditCustomers.currentBalance,
+              isActive: creditCustomers.isActive,
+              createdAt: creditCustomers.createdAt,
+              updatedAt: creditCustomers.updatedAt,
+            })
+            .from(creditCustomers)
+            .where(eq(creditCustomers.storeId, store.id))
+            .orderBy(asc(creditCustomers.name))
+        : Promise.resolve([]),
     ]);
 
     return NextResponse.json(
       {
-        store: {
-          id: store.id,
-          name: store.name,
-          accessCodeHint: store.accessCodeHint,
-          rut: store.rut,
-          address: store.address,
-          logoUrl: store.logoUrl,
-          primaryColor: store.primaryColor || "#10b981",
-          ticketFooter: store.ticketFooter,
-          ticketWidthMm: store.ticketWidthMm === 58 ? 58 : 80,
-          taxRate: store.taxRate,
-          mpHasAccessToken: Boolean(
-            store.mpAccessToken && store.mpAccessToken.trim().length > 0
-          ),
-          mpTerminalId: store.mpTerminalId ?? null,
-          mpOperatingMode:
-            store.mpOperatingMode === "PDV" ||
-            store.mpOperatingMode === "STANDALONE"
-              ? store.mpOperatingMode
-              : null,
-        },
+        store: serializeStoreForClient(store),
         products: rows.map((row) => ({
           ...row,
+          metadata: row.metadata ?? {},
           pricingMode:
             row.pricingMode === "fixed_suggested"
               ? ("fixed_suggested" as const)

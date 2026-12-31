@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { lightweightMetadataSchema } from "@/config/verticals";
 import { breakdownGrossCLP } from "./currency";
 import {
   formatChileanRut,
@@ -114,6 +115,7 @@ export const syncSalePayloadSchema = z
     taxAmount: z.number().int().min(0),
     totalAmount: z.number().int().positive("El total de la venta debe ser mayor a $0 CLP"),
     taxRate: z.literal(19),
+    metadata: lightweightMetadataSchema.optional(),
     items: z.array(syncSaleItemSchema).min(1, "La venta debe tener al menos 1 producto"),
   })
   .superRefine((data, ctx) => {
@@ -325,6 +327,7 @@ export const createProductSchema = z.object({
     .min(0, "Stock mínimo inválido"),
   unlimitedStock: z.boolean().default(false),
   isBulk: z.boolean().default(false),
+  metadata: lightweightMetadataSchema.optional(),
 });
 
 export type CreateProductInput = z.infer<typeof createProductSchema>;
@@ -354,6 +357,7 @@ export const updateProductSchema = z.object({
   unlimitedStock: z.boolean().default(false),
   isBulk: z.boolean().default(false),
   isActive: z.boolean().optional(),
+  metadata: lightweightMetadataSchema.optional(),
 });
 
 export type UpdateProductInput = z.infer<typeof updateProductSchema>;
@@ -518,6 +522,7 @@ export const importCatalogProductRowSchema = z.object({
   ignorePriceAlert: z.boolean().default(false),
   pricingMode: pricingModeSchema.default("margin"),
   targetMarginPercent: z.number().int().min(0).max(500).default(30),
+  metadata: lightweightMetadataSchema.optional(),
 });
 
 export const importCatalogProductsSchema = z.object({
@@ -582,6 +587,7 @@ export const syncInventoryMutationSchema = z.discriminatedUnion("mutationType", 
       unlimitedStock: z.boolean().optional().default(false),
       isBulk: z.boolean().optional().default(false),
       isActive: z.boolean().optional(),
+      metadata: lightweightMetadataSchema.optional(),
     }),
   }),
   z.object({

@@ -1,11 +1,18 @@
 import { and, eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { resolveStoreConfig } from "@/config/verticals";
 import { db } from "@/db";
-import { invoiceUploadSessions } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import { invoiceUploadSessions, stores } from "@/db/schema";
 import { isSupportedInvoiceMime } from "@/lib/gemini-invoice";
 import { sanitizeText } from "@/lib/sanitize";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -35,7 +42,9 @@ interface RouteContext {
  */
 export async function GET(request: NextRequest, context: RouteContext) {
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiInvoiceScanner");
+    const { store } = tenant;
 
     const { token } = await context.params;
     if (!tokenSchema.safeParse(token).success) {
@@ -114,6 +123,9 @@ export async function GET(request: NextRequest, context: RouteContext) {
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
+    }
     console.error("[GET /api/invoices/qr-session/[token]] Error:", err);
     return NextResponse.json(
       { error: "Error consultando el estado de la sesión QR." },
@@ -177,6 +189,7 @@ export async function POST(request: NextRequest, context: RouteContext) {
     const [session] = await db
       .select({
         token: invoiceUploadSessions.token,
+        storeId: invoiceUploadSessions.storeId,
         status: invoiceUploadSessions.status,
         expiresAt: invoiceUploadSessions.expiresAt,
       })
@@ -188,6 +201,31 @@ export async function POST(request: NextRequest, context: RouteContext) {
       return NextResponse.json(
         { error: "Este código QR ya no existe. Genera uno nuevo en el PC." },
         { status: 404 }
+      );
+    }
+
+    const [ownerStore] = await db
+      .select()
+      .from(stores)
+      .where(eq(stores.id, session.storeId))
+      .limit(1);
+
+    if (!ownerStore || !ownerStore.isActive) {
+      return NextResponse.json(
+        { error: "El local asociado a este QR no está activo." },
+        { status: 403, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const ownerConfig = resolveStoreConfig(ownerStore);
+    if (!ownerConfig.features.aiInvoiceScanner) {
+      return NextResponse.json(
+        {
+          error: "MODULE_DISABLED",
+          module: "aiInvoiceScanner",
+          message: "El módulo de Facturas IA está desactivado para este local.",
+        },
+        { status: 403, headers: { "Cache-Control": "no-store" } }
       );
     }
 

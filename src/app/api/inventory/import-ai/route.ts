@@ -1,7 +1,13 @@
 import { GoogleGenAI } from "@google/genai";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   enforceStrictFamilyGroup,
   normalizeLiquidBareSizeInName,
@@ -183,7 +189,8 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiCatalogTools");
 
     const apiKey = process.env.GEMINI_API_KEY?.trim();
     if (!apiKey) {
@@ -321,6 +328,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/inventory/import-ai] Error:", err);
     return NextResponse.json(

@@ -1,5 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   getMercadoPagoPointOrder,
   MercadoPagoApiError,
@@ -32,7 +38,9 @@ export async function GET(
     rawMode === "payment_intent" ? "payment_intent" : "order";
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "mercadoPagoPoint");
+    const { store } = tenant;
     const accessToken = resolveStoreMpAccessToken(store);
 
     if (!accessToken) {
@@ -57,6 +65,9 @@ export async function GET(
         { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     if (err instanceof MercadoPagoApiError) {
       return NextResponse.json(

@@ -163,7 +163,7 @@ export function useProductForm({
     setFormUnlimitedStock(Boolean(product.unlimitedStock));
     setFormIsBulk(Boolean(product.isBulk));
     setFormIsActive(product.isActive);
-    setFormMetadata({});
+    setFormMetadata(product.metadata ?? {});
     setFormError(null);
     setOffLoading(false);
     setOffSuggestedName(null);
@@ -276,6 +276,7 @@ export function useProductForm({
                     unlimitedStock: formUnlimitedStock,
                     isBulk: formIsBulk,
                     isActive: formIsActive,
+                    metadata: formMetadata,
                   }),
                 }
               );
@@ -317,6 +318,7 @@ export function useProductForm({
               unlimitedStock: formUnlimitedStock,
               isBulk: formIsBulk,
               isActive: formIsActive,
+              metadata: formMetadata,
             },
           });
           if (!formUnlimitedStock && editedStock !== editingProduct.stock) {
@@ -355,6 +357,7 @@ export function useProductForm({
                 minStock: formUnlimitedStock ? 0 : minStock,
                 unlimitedStock: formUnlimitedStock,
                 isBulk: formIsBulk,
+                metadata: formMetadata,
               });
               if (!res.ok || !res.data) {
                 setFormError(res.error ?? "Error al crear producto.");
@@ -386,6 +389,7 @@ export function useProductForm({
             minStock: formUnlimitedStock ? 0 : minStock,
             unlimitedStock: formUnlimitedStock,
             isBulk: formIsBulk,
+            metadata: formMetadata,
           });
           setProductModalOpen(false);
           setToast({
@@ -418,6 +422,7 @@ export function useProductForm({
       formUnlimitedStock,
       formIsBulk,
       formIsActive,
+      formMetadata,
       products,
       editingProduct,
       isEffectivelyOffline,

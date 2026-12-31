@@ -4,7 +4,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   createMercadoPagoPointOrder,
   isTerminalNotInPdvModeError,
@@ -59,7 +65,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "mercadoPagoPoint");
+    const { store } = tenant;
     const accessToken = resolveStoreMpAccessToken(store);
 
     if (!accessToken || !store.mpTerminalId) {
@@ -161,6 +169,9 @@ export async function POST(request: NextRequest) {
         { error: err.message, code: "unauthorized_session" },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     if (err instanceof MercadoPagoApiError) {
       console.error("[POST /api/mercadopago/orders] MP Error:", {

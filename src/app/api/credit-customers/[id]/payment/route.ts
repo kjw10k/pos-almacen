@@ -3,7 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { creditCustomers, creditTransactions } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { registerCreditPaymentSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
@@ -50,7 +56,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "fiados");
+    const { store } = tenant;
     const data = parsed.data;
     const resolvedCardType =
       data.paymentMethod === "card"
@@ -150,6 +158,9 @@ export async function POST(request: NextRequest, context: RouteContext) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     if (err instanceof Error) {
       if (err.message === "NOT_FOUND") {

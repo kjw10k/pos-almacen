@@ -9,7 +9,13 @@ import {
   supplierInvoices,
   supplierProductAliases,
 } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { calculateGrossFromNetCLP } from "@/lib/currency";
 import type { ConfirmInvoiceResult } from "@/lib/invoice-types";
 import {
@@ -65,7 +71,9 @@ export async function POST(request: NextRequest) {
   const payload = parsed.data;
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiInvoiceScanner");
+    const { store } = tenant;
     const normalizedRut = normalizeSupplierRut(payload.supplierRut);
 
     // Calcular totales reales CLP enteros desde las líneas validadas por el humano
@@ -431,6 +439,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     if (getPgErrorCode(err) === "23505") {
       return NextResponse.json(

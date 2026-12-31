@@ -1,4 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -54,6 +61,25 @@ interface RouteContext {
  * de un producto a partir de su código de barras (EAN-13 / EAN-8 / UPC).
  */
 export async function GET(_request: NextRequest, context: RouteContext) {
+  try {
+    const tenant = await requireTenant();
+    requireFeature(tenant, "barcodeCamera");
+  } catch (err) {
+    if (err instanceof StoreAuthError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
+    }
+    return NextResponse.json(
+      { error: "Error verificando sesión." },
+      { status: 500 }
+    );
+  }
+
   const { barcode } = await context.params;
   const cleanBarcode = barcode.replace(/[^\dA-Za-z-]/g, "").trim();
 

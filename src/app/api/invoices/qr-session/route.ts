@@ -4,7 +4,13 @@ import { NextRequest, NextResponse } from "next/server";
 import QRCode from "qrcode";
 import { db } from "@/db";
 import { invoiceUploadSessions } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 
 export const dynamic = "force-dynamic";
 
@@ -77,7 +83,9 @@ function buildMobileCaptureBaseUrl(request: NextRequest): {
 
 export async function POST(request: NextRequest) {
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiInvoiceScanner");
+    const { store } = tenant;
 
     // Limpiar sesiones antiguas expiradas para mantener ligera la tabla en Neon
     await db
@@ -131,6 +139,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/invoices/qr-session] Error:", err);
     return NextResponse.json(

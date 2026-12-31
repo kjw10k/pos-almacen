@@ -1,6 +1,13 @@
 import { and, eq, ne } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  businessTypeSchema,
+  featureOverridesInputSchema,
+  moduleConfigsSchema,
+  resolveStoreConfig,
+  uiOverridesSchema,
+} from "@/config/verticals";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
 import {
@@ -45,6 +52,10 @@ const updateStoreSchema = z.object({
     .min(0)
     .max(100000)
     .optional(),
+  businessType: businessTypeSchema.optional(),
+  featureOverrides: featureOverridesInputSchema.optional(),
+  uiOverrides: uiOverridesSchema.optional(),
+  moduleConfigs: moduleConfigsSchema.optional(),
 });
 
 interface RouteContext {
@@ -123,6 +134,18 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         ...(data.monthlyInvoiceLimit !== undefined
           ? { monthlyInvoiceLimit: data.monthlyInvoiceLimit }
           : {}),
+        ...(data.businessType !== undefined
+          ? { businessType: data.businessType }
+          : {}),
+        ...(data.featureOverrides !== undefined
+          ? { featureOverrides: data.featureOverrides }
+          : {}),
+        ...(data.uiOverrides !== undefined
+          ? { uiOverrides: data.uiOverrides }
+          : {}),
+        ...(data.moduleConfigs !== undefined
+          ? { moduleConfigs: data.moduleConfigs }
+          : {}),
       })
       .where(eq(stores.id, id))
       .returning();
@@ -143,6 +166,11 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
           isActive: updated.isActive,
           primaryColor: updated.primaryColor,
           monthlyInvoiceLimit: updated.monthlyInvoiceLimit,
+          businessType: updated.businessType,
+          featureOverrides: updated.featureOverrides ?? {},
+          uiOverrides: updated.uiOverrides ?? {},
+          moduleConfigs: updated.moduleConfigs ?? {},
+          storeConfig: resolveStoreConfig(updated),
         },
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }

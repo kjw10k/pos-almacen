@@ -2,7 +2,13 @@ import { and, count, eq, gte, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { invoiceAiScans, products, supplierInvoices } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   extractInvoiceWithGemini,
   InvoiceExtractionTimeoutError,
@@ -139,7 +145,9 @@ export async function POST(request: NextRequest) {
     }
 
     // 0° Verificar sesión activa y cuota mensual de facturas IA ANTES de llamar a Gemini
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiInvoiceScanner");
+    const { store } = tenant;
     const monthStart = getChileMonthStartUtc();
     const [[confirmedRow], [scansRow]] = await Promise.all([
       db
@@ -421,6 +429,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/invoices/extract] Error:", err);
     if (err instanceof InvoiceExtractionTimeoutError) {

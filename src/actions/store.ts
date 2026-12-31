@@ -6,6 +6,7 @@ import { db } from "@/db";
 import { stores } from "@/db/schema";
 import { getActiveStore, invalidateActiveStoreCache } from "@/db/store";
 import type { LocalStoreInfo } from "@/lib/offline/db";
+import { serializeStoreForClient } from "@/lib/tenant";
 import {
   updateStoreSettingsSchema,
   type UpdateStoreSettingsInput,
@@ -17,45 +18,10 @@ export interface StoreActionResult {
   error?: string;
 }
 
-function serializeStore(row: {
-  id: string;
-  name: string;
-  accessCodeHint: string;
-  rut: string | null;
-  address: string | null;
-  logoUrl: string | null;
-  primaryColor: string;
-  ticketFooter: string | null;
-  ticketWidthMm: number;
-  taxRate: number;
-  mpAccessToken: string | null;
-  mpTerminalId: string | null;
-  mpOperatingMode: string | null;
-}): LocalStoreInfo {
-  return {
-    id: row.id,
-    name: row.name,
-    accessCodeHint: row.accessCodeHint,
-    rut: row.rut,
-    address: row.address,
-    logoUrl: row.logoUrl,
-    primaryColor: row.primaryColor || "#10b981",
-    ticketFooter: row.ticketFooter,
-    ticketWidthMm: row.ticketWidthMm === 58 ? 58 : 80,
-    taxRate: row.taxRate,
-    mpHasAccessToken: Boolean(row.mpAccessToken && row.mpAccessToken.trim().length > 0),
-    mpTerminalId: row.mpTerminalId ?? null,
-    mpOperatingMode:
-      row.mpOperatingMode === "PDV" || row.mpOperatingMode === "STANDALONE"
-        ? row.mpOperatingMode
-        : null,
-  };
-}
-
 export async function getStoreSettingsAction(): Promise<StoreActionResult> {
   try {
     const store = await getActiveStore(true);
-    return { ok: true, data: serializeStore(store) };
+    return { ok: true, data: serializeStoreForClient(store) };
   } catch (err) {
     console.error("[getStoreSettingsAction] Error:", err);
     return {
@@ -106,7 +72,7 @@ export async function updateStoreSettingsAction(
     revalidatePath("/caja");
     revalidatePath("/");
 
-    return { ok: true, data: serializeStore(updated) };
+    return { ok: true, data: serializeStoreForClient(updated) };
   } catch (err) {
     console.error("[updateStoreSettingsAction] Error:", err);
     return {

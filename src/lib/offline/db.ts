@@ -1,4 +1,10 @@
 import Dexie, { type EntityTable } from "dexie";
+import type {
+  ResolvedStoreConfig,
+  StoreFeatureOverrides,
+  StoreModuleConfigs,
+  StoreUiOverrides,
+} from "@/config/verticals";
 import {
   breakdownGrossCLP,
   normalizePaymentFields,
@@ -25,6 +31,7 @@ export interface LocalProduct {
   unlimitedStock?: boolean;
   isBulk?: boolean;
   ignorePriceAlert?: boolean;
+  metadata?: Record<string, unknown>;
   isActive: boolean;
   updatedAt: string;
 }
@@ -47,6 +54,7 @@ export interface CreateProductMutationPayload {
   minStock: number;
   unlimitedStock?: boolean;
   isBulk?: boolean;
+  metadata?: Record<string, unknown>;
 }
 
 export interface UpdateProductMutationPayload {
@@ -62,6 +70,7 @@ export interface UpdateProductMutationPayload {
   unlimitedStock?: boolean;
   isBulk?: boolean;
   isActive?: boolean;
+  metadata?: Record<string, unknown>;
 }
 
 export interface StockEntryMutationPayload {
@@ -177,6 +186,7 @@ export interface LocalSaleOutbox {
   taxRate: 19;
   /** true si la venta fue boleteada/emitida en el terminal Mercado Pago Point Smart */
   mpReceiptIssued?: boolean;
+  metadata?: Record<string, unknown>;
   items: LocalSaleItem[];
 }
 
@@ -202,6 +212,11 @@ export interface LocalStoreInfo {
   mpTerminalId?: string | null;
   /** Modo operativo actual de la terminal Point ('PDV' | 'STANDALONE' | null) */
   mpOperatingMode?: "PDV" | "STANDALONE" | null;
+  businessType?: string;
+  featureOverrides?: StoreFeatureOverrides;
+  uiOverrides?: StoreUiOverrides;
+  moduleConfigs?: StoreModuleConfigs;
+  storeConfig?: ResolvedStoreConfig;
 }
 
 export interface StoreBrandingCache {
@@ -729,6 +744,7 @@ export async function checkoutSaleOffline(
         totalAmount: tax.totalAmount,
         taxRate: 19,
         ...(params.mpReceiptIssued ? { mpReceiptIssued: true } : {}),
+        metadata: {},
         items: resolvedItems,
       };
 
@@ -831,6 +847,7 @@ export async function createProductOffline(
         minStock: input.unlimitedStock ? 0 : Math.max(0, Math.round(input.minStock)),
         unlimitedStock: Boolean(input.unlimitedStock),
         isBulk: Boolean(input.isBulk),
+        metadata: input.metadata ?? {},
       };
 
       const localProduct: LocalProduct = {
@@ -850,6 +867,7 @@ export async function createProductOffline(
         minStock: normalizedPayload.minStock,
         unlimitedStock: normalizedPayload.unlimitedStock,
         isBulk: normalizedPayload.isBulk,
+        metadata: normalizedPayload.metadata ?? {},
         isActive: true,
         updatedAt: nowIso,
       };
@@ -941,6 +959,9 @@ export async function updateProductOffline(params: {
           typeof params.payload.isActive === "boolean"
             ? params.payload.isActive
             : existing.isActive,
+        ...(params.payload.metadata !== undefined
+          ? { metadata: params.payload.metadata }
+          : {}),
       };
 
       const updatedProduct: LocalProduct = {
@@ -956,6 +977,10 @@ export async function updateProductOffline(params: {
         minStock: normalizedPayload.minStock,
         unlimitedStock: normalizedPayload.unlimitedStock,
         isBulk: normalizedPayload.isBulk,
+        metadata:
+          params.payload.metadata !== undefined
+            ? params.payload.metadata
+            : (existing.metadata ?? {}),
         isActive: normalizedPayload.isActive ?? existing.isActive,
         isPendingSync: true,
         updatedAt: nowIso,
@@ -1146,6 +1171,7 @@ export interface CloudSaleCacheInput {
   status: string;
   soldAt: string;
   syncedAt: string;
+  metadata?: Record<string, unknown>;
   items: Array<{
     productId: number;
     productNameSnapshot: string;
@@ -1212,6 +1238,7 @@ export async function cacheCloudSalesInDexie(
         cashReceived: sale.cashReceived,
         changeGiven: sale.changeGiven,
         mpReceiptIssued: existing?.mpReceiptIssued ?? false,
+        metadata: sale.metadata ?? existing?.metadata ?? {},
         items: sale.items.map((item) => ({
           productId: item.productId,
           productNameSnapshot: item.productNameSnapshot,

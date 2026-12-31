@@ -1,6 +1,13 @@
 import { asc, eq, sql } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import {
+  businessTypeSchema,
+  featureOverridesInputSchema,
+  moduleConfigsSchema,
+  resolveStoreConfig,
+  uiOverridesSchema,
+} from "@/config/verticals";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
 import {
@@ -46,6 +53,10 @@ const createStoreSchema = z.object({
     .max(100000, "El límite no puede superar 100.000")
     .optional()
     .default(200),
+  businessType: businessTypeSchema.optional().default("almacen"),
+  featureOverrides: featureOverridesInputSchema.optional().default({}),
+  uiOverrides: uiOverridesSchema.optional().default({}),
+  moduleConfigs: moduleConfigsSchema.optional().default({}),
 });
 
 function getChileMonthStartUtc(): Date {
@@ -162,6 +173,11 @@ export async function GET(request: NextRequest) {
             primaryColor: s.primaryColor || "#10b981",
             isActive: s.isActive,
             monthlyInvoiceLimit: s.monthlyInvoiceLimit,
+            businessType: s.businessType,
+            featureOverrides: s.featureOverrides ?? {},
+            uiOverrides: s.uiOverrides ?? {},
+            moduleConfigs: s.moduleConfigs ?? {},
+            storeConfig: resolveStoreConfig(s),
             createdAt: s.createdAt.toISOString(),
             activeProducts: st.activeProducts,
             monthlyInvoices: st.monthlyInvoices,
@@ -236,6 +252,10 @@ export async function POST(request: NextRequest) {
         rut: data.rut,
         primaryColor: data.primaryColor,
         monthlyInvoiceLimit: data.monthlyInvoiceLimit,
+        businessType: data.businessType,
+        featureOverrides: data.featureOverrides,
+        uiOverrides: data.uiOverrides,
+        moduleConfigs: data.moduleConfigs,
         ticketFooter: "¡Gracias por su compra!",
         ticketWidthMm: 80,
         taxRate: 19,
@@ -252,6 +272,12 @@ export async function POST(request: NextRequest) {
           rut: created.rut,
           primaryColor: created.primaryColor,
           isActive: created.isActive,
+          monthlyInvoiceLimit: created.monthlyInvoiceLimit,
+          businessType: created.businessType,
+          featureOverrides: created.featureOverrides ?? {},
+          uiOverrides: created.uiOverrides ?? {},
+          moduleConfigs: created.moduleConfigs ?? {},
+          storeConfig: resolveStoreConfig(created),
           createdAt: created.createdAt.toISOString(),
         },
       },

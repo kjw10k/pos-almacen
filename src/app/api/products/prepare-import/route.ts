@@ -3,7 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { products } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   classifyEleventaProduct,
   isEleventaJunkRow,
@@ -104,7 +110,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiCatalogTools");
+    const { store } = tenant;
     const rawItems = parsed.data.items;
 
     // Filtrar en servidor cualquier fila basura que llegara directa al endpoint
@@ -267,6 +275,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[POST /api/products/prepare-import] Error:", err);
     return NextResponse.json(

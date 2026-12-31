@@ -4,7 +4,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import {
   encryptMpAccessToken,
   listMercadoPagoTerminals,
@@ -60,7 +66,9 @@ export async function POST(request: NextRequest) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "mercadoPagoPoint");
+    const { store } = tenant;
     // Si accessToken llega vacío, null o enmascarado (***), usar siempre el token guardado en Neon
     const providedToken = normalizeMpAccessTokenInput(parsed.data.accessToken);
     const resolvedToken = providedToken || resolveStoreMpAccessToken(store);
@@ -145,7 +153,9 @@ export async function PATCH(request: NextRequest) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "mercadoPagoPoint");
+    const { store } = tenant;
     const { terminalId, operatingMode, accessToken: rawProvidedToken } =
       parsed.data;
 
@@ -234,7 +244,9 @@ export async function PATCH(request: NextRequest) {
  */
 export async function DELETE() {
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "mercadoPagoPoint");
+    const { store } = tenant;
     const resolvedToken = resolveStoreMpAccessToken(store);
 
     if (resolvedToken && store.mpTerminalId) {
@@ -276,6 +288,9 @@ export async function DELETE() {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[DELETE /api/mercadopago/terminals] Error:", err);
     return NextResponse.json(

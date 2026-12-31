@@ -9,8 +9,15 @@ import {
   sales,
   stockMovements,
 } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import { getActiveStore } from "@/db/store";
 import type { SaleConflictItem } from "@/lib/offline/db";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { syncSalePayloadSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
@@ -71,7 +78,12 @@ export async function POST(request: NextRequest) {
   const payload = parsed.data;
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    const { store } = tenant;
+
+    if (payload.paymentMethod === "credit") {
+      requireFeature(tenant, "fiados");
+    }
 
     const result = await db.transaction(async (tx) => {
       // 1. Verificación de idempotencia por (store_id, client_sale_id)
@@ -433,6 +445,7 @@ export async function POST(request: NextRequest) {
           creditCustomerId: resolvedCreditCustomerId,
           cashReceived: payload.cashReceived,
           changeGiven: payload.changeGiven,
+          metadata: payload.metadata ?? {},
           status: "completed",
           soldAt: new Date(payload.soldAt),
           syncedAt: new Date(),
@@ -526,6 +539,9 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     if (err instanceof InsufficientStockConflictError) {
       return NextResponse.json(

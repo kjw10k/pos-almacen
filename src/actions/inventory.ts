@@ -13,6 +13,11 @@ import { getActiveStore } from "@/db/store";
 import { roundToTenCLP } from "@/lib/currency";
 import type { LocalProduct } from "@/lib/offline/db";
 import {
+  FeatureDisabledError,
+  requireFeature,
+  requireTenant,
+} from "@/lib/tenant";
+import {
   bulkRenameProductsSchema,
   bulkUpdatePricesSchema,
   bulkUpdateQuickPricesSchema,
@@ -77,6 +82,7 @@ function serializeProduct(row: {
   unlimitedStock: boolean;
   isBulk: boolean;
   ignorePriceAlert: boolean;
+  metadata?: Record<string, unknown>;
   isActive: boolean;
   updatedAt: Date;
 }): LocalProduct {
@@ -97,6 +103,7 @@ function serializeProduct(row: {
     unlimitedStock: row.unlimitedStock,
     isBulk: row.isBulk,
     ignorePriceAlert: row.ignorePriceAlert,
+    metadata: row.metadata ?? {},
     isActive: row.isActive,
     updatedAt: row.updatedAt.toISOString(),
   };
@@ -138,6 +145,7 @@ export async function createProductAction(
           minStock: data.unlimitedStock ? 0 : data.minStock,
           unlimitedStock: data.unlimitedStock,
           isBulk: data.isBulk,
+          metadata: data.metadata ?? {},
           isActive: true,
         })
         .returning();
@@ -233,6 +241,7 @@ export async function updateProductAction(
         minStock: data.unlimitedStock ? 0 : data.minStock,
         unlimitedStock: data.unlimitedStock,
         isBulk: data.isBulk,
+        ...(data.metadata !== undefined ? { metadata: data.metadata } : {}),
         ...(typeof data.isActive === "boolean"
           ? { isActive: data.isActive }
           : {}),
@@ -564,7 +573,9 @@ export async function importCatalogProductsAction(
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiCatalogTools");
+    const { store } = tenant;
     const { duplicatePolicy, rows } = parsed.data;
     const SQL_CHUNK_SIZE = 250;
 
@@ -685,6 +696,7 @@ export async function importCatalogProductsAction(
               unlimitedStock: row.unlimitedStock,
               isBulk: row.isBulk,
               ignorePriceAlert: row.ignorePriceAlert,
+              metadata: row.metadata ?? {},
               isActive: true,
             }))
           )
@@ -762,6 +774,7 @@ export async function importCatalogProductsAction(
               unlimitedStock: row.unlimitedStock,
               isBulk: row.isBulk,
               ignorePriceAlert: row.ignorePriceAlert,
+              metadata: row.metadata ?? {},
               isActive: true,
             }))
           )
@@ -897,6 +910,9 @@ export async function importCatalogProductsAction(
     revalidatePath("/caja");
     return { ok: true, data: result };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[importCatalogProductsAction] Error:", err);
     return {
       ok: false,
@@ -924,7 +940,9 @@ export async function bulkRenameProductsAction(
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "aiCatalogTools");
+    const { store } = tenant;
     const ordered = [...parsed.data.updates].sort((a, b) => a.id - b.id);
 
     const updatedCount = await db.transaction(async (tx) => {
@@ -953,6 +971,9 @@ export async function bulkRenameProductsAction(
     revalidatePath("/caja");
     return { ok: true, data: { updatedCount } };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[bulkRenameProductsAction] Error:", err);
     return {
       ok: false,
@@ -1146,7 +1167,9 @@ export async function bulkUpdateQuickPricesAction(
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "perishablesQuickList");
+    const { store } = tenant;
     const ordered = [...parsed.data.updates].sort((a, b) => a.id - b.id);
 
     const updatedCount = await db.transaction(async (tx) => {
@@ -1175,6 +1198,9 @@ export async function bulkUpdateQuickPricesAction(
     revalidatePath("/caja");
     return { ok: true, data: { updatedCount } };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[bulkUpdateQuickPricesAction] Error:", err);
     return {
       ok: false,
@@ -1202,7 +1228,9 @@ export async function setFamilyPriceAlertIgnoredAction(
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "familyPriceAlerts");
+    const { store } = tenant;
     const uniqueIds = Array.from(new Set(parsed.data.productIds)).sort(
       (a, b) => a - b
     );
@@ -1221,6 +1249,9 @@ export async function setFamilyPriceAlertIgnoredAction(
     revalidatePath("/inventario");
     return { ok: true, data: { updatedCount: updated.length } };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[setFamilyPriceAlertIgnoredAction] Error:", err);
     return {
       ok: false,
@@ -1245,7 +1276,9 @@ export async function toggleProductBulkModeAction(
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "bulkWeight");
+    const { store } = tenant;
     const { id, isBulk } = parsed.data;
 
     const [updated] = await db
@@ -1266,6 +1299,9 @@ export async function toggleProductBulkModeAction(
     revalidatePath("/caja");
     return { ok: true, data: serializeProduct(updated) };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[toggleProductBulkModeAction] Error:", err);
     return {
       ok: false,

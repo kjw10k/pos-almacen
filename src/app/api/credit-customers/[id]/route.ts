@@ -3,7 +3,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { creditCustomers, creditTransactions, saleItems } from "@/db/schema";
-import { getActiveStore, StoreAuthError } from "@/db/store";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { updateCreditCustomerSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
@@ -22,7 +28,9 @@ export async function GET(_request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "fiados");
+    const { store } = tenant;
 
     const [customer] = await db
       .select()
@@ -132,6 +140,9 @@ export async function GET(_request: NextRequest, context: RouteContext) {
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
     }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
+    }
     console.error("[GET /api/credit-customers/[id]] Error:", err);
     return NextResponse.json(
       { error: "No fue posible cargar el historial del cliente." },
@@ -172,7 +183,9 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
   }
 
   try {
-    const store = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "fiados");
+    const { store } = tenant;
     const data = parsed.data;
 
     const [updated] = await db
@@ -222,6 +235,9 @@ export async function PATCH(request: NextRequest, context: RouteContext) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
     console.error("[PATCH /api/credit-customers/[id]] Error:", err);
     return NextResponse.json(
