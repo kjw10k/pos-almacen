@@ -267,10 +267,10 @@ export default function CajaPage() {
   );
   const isMpInPdvMode =
     hasLinkedMpTerminal && resolvedStore.mpOperatingMode !== "STANDALONE";
-  // Efectivo, Tarjeta y Pago Mixto envían orden estándar a Point Smart (la terminal permite elegir Efectivo o Tarjeta y emite boleta SII)
+  // Si hay terminal Point vinculada, Efectivo, Tarjeta y Pago Mixto SIEMPRE pasan por Point
+  // (nunca cerrar la venta automáticamente sin confirmación real 'processed' aunque esté en STANDALONE u offline)
   const canUseMercadoPagoPoint =
-    isMpInPdvMode &&
-    syncState.isOnline &&
+    hasLinkedMpTerminal &&
     (paymentMethod === "cash" ||
       paymentMethod === "card" ||
       paymentMethod === "mixed");
@@ -482,6 +482,20 @@ export default function CajaPage() {
     },
     []
   );
+
+  const startMercadoPagoPointCharge = useCallback(() => {
+    if (!canConfirmSale || !hasLinkedMpTerminal) return;
+    const browserOffline =
+      typeof navigator !== "undefined" && !navigator.onLine;
+    if (!syncState.isOnline || browserOffline) {
+      flashFeedback(
+        "error",
+        "❌ No se pudo conectar con la máquina Point (revisa Wi-Fi/4G o Modo PDV de la terminal)"
+      );
+      return;
+    }
+    setMpPointModalOpen(true);
+  }, [canConfirmSale, hasLinkedMpTerminal, syncState.isOnline, flashFeedback]);
 
   useEffect(() => {
     return () => {
@@ -1218,7 +1232,7 @@ export default function CajaPage() {
           mixedCashInputRef.current?.focus();
           mixedCashInputRef.current?.select();
         } else if (canUseMercadoPagoPoint && canConfirmSale) {
-          setMpPointModalOpen(true);
+          startMercadoPagoPointCharge();
         } else {
           void handleConfirmSale();
         }
@@ -1277,6 +1291,7 @@ export default function CajaPage() {
     canUseMercadoPagoPoint,
     canConfirmSale,
     isSubmitting,
+    startMercadoPagoPointCharge,
     handleConfirmSale,
     handleCloseCompletedSaleModal,
     updateCartQuantity,
@@ -2061,7 +2076,7 @@ export default function CajaPage() {
                       if (e.key === "Enter" && canConfirmSale) {
                         e.preventDefault();
                         if (canUseMercadoPagoPoint) {
-                          setMpPointModalOpen(true);
+                          startMercadoPagoPointCharge();
                         } else {
                           void handleConfirmSale();
                         }
@@ -2168,7 +2183,7 @@ export default function CajaPage() {
                       if (e.key === "Enter" && canConfirmSale) {
                         e.preventDefault();
                         if (canUseMercadoPagoPoint) {
-                          setMpPointModalOpen(true);
+                          startMercadoPagoPointCharge();
                         } else {
                           void handleConfirmSale();
                         }
@@ -2232,7 +2247,7 @@ export default function CajaPage() {
               <button
                 type="button"
                 disabled={!canConfirmSale}
-                onClick={() => setMpPointModalOpen(true)}
+                onClick={startMercadoPagoPointCharge}
                 className={`flex h-[4.5rem] w-full cursor-pointer items-center justify-center gap-2.5 rounded-2xl px-4 text-lg font-black text-white shadow-md disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-700 disabled:shadow-none sm:text-xl ${
                   paymentMethod === "cash"
                     ? "bg-cta hover:bg-emerald-800 active:bg-emerald-900"

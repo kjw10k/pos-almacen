@@ -53,6 +53,9 @@ const INITIAL_CREATE_TIMEOUT_MS = 15_000;
 const POLL_INTERVAL_MS = 2000;
 const MIXED_STEP_DELAY_MS = 900;
 
+const POINT_CONNECTION_ERROR_TEXT =
+  "❌ No se pudo conectar con la máquina Point (revisa Wi-Fi/4G o Modo PDV de la terminal)";
+
 function getStatusHeadline(
   phase: ModalPhase,
   mpStatus: string,
@@ -84,26 +87,26 @@ function getStatusHeadline(
     return `${stepPrefix}Cobro cancelado en la máquina Point`;
   }
   if (phase === "failed") {
-    return `${stepPrefix}Operación rechazada en la máquina Point`;
+    return `${stepPrefix}Pago rechazado en la máquina Point`;
   }
   if (phase === "expired") {
-    return `${stepPrefix}Tiempo agotado en la máquina Point`;
+    return `${stepPrefix}Tiempo agotado — la venta NO fue cobrada`;
   }
   if (phase === "error") {
-    return `${stepPrefix}No fue posible enviar el cobro a Point`;
+    return "Error de conexión con la máquina Point";
   }
 
   if (mpStatus === "at_terminal") {
     return activeStepIsCash
       ? `${stepPrefix}Toca «Efectivo» en Point para emitir Boleta SII`
-      : `${stepPrefix}Acerca o inserta la tarjeta en Point`;
+      : `${stepPrefix}Esperando que pasen la tarjeta en la máquina...`;
   }
   if (mpStatus === "action_required") {
-    return `${stepPrefix}Confirma la operación en la pantalla de Point`;
+    return `${stepPrefix}Esperando confirmación en la pantalla de la máquina...`;
   }
   return activeStepIsCash
     ? `${stepPrefix}Esperando selección de Efectivo en Point...`
-    : `${stepPrefix}Esperando pago con tarjeta en Point...`;
+    : `${stepPrefix}Esperando que pasen la tarjeta en la máquina...`;
 }
 
 export function MercadoPagoPointModal({
@@ -224,48 +227,49 @@ export function MercadoPagoPointModal({
 
         if (controller.signal.aborted && !didTimeout) return;
 
-        if (!res.ok || !data?.orderId) {
-          setPhase("error");
-          setErrorInfo({
-            message:
-              data?.error ??
-              `Mercado Pago respondió con error HTTP ${res.status} al crear la orden.`,
-            httpStatus: data?.httpStatus ?? res.status,
-            code: data?.code ?? `http_${res.status}`,
-            rawDetail: data?.rawDetail ?? null,
-          });
-          return;
-        }
-
-        setOrderId(data.orderId);
-        setApiMode(
-          data.apiMode === "payment_intent" ? "payment_intent" : "order"
-        );
-        setMpStatus(data.status ?? "created");
-        setPhase("waiting");
-      } catch (err) {
-        if (controller.signal.aborted && !didTimeout) {
-          return;
-        }
+      if (!res.ok || !data?.orderId) {
         setPhase("error");
-        setErrorInfo(
-          didTimeout
-            ? {
-                message:
-                  "Tiempo de espera agotado (15 s) al enviar el cobro a Mercado Pago Point. Verifica que la máquina tenga señal Wi-Fi/4G e intenta nuevamente.",
-                httpStatus: 504,
-                code: "client_timeout_15s",
-                rawDetail: null,
-              }
-            : {
-                message:
-                  "No fue posible contactar al servidor para enviar el cobro a Mercado Pago Point.",
-                httpStatus: null,
-                code: "network_error",
-                rawDetail: err instanceof Error ? err.message : null,
-              }
-        );
-      } finally {
+        setErrorInfo({
+          message: POINT_CONNECTION_ERROR_TEXT,
+          httpStatus: data?.httpStatus ?? res.status,
+          code: data?.code ?? `http_${res.status}`,
+          rawDetail:
+            data?.rawDetail ??
+            data?.error ??
+            `Mercado Pago respondió HTTP ${res.status} al crear la orden.`,
+        });
+        return;
+      }
+
+      // Nunca cerrar la venta al crear la orden: siempre pasar a 'waiting' y confirmar vía polling real
+      setOrderId(data.orderId);
+      setApiMode(
+        data.apiMode === "payment_intent" ? "payment_intent" : "order"
+      );
+      setMpStatus(data.status ?? "created");
+      setPhase("waiting");
+    } catch (err) {
+      if (controller.signal.aborted && !didTimeout) {
+        return;
+      }
+      setPhase("error");
+      setErrorInfo(
+        didTimeout
+          ? {
+              message: POINT_CONNECTION_ERROR_TEXT,
+              httpStatus: 504,
+              code: "client_timeout_15s",
+              rawDetail:
+                "Tiempo de espera agotado (15 s) sin respuesta de la terminal.",
+            }
+          : {
+              message: POINT_CONNECTION_ERROR_TEXT,
+              httpStatus: null,
+              code: "network_error",
+              rawDetail: err instanceof Error ? err.message : null,
+            }
+      );
+    } finally {
         clearTimeout(timeoutId);
         if (createAbortRef.current === controller) {
           createAbortRef.current = null;
@@ -308,6 +312,7 @@ export function MercadoPagoPointModal({
     }, 1000);
 
     let cancelled = false;
+    let consecutivePollErrors = 0;
     const pollOrder = async () => {
       if (cancelled || processedFiredRef.current) return;
       try {
@@ -320,6 +325,8 @@ export function MercadoPagoPointModal({
         const data = (await res.json().catch(() => null)) as
           | {
               status?: string;
+              paymentStatus?: string | null;
+              isPaymentApproved?: boolean;
               statusDetail?: string | null;
               resolvedCardType?: CardType | null;
               error?: string;
@@ -330,25 +337,42 @@ export function MercadoPagoPointModal({
           | null;
 
         if (!res.ok) {
-          if (res.status === 401 || res.status === 403 || res.status === 404) {
+          consecutivePollErrors += 1;
+          if (
+            res.status === 401 ||
+            res.status === 403 ||
+            res.status === 404 ||
+            consecutivePollErrors >= 4
+          ) {
             stopAllAsync();
             setPhase("error");
             setErrorInfo({
-              message:
-                data?.error ??
-                `Error consultando el estado en Mercado Pago (HTTP ${res.status}).`,
+              message: POINT_CONNECTION_ERROR_TEXT,
               httpStatus: data?.httpStatus ?? res.status,
               code: data?.code ?? `http_${res.status}`,
-              rawDetail: data?.rawDetail ?? null,
+              rawDetail: data?.rawDetail ?? data?.error ?? null,
             });
           }
           return;
         }
 
-        const st = (data?.status ?? "").toLowerCase();
+        consecutivePollErrors = 0;
+        const st = (data?.status ?? "").toLowerCase().trim();
+        const paymentSt =
+          typeof data?.paymentStatus === "string"
+            ? data.paymentStatus.toLowerCase().trim()
+            : null;
         setMpStatus(st);
 
-        if (st === "processed") {
+        // Validación estricta: SOLO cerrar la venta cuando Mercado Pago confirme
+        // explícitamente status === 'processed' Y transactions.payments[0].status === 'processed'
+        // (nunca en created, at_terminal, action_required, canceled o failed).
+        const isStrictlyApproved =
+          st === "processed" &&
+          data?.isPaymentApproved === true &&
+          (apiMode !== "order" || paymentSt === "processed");
+
+        if (isStrictlyApproved) {
           if (processedFiredRef.current) return;
           processedFiredRef.current = true;
           stopAllAsync();
@@ -370,26 +394,48 @@ export function MercadoPagoPointModal({
             ? resolvedCardTypeRef.current
             : (data?.resolvedCardType ?? null);
           onPaymentProcessedRef.current(finalCardType);
-        } else if (st === "canceled") {
+        } else if (st === "canceled" || st === "cancelled") {
           stopAllAsync();
           setPhase("canceled");
-        } else if (st === "failed") {
+          setErrorInfo({
+            message:
+              "El cobro fue cancelado en la máquina Point. La venta NO se ha cerrado.",
+            code: data?.statusDetail ?? "canceled",
+            rawDetail: null,
+          });
+        } else if (st === "failed" || st === "rejected") {
           stopAllAsync();
           setPhase("failed");
           setErrorInfo({
             message:
               mixedStepRef.current === "cash" && isMixedTwoStep
                 ? "La emisión en efectivo fue rechazada o falló en la terminal."
-                : "La tarjeta fue rechazada o la operación falló en la terminal.",
+                : "La tarjeta fue rechazada o el pago falló en la terminal. La venta NO se ha cerrado.",
             code: data?.statusDetail ?? "failed",
             rawDetail: null,
           });
         } else if (st === "expired") {
           stopAllAsync();
           setPhase("expired");
+          setErrorInfo({
+            message: POINT_CONNECTION_ERROR_TEXT,
+            code: data?.statusDetail ?? "expired",
+            rawDetail:
+              "La orden expiró sin recibir confirmación de pago en la terminal.",
+          });
         }
       } catch {
-        // Reintentar en el próximo ciclo de 2 s
+        consecutivePollErrors += 1;
+        if (consecutivePollErrors >= 5) {
+          stopAllAsync();
+          setPhase("error");
+          setErrorInfo({
+            message: POINT_CONNECTION_ERROR_TEXT,
+            code: "network_lost_polling",
+            rawDetail:
+              "Se perdió la conexión mientras se consultaba el estado del pago.",
+          });
+        }
       }
     };
 
@@ -726,20 +772,22 @@ export function MercadoPagoPointModal({
                 </button>
               ) : (
                 <>
-                  <button
-                    type="button"
-                    onClick={onFallbackManual}
-                    className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
-                  >
-                    Registrar solo en POS
-                  </button>
+                  {isCash && (
+                    <button
+                      type="button"
+                      onClick={onFallbackManual}
+                      className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
+                    >
+                      Registrar efectivo solo en POS (sin boleta Point)
+                    </button>
+                  )}
 
                   <button
                     type="button"
                     onClick={onClose}
-                    className="w-full cursor-pointer py-1.5 text-xs font-bold text-slate-500 hover:text-slate-800"
+                    className="flex h-11 w-full cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-700 hover:bg-slate-50"
                   >
-                    Volver al carrito
+                    Volver al carrito (la venta NO fue cobrada)
                   </button>
                 </>
               )}

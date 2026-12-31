@@ -1,11 +1,16 @@
 import crypto from "node:crypto";
+import { eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
+import { db } from "@/db";
+import { stores } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 import {
   createMercadoPagoPointOrder,
+  isTerminalNotInPdvModeError,
   MercadoPagoApiError,
   resolveStoreMpAccessToken,
+  setupMercadoPagoTerminalMode,
 } from "@/lib/mercadopago-point";
 import { sanitizeOptionalText } from "@/lib/sanitize";
 
@@ -68,32 +73,71 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (store.mpOperatingMode === "STANDALONE") {
-      return NextResponse.json(
-        {
-          error:
-            "Tu terminal Point está en modo STANDALONE. Activa el Modo PDV en /configuracion para enviar cobros desde Caja.",
-          code: "terminal_standalone",
-        },
-        { status: 400 }
-      );
-    }
-
     const paymentType =
       parsed.data.payment_type ?? parsed.data.paymentType ?? "card";
     const externalReference = `pos-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const description =
       parsed.data.description || `Venta ${store.name}`.slice(0, 120);
 
-    const order = await createMercadoPagoPointOrder({
-      accessToken,
-      terminalId: store.mpTerminalId,
-      amountCLP: parsed.data.amountCLP,
-      externalReference,
-      description,
-      paymentType,
-      cardType: parsed.data.cardType,
-    });
+    let reactivatedPdv = false;
+
+    const tryActivatePdvMode = async (): Promise<boolean> => {
+      try {
+        await setupMercadoPagoTerminalMode({
+          accessToken,
+          terminalId: store.mpTerminalId!,
+          operatingMode: "PDV",
+        });
+        await db
+          .update(stores)
+          .set({ mpOperatingMode: "PDV" })
+          .where(eq(stores.id, store.id));
+        reactivatedPdv = true;
+        return true;
+      } catch (pdvErr) {
+        console.error("[POST /api/mercadopago/orders] Error activando PDV:", pdvErr);
+        return false;
+      }
+    };
+
+    // Si en Neon figuraba STANDALONE, intentar reactivar Modo PDV automáticamente antes de cobrar
+    if (store.mpOperatingMode === "STANDALONE") {
+      await tryActivatePdvMode();
+    }
+
+    let order;
+    try {
+      order = await createMercadoPagoPointOrder({
+        accessToken,
+        terminalId: store.mpTerminalId,
+        amountCLP: parsed.data.amountCLP,
+        externalReference,
+        description,
+        paymentType,
+        cardType: parsed.data.cardType,
+      });
+    } catch (firstErr) {
+      // Si Mercado Pago indica que la máquina física salió de Modo PDV, activar PDV y reintentar 1 vez
+      if (!reactivatedPdv && isTerminalNotInPdvModeError(firstErr)) {
+        const activated = await tryActivatePdvMode();
+        if (activated) {
+          await new Promise((resolve) => setTimeout(resolve, 600));
+          order = await createMercadoPagoPointOrder({
+            accessToken,
+            terminalId: store.mpTerminalId,
+            amountCLP: parsed.data.amountCLP,
+            externalReference: `pos-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`,
+            description,
+            paymentType,
+            cardType: parsed.data.cardType,
+          });
+        } else {
+          throw firstErr;
+        }
+      } else {
+        throw firstErr;
+      }
+    }
 
     return NextResponse.json(
       {
@@ -101,10 +145,13 @@ export async function POST(request: NextRequest) {
         apiMode: order.apiMode,
         paymentType,
         status: order.status,
+        paymentStatus: order.paymentStatus,
+        isPaymentApproved: order.isPaymentApproved,
         statusDetail: order.statusDetail,
         externalReference: order.externalReference ?? externalReference,
         amountCLP: parsed.data.amountCLP,
         terminalId: store.mpTerminalId,
+        reactivatedPdv,
       },
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );

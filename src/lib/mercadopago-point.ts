@@ -21,9 +21,31 @@ export interface MercadoPagoPointOrderSnapshot {
   orderId: string;
   apiMode: MercadoPagoOrderApiMode;
   status: string;
+  paymentStatus: string | null;
+  isPaymentApproved: boolean;
   statusDetail: string | null;
   externalReference: string | null;
   resolvedCardType: "debit" | "credit" | null;
+}
+
+/**
+ * Detecta si un error de Mercado Pago indica que la terminal física
+ * está fuera de Modo PDV (ej. en STANDALONE) para re-activarla automáticamente.
+ */
+export function isTerminalNotInPdvModeError(err: unknown): boolean {
+  if (!(err instanceof MercadoPagoApiError)) return false;
+  const combined =
+    `${err.mpCode ?? ""} ${err.rawDetail ?? ""} ${err.message ?? ""}`.toLowerCase();
+  return (
+    combined.includes("operating_mode") ||
+    combined.includes("standalone") ||
+    combined.includes("not in pdv") ||
+    combined.includes("not_in_pdv") ||
+    combined.includes("pdv mode") ||
+    combined.includes("modo pdv") ||
+    combined.includes("point_mode") ||
+    combined.includes("terminal_mode")
+  );
 }
 
 export class MercadoPagoApiError extends Error {
@@ -421,13 +443,16 @@ function extractOrderSnapshot(data: unknown): MercadoPagoPointOrderSnapshot {
     : {}) as Record<string, unknown>;
 
   const orderId = typeof obj.id === "string" ? obj.id : "";
-  const status = typeof obj.status === "string" ? obj.status : "created";
+  const rawOrderStatus =
+    typeof obj.status === "string" ? obj.status.toLowerCase().trim() : "created";
   const statusDetail =
     typeof obj.status_detail === "string" ? obj.status_detail : null;
   const externalReference =
     typeof obj.external_reference === "string" ? obj.external_reference : null;
 
   let resolvedCardType: "debit" | "credit" | null = null;
+  let paymentStatus: string | null = null;
+
   const tx =
     obj.transactions && typeof obj.transactions === "object"
       ? (obj.transactions as Record<string, unknown>)
@@ -435,6 +460,9 @@ function extractOrderSnapshot(data: unknown): MercadoPagoPointOrderSnapshot {
   const payments = tx && Array.isArray(tx.payments) ? tx.payments : [];
   if (payments.length > 0 && payments[0] && typeof payments[0] === "object") {
     const firstPayment = payments[0] as Record<string, unknown>;
+    if (typeof firstPayment.status === "string" && firstPayment.status.trim()) {
+      paymentStatus = firstPayment.status.toLowerCase().trim();
+    }
     const pm =
       firstPayment.payment_method &&
       typeof firstPayment.payment_method === "object"
@@ -445,10 +473,36 @@ function extractOrderSnapshot(data: unknown): MercadoPagoPointOrderSnapshot {
     else if (pmType.includes("credit")) resolvedCardType = "credit";
   }
 
+  // Validación estricta: SOLO es pago aprobado real cuando TANTO la orden
+  // como transactions.payments[0].status confirman explícitamente 'processed'.
+  const isPaymentApproved =
+    rawOrderStatus === "processed" && paymentStatus === "processed";
+
+  // Si la orden figura 'processed' pero el pago interno falló o se canceló, jamás reportarla como aprobada
+  let effectiveStatus = rawOrderStatus;
+  if (rawOrderStatus === "processed" && !isPaymentApproved) {
+    if (paymentStatus === "canceled" || paymentStatus === "cancelled") {
+      effectiveStatus = "canceled";
+    } else if (
+      paymentStatus === "failed" ||
+      paymentStatus === "rejected" ||
+      paymentStatus === "refunded"
+    ) {
+      effectiveStatus = "failed";
+    } else if (paymentStatus === "expired") {
+      effectiveStatus = "expired";
+    } else {
+      // Aún procesándose en terminal: mantener en espera
+      effectiveStatus = "action_required";
+    }
+  }
+
   return {
     orderId,
     apiMode: "order",
-    status,
+    status: effectiveStatus,
+    paymentStatus,
+    isPaymentApproved,
     statusDetail,
     externalReference,
     resolvedCardType,
@@ -474,7 +528,7 @@ function extractPaymentIntentSnapshot(
 
   const orderId = typeof obj.id === "string" ? obj.id : "";
   const rawState = typeof obj.state === "string" ? obj.state : "OPEN";
-  const status = mapPaymentIntentStateToOrderStatus(rawState);
+  let status = mapPaymentIntentStateToOrderStatus(rawState);
   const additional =
     obj.additional_info && typeof obj.additional_info === "object"
       ? (obj.additional_info as Record<string, unknown>)
@@ -494,10 +548,34 @@ function extractPaymentIntentSnapshot(
   if (pType.includes("debit")) resolvedCardType = "debit";
   else if (pType.includes("credit")) resolvedCardType = "credit";
 
+  const hasPaymentId =
+    paymentObj?.id !== undefined &&
+    paymentObj?.id !== null &&
+    String(paymentObj.id).trim().length > 0;
+  const rawPaymentStatus =
+    typeof paymentObj?.status === "string"
+      ? paymentObj.status.toLowerCase().trim()
+      : null;
+
+  // En Payment Intents, FINISHED solo cuenta como aprobado si existe un payment.id real
+  // y su estado (cuando viene presente) es approved/processed.
+  const isPaymentApproved =
+    rawState.toUpperCase() === "FINISHED" &&
+    hasPaymentId &&
+    (rawPaymentStatus === null ||
+      rawPaymentStatus === "approved" ||
+      rawPaymentStatus === "processed");
+
+  if (status === "processed" && !isPaymentApproved) {
+    status = rawPaymentStatus === "canceled" ? "canceled" : "failed";
+  }
+
   return {
     orderId,
     apiMode: "payment_intent",
     status,
+    paymentStatus: isPaymentApproved ? "processed" : rawPaymentStatus,
+    isPaymentApproved,
     statusDetail: rawState,
     externalReference,
     resolvedCardType,
@@ -505,8 +583,12 @@ function extractPaymentIntentSnapshot(
 }
 
 function shouldFallbackFromOrdersError(err: MercadoPagoApiError): boolean {
-  // No hacer fallback si el Access Token es inválido o si ya existe una orden en cola en la terminal
+  // No hacer fallback si el Access Token es inválido, si la terminal está fuera de PDV
+  // (debe re-activarse PDV primero) o si ya existe una orden en cola en la terminal.
   if (err.statusCode === 401 || err.statusCode === 403 || err.statusCode === 409) {
+    return false;
+  }
+  if (isTerminalNotInPdvModeError(err)) {
     return false;
   }
   const combined = `${err.mpCode ?? ""} ${err.rawDetail ?? ""}`.toLowerCase();
