@@ -210,6 +210,24 @@ export interface StoreBrandingCache {
 
 const ACTIVE_STORE_STORAGE_KEY = "pos_active_store_id";
 const LAST_BRANDING_STORAGE_KEY = "pos_last_store_branding";
+const DRAFT_CART_STORAGE_PREFIX = "pos_draft_cart_";
+
+export function getDraftCartStorageKey(storeId: string): string {
+  return `${DRAFT_CART_STORAGE_PREFIX}${storeId}`;
+}
+
+export function clearDraftCartStorage(storeId?: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const resolvedId =
+      storeId?.trim() || getActiveLocalStoreId() || posDb.boundStoreId;
+    if (resolvedId) {
+      window.localStorage.removeItem(getDraftCartStorageKey(resolvedId));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getActiveLocalStoreId(): string | null {
   if (typeof window === "undefined") return null;
@@ -247,6 +265,24 @@ export function clearActiveLocalStoreSession(): void {
  * y borra cualquier rastro de identidad visual en localStorage.
  */
 export async function wipeLocalStoreDataOnLogout(): Promise<void> {
+  const activeStoreId = getActiveLocalStoreId() ?? posDb.boundStoreId;
+  clearDraftCartStorage(activeStoreId);
+  if (typeof window !== "undefined") {
+    try {
+      const keysToRemove: string[] = [];
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && key.startsWith(DRAFT_CART_STORAGE_PREFIX)) {
+          keysToRemove.push(key);
+        }
+      }
+      for (const key of keysToRemove) {
+        window.localStorage.removeItem(key);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
   clearActiveLocalStoreSession();
   try {
     await posDb.transaction(
@@ -485,7 +521,7 @@ export async function checkoutSaleOffline(
 
   const orderedProductIds = Array.from(aggByProduct.keys()).sort((a, b) => a - b);
 
-  return posDb.transaction(
+  const saleRecord = await posDb.transaction(
     "rw",
     [
       posDb.products,
@@ -714,6 +750,9 @@ export async function checkoutSaleOffline(
       return saleRecord;
     }
   );
+
+  clearDraftCartStorage(saleRecord.storeId);
+  return saleRecord;
 }
 
 async function resolveLocalStoreId(): Promise<string> {

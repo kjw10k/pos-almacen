@@ -52,6 +52,9 @@ import {
 } from "@/lib/logo-resize";
 import {
   checkoutSaleOffline,
+  clearDraftCartStorage,
+  getActiveLocalStoreId,
+  getDraftCartStorageKey,
   getLocalStoreConfig,
   posDb,
   registerStockEntryOffline,
@@ -94,6 +97,103 @@ function getCartLineTotal(line: CartLine): number {
     return line.lineTotalGrossOverride;
   }
   return Math.round(line.unitPriceGross * line.quantity);
+}
+
+function readDraftCartFromStorage(storeId: string): CartLine[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(getDraftCartStorageKey(storeId));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    const validLines: CartLine[] = [];
+    const seenProductIds = new Set<number>();
+
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const item = entry as Record<string, unknown>;
+
+      const productId = item.productId;
+      const name = item.name;
+      const unitPriceGross = item.unitPriceGross;
+      const quantity = item.quantity;
+      const isBulk = typeof item.isBulk === "boolean" ? item.isBulk : false;
+      const unlimitedStock =
+        typeof item.unlimitedStock === "boolean" ? item.unlimitedStock : false;
+
+      if (
+        typeof productId !== "number" ||
+        !Number.isInteger(productId) ||
+        productId === 0 ||
+        seenProductIds.has(productId)
+      ) {
+        continue;
+      }
+      if (typeof name !== "string" || name.trim().length === 0) continue;
+      if (
+        typeof unitPriceGross !== "number" ||
+        !Number.isInteger(unitPriceGross) ||
+        unitPriceGross <= 0
+      ) {
+        continue;
+      }
+      if (
+        typeof quantity !== "number" ||
+        !Number.isFinite(quantity) ||
+        quantity <= 0
+      ) {
+        continue;
+      }
+      if (!isBulk && !Number.isInteger(quantity)) continue;
+
+      const normalizedQty = isBulk
+        ? Math.round(quantity * 1000) / 1000
+        : quantity;
+      if (normalizedQty <= 0) continue;
+
+      const rawOverride = item.lineTotalGrossOverride;
+      const lineTotalGrossOverride =
+        isBulk &&
+        typeof rawOverride === "number" &&
+        Number.isInteger(rawOverride) &&
+        rawOverride > 0
+          ? rawOverride
+          : undefined;
+
+      seenProductIds.add(productId);
+      validLines.push({
+        productId,
+        name,
+        barcode: typeof item.barcode === "string" ? item.barcode : null,
+        unitPriceGross,
+        quantity: normalizedQty,
+        isBulk,
+        unlimitedStock,
+        ...(lineTotalGrossOverride !== undefined
+          ? { lineTotalGrossOverride }
+          : {}),
+      });
+    }
+
+    return validLines;
+  } catch {
+    return [];
+  }
+}
+
+function writeDraftCartToStorage(storeId: string, lines: CartLine[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    const key = getDraftCartStorageKey(storeId);
+    if (lines.length === 0) {
+      window.localStorage.removeItem(key);
+    } else {
+      window.localStorage.setItem(key, JSON.stringify(lines));
+    }
+  } catch {
+    // Ignorar errores de cuota o almacenamiento no disponible
+  }
 }
 
 function formatWeightKg(kg: number): string {
@@ -209,6 +309,7 @@ export default function CajaPage() {
   const [soundOn, setSoundOn] = useState(true);
   const [scanFlash, setScanFlash] = useState<"ok" | "error" | null>(null);
   const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [draftStoreId, setDraftStoreId] = useState<string | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cashInputRef = useRef<HTMLInputElement>(null);
@@ -218,6 +319,8 @@ export default function CajaPage() {
   const submittingRef = useRef(false);
   const soundOnRef = useRef(true);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const hasHydratedCart = useRef(false);
+  const hydratedStoreIdRef = useRef<string | null>(null);
 
   // Preferencia de pitido guardada en este equipo
   useEffect(() => {
@@ -255,6 +358,47 @@ export default function CajaPage() {
     const cfg = await getLocalStoreConfig();
     return cfg ?? DEFAULT_STORE_INFO;
   }, []);
+
+  // Hidratar carrito borrador aislado por tienda sin sobrescribir en el primer render vacío
+  useEffect(() => {
+    const resolvedStoreId =
+      getActiveLocalStoreId() ??
+      posDb.boundStoreId ??
+      (activeStore && activeStore.id && activeStore.id !== "default"
+        ? activeStore.id
+        : null);
+    if (!resolvedStoreId) return;
+
+    if (draftStoreId !== resolvedStoreId) {
+      setDraftStoreId(resolvedStoreId);
+    }
+
+    if (
+      hasHydratedCart.current &&
+      hydratedStoreIdRef.current === resolvedStoreId
+    ) {
+      return;
+    }
+
+    const isStoreSwitch =
+      hydratedStoreIdRef.current !== null &&
+      hydratedStoreIdRef.current !== resolvedStoreId;
+    const restoredCart = readDraftCartFromStorage(resolvedStoreId);
+    hydratedStoreIdRef.current = resolvedStoreId;
+    hasHydratedCart.current = true;
+    if (isStoreSwitch) {
+      setCart(restoredCart);
+    } else if (restoredCart.length > 0) {
+      setCart((prev) => (prev.length > 0 ? prev : restoredCart));
+    }
+  }, [activeStore, draftStoreId]);
+
+  // Persistir carrito borrador en localStorage tras completar hidratación
+  useEffect(() => {
+    if (!hasHydratedCart.current || !draftStoreId) return;
+    if (hydratedStoreIdRef.current !== draftStoreId) return;
+    writeDraftCartToStorage(draftStoreId, cart);
+  }, [draftStoreId, cart]);
 
   const resolvedStore = activeStore ?? DEFAULT_STORE_INFO;
   const brandColor = normalizeHexColor(resolvedStore.primaryColor);
@@ -1082,6 +1226,7 @@ export default function CajaPage() {
       });
 
       setCompletedSale(savedSale);
+      clearDraftCartStorage(draftStoreId ?? savedSale.storeId);
       setCart([]);
       setCashReceivedInput("");
       setMixedCashInput("");
@@ -1115,6 +1260,7 @@ export default function CajaPage() {
     totalGross,
     productsById,
     flashFeedback,
+    draftStoreId,
   ]);
 
   async function handleCreateQuickCreditCustomer() {
@@ -1643,6 +1789,7 @@ export default function CajaPage() {
               <button
                 type="button"
                 onClick={() => {
+                  clearDraftCartStorage(draftStoreId);
                   setCart([]);
                   setCashReceivedInput("");
                   searchInputRef.current?.focus();
