@@ -8,7 +8,7 @@ import {
 } from "@/lib/logo-resize";
 import { getLocalStoreConfig, type LocalProduct } from "@/lib/offline/db";
 import {
-  getSyncEngineState,
+  INITIAL_SYNC_ENGINE_STATE,
   subscribeSyncEngine,
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
@@ -25,8 +25,9 @@ interface UsePosEngineOptions {
 }
 
 export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
-  const [syncState, setSyncState] =
-    useState<SyncEngineState>(getSyncEngineState);
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);

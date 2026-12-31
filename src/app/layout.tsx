@@ -36,7 +36,10 @@ export default function RootLayout({
 }>) {
   return (
     <html lang="es-CL" className={jakarta.variable}>
-      <body className="flex min-h-screen flex-col bg-canvas text-ink">
+      <body
+        suppressHydrationWarning
+        className="flex min-h-screen flex-col bg-canvas text-ink"
+      >
         <a href="#contenido" className="skip-link">
           Saltar al contenido
         </a>

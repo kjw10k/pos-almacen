@@ -1,6 +1,7 @@
 import Dexie, { type EntityTable } from "dexie";
 import {
   breakdownGrossCLP,
+  normalizePaymentFields,
   type CardType,
   type PaymentMethod,
   type PricingMode,
@@ -110,6 +111,7 @@ export interface LocalSaleItem {
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
+  isBulk?: boolean;
 }
 
 export interface LocalCreditCustomer {
@@ -603,6 +605,7 @@ export async function checkoutSaleOffline(
           unitPriceGross: product.salePriceGross,
           quantity: qty,
           lineTotalGross,
+          isBulk,
         });
 
         if (!isUnlimited) {
@@ -1122,4 +1125,118 @@ export async function upsertLocalCreditCustomer(input: {
   };
   await posDb.creditCustomers.put(record);
   return record;
+}
+
+export interface CloudSaleCacheInput {
+  id: number;
+  storeId?: string;
+  clientSaleId: string;
+  netAmount: number;
+  taxAmount: number;
+  totalAmount: number;
+  taxRate: number;
+  paymentMethod: PaymentMethod;
+  cardType?: CardType | null;
+  cashAmount?: number;
+  cardAmount?: number;
+  creditAmount?: number;
+  creditCustomerId?: string | null;
+  cashReceived: number | null;
+  changeGiven: number | null;
+  status: string;
+  soldAt: string;
+  syncedAt: string;
+  items: Array<{
+    productId: number;
+    productNameSnapshot: string;
+    barcodeSnapshot: string | null;
+    departmentSnapshot?: string | null;
+    unitCostNetSnapshot: number;
+    unitPriceGross: number;
+    quantity: number;
+    lineTotalGross: number;
+    isBulk?: boolean;
+  }>;
+}
+
+/**
+ * Caché pasivo en Dexie.js de ventas consultadas en `/ventas`:
+ * guarda copias con `syncStatus: "synced"` para visualizar historial y calcular
+ * `/estadisticas` sin internet, sin sobrescribir jamás filas locales pendientes o en conflicto.
+ */
+export async function cacheCloudSalesInDexie(
+  cloudSales: CloudSaleCacheInput[]
+): Promise<void> {
+  if (cloudSales.length === 0) return;
+  const fallbackStoreId = await resolveLocalStoreId();
+
+  await posDb.transaction("rw", posDb.salesOutbox, async () => {
+    const ids = cloudSales.map((s) => s.clientSaleId);
+    const existingRows = await posDb.salesOutbox.bulkGet(ids);
+
+    const toPut: LocalSaleOutbox[] = [];
+    const toDeleteVoided: string[] = [];
+
+    for (let i = 0; i < cloudSales.length; i += 1) {
+      const sale = cloudSales[i];
+      const existing = existingRows[i];
+
+      // Nunca pisar ventas locales aún pendientes, en sincronización o en conflicto
+      if (existing && existing.syncStatus !== "synced") {
+        continue;
+      }
+
+      if (sale.status === "voided") {
+        if (existing) {
+          toDeleteVoided.push(sale.clientSaleId);
+        }
+        continue;
+      }
+
+      const norm = normalizePaymentFields(sale);
+      toPut.push({
+        clientSaleId: sale.clientSaleId,
+        storeId: sale.storeId ?? existing?.storeId ?? fallbackStoreId,
+        soldAt: sale.soldAt,
+        netAmount: sale.netAmount,
+        taxAmount: sale.taxAmount,
+        totalAmount: sale.totalAmount,
+        taxRate: 19,
+        paymentMethod: norm.paymentMethod,
+        cardType: norm.cardType,
+        cashAmount: norm.cashAmount,
+        cardAmount: norm.cardAmount,
+        creditAmount: norm.creditAmount,
+        creditCustomerId: sale.creditCustomerId ?? null,
+        creditCustomerNameSnapshot: existing?.creditCustomerNameSnapshot ?? null,
+        cashReceived: sale.cashReceived,
+        changeGiven: sale.changeGiven,
+        mpReceiptIssued: existing?.mpReceiptIssued ?? false,
+        items: sale.items.map((item) => ({
+          productId: item.productId,
+          productNameSnapshot: item.productNameSnapshot,
+          barcodeSnapshot: item.barcodeSnapshot,
+          departmentSnapshot: item.departmentSnapshot ?? null,
+          unitCostNetSnapshot: item.unitCostNetSnapshot,
+          unitPriceGross: item.unitPriceGross,
+          quantity: item.quantity,
+          lineTotalGross: item.lineTotalGross,
+          isBulk: item.isBulk,
+        })),
+        syncStatus: "synced",
+        retryCount: 0,
+        lastError: null,
+        conflictItems: null,
+        serverSaleId: sale.id,
+        syncedAt: sale.syncedAt,
+      });
+    }
+
+    if (toDeleteVoided.length > 0) {
+      await posDb.salesOutbox.bulkDelete(toDeleteVoided);
+    }
+    if (toPut.length > 0) {
+      await posDb.salesOutbox.bulkPut(toPut);
+    }
+  });
 }

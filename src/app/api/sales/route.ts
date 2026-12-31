@@ -1,7 +1,7 @@
 import { and, desc, eq, gte, inArray, lt } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { creditTransactions, saleItems, sales } from "@/db/schema";
+import { creditTransactions, products, saleItems, sales } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 
 export const dynamic = "force-dynamic";
@@ -121,7 +121,7 @@ export async function GET(request: NextRequest) {
         .from(sales)
         .where(and(...conditions))
         .orderBy(desc(sales.soldAt))
-        .limit(200),
+        .limit(1000),
       db
         .select({
           id: creditTransactions.id,
@@ -159,24 +159,33 @@ export async function GET(request: NextRequest) {
               productId: saleItems.productId,
               productNameSnapshot: saleItems.productNameSnapshot,
               barcodeSnapshot: saleItems.barcodeSnapshot,
+              departmentSnapshot: saleItems.departmentSnapshot,
               unitCostNetSnapshot: saleItems.unitCostNetSnapshot,
               unitPriceGross: saleItems.unitPriceGross,
               quantity: saleItems.quantity,
               lineTotalGross: saleItems.lineTotalGross,
+              isBulk: products.isBulk,
             })
             .from(saleItems)
+            .leftJoin(products, eq(saleItems.productId, products.id))
             .where(inArray(saleItems.saleId, saleIds))
         : [];
 
     const itemsBySaleId = new Map<
       number,
-      Array<Omit<(typeof itemsRows)[number], "quantity"> & { quantity: number }>
+      Array<
+        Omit<(typeof itemsRows)[number], "quantity" | "isBulk"> & {
+          quantity: number;
+          isBulk: boolean;
+        }
+      >
     >();
     for (const item of itemsRows) {
       const list = itemsBySaleId.get(item.saleId) ?? [];
       list.push({
         ...item,
         quantity: Number(item.quantity),
+        isBulk: Boolean(item.isBulk),
       });
       itemsBySaleId.set(item.saleId, list);
     }

@@ -24,6 +24,7 @@ import {
   type PaymentMethod,
 } from "@/lib/currency";
 import {
+  cacheCloudSalesInDexie,
   posDb,
   SYNC_META_KEYS,
   type LocalSaleOutbox,
@@ -35,7 +36,7 @@ import {
   printThermalTicket,
 } from "@/lib/thermal-ticket";
 import {
-  getSyncEngineState,
+  INITIAL_SYNC_ENGINE_STATE,
   retryConflictSale,
   runSyncCycle,
   subscribeSyncEngine,
@@ -47,14 +48,17 @@ interface CloudSaleItem {
   productId: number;
   productNameSnapshot: string;
   barcodeSnapshot: string | null;
+  departmentSnapshot?: string | null;
   unitCostNetSnapshot: number;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
+  isBulk?: boolean;
 }
 
 interface CloudSale {
   id: number;
+  storeId?: string;
   clientSaleId: string;
   netAmount: number;
   taxAmount: number;
@@ -99,7 +103,55 @@ interface UnifiedSale {
     unitPriceGross: number;
     quantity: number;
     lineTotalGross: number;
+    isBulk?: boolean;
   }>;
+}
+
+function formatWeightKg(kg: number): string {
+  return kg.toLocaleString("es-CL", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 3,
+  });
+}
+
+function resolveItemIsBulk(
+  item: { productId: number; quantity: number; isBulk?: boolean },
+  productIsBulkById: Map<number, boolean>
+): boolean {
+  if (typeof item.isBulk === "boolean") return item.isBulk;
+  const fromCatalog = productIsBulkById.get(item.productId);
+  if (typeof fromCatalog === "boolean") return fromCatalog;
+  return !Number.isInteger(item.quantity);
+}
+
+function formatSaleQuantitySummary(
+  items: UnifiedSale["items"],
+  productIsBulkById: Map<number, boolean>
+): string {
+  let unitQty = 0;
+  let bulkKg = 0;
+  let bulkLines = 0;
+
+  for (const item of items) {
+    if (resolveItemIsBulk(item, productIsBulkById)) {
+      bulkKg += item.quantity;
+      bulkLines += 1;
+    } else {
+      unitQty += item.quantity;
+    }
+  }
+
+  const roundedKg = Math.round(bulkKg * 1000) / 1000;
+
+  if (bulkLines === 0) {
+    return `${unitQty} ${unitQty === 1 ? "unidad" : "unidades"}`;
+  }
+  if (unitQty === 0) {
+    return bulkLines === 1
+      ? `${formatWeightKg(roundedKg)} kg a granel`
+      : `${formatWeightKg(roundedKg)} kg (${bulkLines} ítems granel)`;
+  }
+  return `${unitQty} un. + ${formatWeightKg(roundedKg)} kg`;
 }
 
 function getTodayChileDateString(): string {
@@ -152,7 +204,9 @@ export default function VentasPage() {
   const [cloudFetchError, setCloudFetchError] = useState<string | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -205,6 +259,18 @@ export default function VentasPage() {
     return posDb.salesOutbox.orderBy("soldAt").reverse().toArray();
   }, []);
 
+  const localProducts = useLiveQuery(async () => {
+    return posDb.products.toArray();
+  }, []);
+
+  const productIsBulkById = useMemo(() => {
+    const map = new Map<number, boolean>();
+    for (const p of localProducts ?? []) {
+      map.set(p.id, Boolean(p.isBulk));
+    }
+    return map;
+  }, [localProducts]);
+
   const activeStore = useLiveQuery(async () => {
     const rec = await posDb.syncMeta.get(SYNC_META_KEYS.ACTIVE_STORE);
     if (!rec?.value) return DEFAULT_STORE_INFO;
@@ -239,6 +305,7 @@ export default function VentasPage() {
         };
       };
       setCloudSales(data.sales);
+      void cacheCloudSalesInDexie(data.sales).catch(() => {});
       if (data.creditPaymentsSummary) {
         setCreditPaymentsSummary(data.creditPaymentsSummary);
       }
@@ -577,10 +644,23 @@ export default function VentasPage() {
           <div className="divide-y divide-slate-200">
             {unifiedSales.map((sale) => {
               const isExpanded = expandedId === sale.clientSaleId;
-              const totalUnits = sale.items.reduce(
-                (sum, i) => sum + i.quantity,
-                0
+              const quantitySummary = formatSaleQuantitySummary(
+                sale.items,
+                productIsBulkById
               );
+              const resolvedItems = sale.items.map((item) => ({
+                ...item,
+                resolvedIsBulk: resolveItemIsBulk(item, productIsBulkById),
+              }));
+              const hasBulkItems = resolvedItems.some((i) => i.resolvedIsBulk);
+              const allBulkItems =
+                resolvedItems.length > 0 &&
+                resolvedItems.every((i) => i.resolvedIsBulk);
+              const qtyColumnHeader = allBulkItems
+                ? "Peso (kg)"
+                : hasBulkItems
+                  ? "Cant. / Peso"
+                  : "Cant.";
 
               return (
                 <div key={sale.clientSaleId} className="bg-white">
@@ -620,8 +700,7 @@ export default function VentasPage() {
                           )}
                         </div>
                         <div className="text-sm text-slate-600">
-                          {totalUnits}{" "}
-                          {totalUnits === 1 ? "unidad" : "unidades"} • Neto{" "}
+                          {quantitySummary} • Neto{" "}
                           {formatCLP(sale.netAmount)} + IVA{" "}
                           {formatCLP(sale.taxAmount)}
                           {sale.paymentMethod === "mixed" && (
@@ -701,7 +780,9 @@ export default function VentasPage() {
                             <th className="pb-2 text-left font-bold">
                               Producto
                             </th>
-                            <th className="pb-2 text-right font-bold">Cant.</th>
+                            <th className="pb-2 text-right font-bold">
+                              {qtyColumnHeader}
+                            </th>
                             <th className="pb-2 text-right font-bold">
                               Precio c/IVA
                             </th>
@@ -711,23 +792,43 @@ export default function VentasPage() {
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-200/70">
-                          {sale.items.map((item, idx) => (
-                            <tr key={`${sale.clientSaleId}-${item.productId}-${idx}`}>
+                          {resolvedItems.map((item, idx) => (
+                            <tr
+                              key={`${sale.clientSaleId}-${item.productId}-${idx}`}
+                            >
                               <td className="py-2 font-semibold text-slate-800">
-                                {item.productNameSnapshot}
+                                <span>{item.productNameSnapshot}</span>
+                                {item.resolvedIsBulk && (
+                                  <span className="ml-2 inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                                    ⚖️ Granel
+                                  </span>
+                                )}
                                 {item.barcodeSnapshot && (
                                   <span className="ml-2 font-mono text-[11px] font-normal text-slate-400">
                                     {item.barcodeSnapshot}
                                   </span>
                                 )}
                               </td>
-                              <td className="py-2 text-right font-bold tabular-nums">
-                                {Number.isInteger(item.quantity)
-                                  ? item.quantity
-                                  : `${item.quantity.toLocaleString("es-CL", { maximumFractionDigits: 3 })} kg`}
+                              <td
+                                className={`py-2 text-right font-bold tabular-nums ${
+                                  item.resolvedIsBulk
+                                    ? "text-emerald-800"
+                                    : "text-slate-900"
+                                }`}
+                              >
+                                {item.resolvedIsBulk
+                                  ? `${formatWeightKg(item.quantity)} kg`
+                                  : hasBulkItems
+                                    ? `${item.quantity} un.`
+                                    : item.quantity}
                               </td>
                               <td className="py-2 text-right tabular-nums text-slate-600">
                                 {formatCLP(item.unitPriceGross)}
+                                {item.resolvedIsBulk && (
+                                  <span className="ml-0.5 text-[10px] font-bold text-emerald-700">
+                                    /kg
+                                  </span>
+                                )}
                               </td>
                               <td className="py-2 text-right font-bold tabular-nums text-slate-900">
                                 {formatCLP(item.lineTotalGross)}
@@ -768,7 +869,13 @@ export default function VentasPage() {
                                 netAmount: sale.netAmount,
                                 taxAmount: sale.taxAmount,
                                 totalAmount: sale.totalAmount,
-                                items: sale.items,
+                                items: resolvedItems.map((item) => ({
+                                  productNameSnapshot: item.productNameSnapshot,
+                                  quantity: item.quantity,
+                                  unitPriceGross: item.unitPriceGross,
+                                  lineTotalGross: item.lineTotalGross,
+                                  isBulk: item.resolvedIsBulk,
+                                })),
                               },
                             })
                           }

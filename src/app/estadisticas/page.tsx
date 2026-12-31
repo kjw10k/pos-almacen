@@ -14,7 +14,7 @@ import {
   TrendingUp,
   WifiOff,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
   BarChart,
@@ -29,58 +29,19 @@ import {
 } from "recharts";
 import { formatCLP } from "@/lib/currency";
 import {
-  getSyncEngineState,
+  cacheCloudSalesInDexie,
+  type CloudSaleCacheInput,
+} from "@/lib/offline/db";
+import {
+  computeLocalAnalytics,
+  type AnalyticsData,
+} from "@/lib/offline/local-analytics";
+import {
+  INITIAL_SYNC_ENGINE_STATE,
+  runSyncCycle,
   subscribeSyncEngine,
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
-
-interface AnalyticsResponse {
-  range: { from: string; to: string };
-  kpis: {
-    totalSalesGross: number;
-    totalSalesNet: number;
-    totalCostGross: number;
-    estimatedProfit: number;
-    profitMarginPercent: number;
-    salesCount: number;
-    averageTicket: number;
-    cashSalesTotal: number;
-    cardSalesTotal: number;
-    creditSalesTotal: number;
-    creditPaymentsTotal: number;
-    itemsWithoutCost: number;
-    totalItemsCount: number;
-  };
-  byDepartment: Array<{
-    department: string;
-    totalSalesGross: number;
-    estimatedProfit: number;
-    unitsSold: number;
-    ticketsCount: number;
-    percentage: number;
-  }>;
-  topProducts: Array<{
-    productId: number;
-    name: string;
-    department: string;
-    isBulk: boolean;
-    unitsSold: number;
-    totalSalesGross: number;
-    estimatedProfit: number;
-  }>;
-  byWeekday: Array<{
-    isoDow: number;
-    dayLabel: string;
-    salesCount: number;
-    totalSalesGross: number;
-  }>;
-  byHour: Array<{
-    hour: number;
-    hourLabel: string;
-    salesCount: number;
-    totalSalesGross: number;
-  }>;
-}
 
 type PeriodPreset = "today" | "last7" | "month" | "custom";
 
@@ -133,7 +94,9 @@ function formatCompactCLP(value: number): string {
 
 export default function EstadisticasPage() {
   const todayChile = getTodayChileDateString();
-  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
   const [preset, setPreset] = useState<PeriodPreset>("last7");
   const [dateFrom, setDateFrom] = useState<string>(() =>
     shiftDateString(todayChile, -6)
@@ -141,9 +104,11 @@ export default function EstadisticasPage() {
   const [dateTo, setDateTo] = useState<string>(() => todayChile);
   const [topSortBy, setTopSortBy] = useState<"revenue" | "units">("revenue");
 
-  const [data, setData] = useState<AnalyticsResponse | null>(null);
+  const [data, setData] = useState<AnalyticsData | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isOfflineFallback, setIsOfflineFallback] = useState(false);
+  const cachedRangesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -164,39 +129,96 @@ export default function EstadisticasPage() {
     }
   }
 
-  const fetchAnalytics = useCallback(async (fromVal: string, toVal: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(
-        `/api/analytics?from=${encodeURIComponent(fromVal)}&to=${encodeURIComponent(toVal)}`,
-        { cache: "no-store" }
-      );
-      const body = (await res.json().catch(() => null)) as
-        | AnalyticsResponse
-        | { error?: string }
-        | null;
-      if (!res.ok || !body || !("kpis" in body)) {
-        throw new Error(
-          (body && "error" in body && body.error) ||
-            "No fue posible cargar las estadísticas."
-        );
+  const fetchAnalytics = useCallback(
+    async (fromVal: string, toVal: string) => {
+      setLoading(true);
+      setError(null);
+
+      const browserOffline =
+        typeof navigator !== "undefined" &&
+        typeof navigator.onLine === "boolean" &&
+        !navigator.onLine;
+
+      if (!syncState.isOnline || browserOffline) {
+        try {
+          const localData = await computeLocalAnalytics(fromVal, toVal);
+          setData(localData);
+          setIsOfflineFallback(true);
+        } catch {
+          setError("No fue posible calcular las estadísticas locales.");
+        } finally {
+          setLoading(false);
+        }
+        return;
       }
-      setData(body);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Sin conexión para consultar estadísticas."
-      );
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+
+      try {
+        const res = await fetch(
+          `/api/analytics?from=${encodeURIComponent(fromVal)}&to=${encodeURIComponent(toVal)}`,
+          { cache: "no-store" }
+        );
+        const body = (await res.json().catch(() => null)) as
+          | AnalyticsData
+          | { error?: string }
+          | null;
+        if (!res.ok || !body || !("kpis" in body)) {
+          setError(
+            (body && "error" in body && body.error) ||
+              "No fue posible cargar las estadísticas."
+          );
+          setIsOfflineFallback(false);
+          return;
+        }
+        setData(body);
+        setIsOfflineFallback(false);
+
+        // Caché pasivo en segundo plano del rango consultado para disponibilidad offline
+        const rangeKey = `${fromVal}|${toVal}|${syncState.lastCatalogSyncAt ?? "init"}`;
+        if (
+          body.kpis.salesCount > 0 &&
+          !cachedRangesRef.current.has(rangeKey)
+        ) {
+          cachedRangesRef.current.add(rangeKey);
+          void fetch(
+            `/api/sales?from=${encodeURIComponent(fromVal)}&to=${encodeURIComponent(toVal)}`,
+            { cache: "no-store" }
+          )
+            .then((r) => (r.ok ? r.json() : null))
+            .then((salesPayload: { sales?: CloudSaleCacheInput[] } | null) => {
+              if (salesPayload?.sales && salesPayload.sales.length > 0) {
+                return cacheCloudSalesInDexie(salesPayload.sales);
+              }
+            })
+            .catch(() => {
+              cachedRangesRef.current.delete(rangeKey);
+            });
+        }
+      } catch {
+        // Error de red (ej. corte momentáneo / NetworkError): fallback transparente a IndexedDB
+        try {
+          const localData = await computeLocalAnalytics(fromVal, toVal);
+          setData(localData);
+          setIsOfflineFallback(true);
+          setError(null);
+        } catch {
+          setError("Sin conexión para consultar estadísticas.");
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    [syncState.isOnline, syncState.lastCatalogSyncAt]
+  );
 
   useEffect(() => {
     void fetchAnalytics(dateFrom, dateTo);
-  }, [dateFrom, dateTo, fetchAnalytics]);
+  }, [
+    dateFrom,
+    dateTo,
+    syncState.isOnline,
+    syncState.lastCatalogSyncAt,
+    fetchAnalytics,
+  ]);
 
   const top10Products = useMemo(() => {
     if (!data) return [];
@@ -308,7 +330,14 @@ export default function EstadisticasPage() {
             <button
               type="button"
               disabled={loading}
-              onClick={() => void fetchAnalytics(dateFrom, dateTo)}
+              onClick={async () => {
+                const rangeKey = `${dateFrom}|${dateTo}|${syncState.lastCatalogSyncAt ?? "init"}`;
+                cachedRangesRef.current.delete(rangeKey);
+                if (syncState.isOnline) {
+                  await runSyncCycle();
+                }
+                await fetchAnalytics(dateFrom, dateTo);
+              }}
               title="Actualizar estadísticas"
               className="cursor-pointer rounded-lg border border-slate-300 bg-white p-1.5 text-slate-700 hover:bg-slate-100 disabled:opacity-50"
             >
@@ -320,12 +349,13 @@ export default function EstadisticasPage() {
         </div>
       </div>
 
-      {!syncState.isOnline && (
+      {(!syncState.isOnline || isOfflineFallback) && (
         <div className="flex items-center gap-3 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">
           <WifiOff className="h-5 w-5 shrink-0 text-amber-600" />
           <span>
-            Sin conexión con Neon: las estadísticas se actualizan al volver
-            internet.
+            Modo Offline: mostrando estadísticas calculadas con las ventas
+            guardadas en este equipo (ventas locales + períodos consultados en
+            Ventas o Estadísticas).
           </span>
         </div>
       )}

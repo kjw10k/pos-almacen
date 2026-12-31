@@ -43,7 +43,7 @@ import {
 } from "@/lib/offline/db";
 import {
   discardConflictInventoryMutation,
-  getSyncEngineState,
+  INITIAL_SYNC_ENGINE_STATE,
   retryAllPendingAndConflictActions,
   retryConflictInventoryMutation,
   retryConflictSale,
@@ -62,7 +62,7 @@ interface BeforeInstallPromptEvent extends Event {
 const NAV_ITEMS = [
   { href: "/caja", label: "Caja", icon: ShoppingCart },
   { href: "/inventario", label: "Inventario", icon: Package },
-  { href: "/ventas", label: "Historial", icon: ReceiptText },
+  { href: "/ventas", label: "Ventas", icon: ReceiptText },
   { href: "/estadisticas", label: "Estadísticas", icon: BarChart3 },
   { href: "/fiados", label: "Fiados", icon: BookUser },
   { href: "/configuracion", label: "Configuración", icon: Settings },
@@ -76,7 +76,9 @@ export function SyncStatusBar() {
     pathname.startsWith("/subir-factura") ||
     pathname === "/login" ||
     pathname.startsWith("/admin");
-  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [installPrompt, setInstallPrompt] =
     useState<BeforeInstallPromptEvent | null>(null);

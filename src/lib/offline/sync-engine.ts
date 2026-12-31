@@ -64,13 +64,23 @@ interface CatalogDeltaResponse {
   fullSync: boolean;
 }
 
-let engineState: SyncEngineState = {
-  isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
+export const INITIAL_SYNC_ENGINE_STATE: SyncEngineState = {
+  isOnline: true,
   isSyncing: false,
   hasInitialCatalog: false,
   lastCheckedAt: null,
   lastCatalogSyncAt: null,
   lastError: null,
+};
+
+let engineState: SyncEngineState = {
+  ...INITIAL_SYNC_ENGINE_STATE,
+  isOnline:
+    typeof window !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.onLine === "boolean"
+      ? navigator.onLine
+      : true,
 };
 
 const listeners = new Set<StateListener>();
