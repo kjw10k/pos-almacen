@@ -1,8 +1,9 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { db } from "@/db";
 import { invoiceUploadSessions } from "@/db/schema";
+import { getActiveStore, StoreAuthError } from "@/db/store";
 import { isSupportedInvoiceMime } from "@/lib/gemini-invoice";
 import { sanitizeText } from "@/lib/sanitize";
 
@@ -28,29 +29,37 @@ interface RouteContext {
 
 /**
  * Polling del PC para revisar si el celular ya subió la foto.
+ * Requiere sesión activa de tienda y valida pertenencia por storeId.
  * Si ?consume=1 y status === 'uploaded', entrega el archivo y marca 'consumed'
  * liberando el peso de base64 en Neon.
  */
 export async function GET(request: NextRequest, context: RouteContext) {
-  const { token } = await context.params;
-  if (!tokenSchema.safeParse(token).success) {
-    return NextResponse.json(
-      { error: "Código QR inválido." },
-      { status: 400 }
-    );
-  }
-
   try {
+    const store = await getActiveStore();
+
+    const { token } = await context.params;
+    if (!tokenSchema.safeParse(token).success) {
+      return NextResponse.json(
+        { error: "Código QR inválido." },
+        { status: 400, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const sessionFilter = and(
+      eq(invoiceUploadSessions.token, token),
+      eq(invoiceUploadSessions.storeId, store.id)
+    );
+
     const [session] = await db
       .select()
       .from(invoiceUploadSessions)
-      .where(eq(invoiceUploadSessions.token, token))
+      .where(sessionFilter)
       .limit(1);
 
     if (!session) {
       return NextResponse.json(
         { status: "expired", error: "Sesión QR no encontrada o expirada." },
-        { status: 404 }
+        { status: 404, headers: { "Cache-Control": "no-store" } }
       );
     }
 
@@ -59,7 +68,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       await db
         .update(invoiceUploadSessions)
         .set({ status: "expired" })
-        .where(eq(invoiceUploadSessions.token, token));
+        .where(sessionFilter);
 
       return NextResponse.json(
         { status: "expired" },
@@ -76,7 +85,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
           status: "consumed",
           fileBase64: null,
         })
-        .where(eq(invoiceUploadSessions.token, token));
+        .where(sessionFilter);
 
       return NextResponse.json(
         {
@@ -99,10 +108,16 @@ export async function GET(request: NextRequest, context: RouteContext) {
       { status: 200, headers: { "Cache-Control": "no-store" } }
     );
   } catch (err) {
+    if (err instanceof StoreAuthError) {
+      return NextResponse.json(
+        { error: err.message },
+        { status: 401, headers: { "Cache-Control": "no-store" } }
+      );
+    }
     console.error("[GET /api/invoices/qr-session/[token]] Error:", err);
     return NextResponse.json(
       { error: "Error consultando el estado de la sesión QR." },
-      { status: 500 }
+      { status: 500, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

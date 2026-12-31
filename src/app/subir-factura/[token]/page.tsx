@@ -8,16 +8,18 @@ import {
   Loader2,
   Store,
 } from "lucide-react";
-import { use, useEffect, useRef, useState, type ChangeEvent } from "react";
+import { use, useRef, useState, type ChangeEvent } from "react";
 import { prepareInvoiceFile } from "@/lib/image-compress";
 
 type MobileUploadStatus =
-  | "checking"
   | "ready"
   | "uploading"
   | "sent"
   | "expired"
   | "error";
+
+const UUID_TOKEN_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface PageProps {
   params: Promise<{ token: string }>;
@@ -25,56 +27,20 @@ interface PageProps {
 
 export default function SubirFacturaMovilPage({ params }: PageProps) {
   const { token } = use(params);
-  const [status, setStatus] = useState<MobileUploadStatus>("checking");
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const isValidTokenFormat = UUID_TOKEN_REGEX.test(token);
+  const [status, setStatus] = useState<MobileUploadStatus>(() =>
+    isValidTokenFormat ? "ready" : "expired"
+  );
+  const [errorMessage, setErrorMessage] = useState<string | null>(() =>
+    isValidTokenFormat
+      ? null
+      : "Este código QR no es válido. Genera uno nuevo en el computador."
+  );
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [sizeInfo, setSizeInfo] = useState<string | null>(null);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    let active = true;
-    async function verifyToken() {
-      try {
-        const res = await fetch(`/api/invoices/qr-session/${token}`, {
-          cache: "no-store",
-        });
-        if (!active) return;
-
-        if (!res.ok) {
-          setStatus("expired");
-          setErrorMessage(
-            "Este código QR ya venció o no existe. Genera uno nuevo en el computador."
-          );
-          return;
-        }
-
-        const data = (await res.json()) as { status: string };
-        if (data.status === "waiting") {
-          setStatus("ready");
-        } else if (data.status === "uploaded" || data.status === "consumed") {
-          setStatus("sent");
-        } else {
-          setStatus("expired");
-          setErrorMessage(
-            "Este código QR expiró. Genera uno nuevo en la pantalla de Inventario del computador."
-          );
-        }
-      } catch {
-        if (!active) return;
-        setStatus("error");
-        setErrorMessage(
-          "No se pudo conectar con el computador. Verifica que estés en el mismo Wi-Fi o con internet."
-        );
-      }
-    }
-
-    void verifyToken();
-    return () => {
-      active = false;
-    };
-  }, [token]);
 
   async function handleFilePicked(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
@@ -107,9 +73,14 @@ export default function SubirFacturaMovilPage({ params }: PageProps) {
         const body = (await res.json().catch(() => null)) as {
           error?: string;
         } | null;
-        throw new Error(
-          body?.error ?? "No se pudo enviar la foto al computador."
-        );
+        const serverError =
+          body?.error ?? "No se pudo enviar la foto al computador.";
+        if (res.status === 404 || res.status === 409 || res.status === 410) {
+          setStatus("expired");
+          setErrorMessage(serverError);
+          return;
+        }
+        throw new Error(serverError);
       }
 
       setStatus("sent");
@@ -140,15 +111,6 @@ export default function SubirFacturaMovilPage({ params }: PageProps) {
 
       {/* Área principal */}
       <div className="my-6 flex w-full max-w-md flex-col items-center">
-        {status === "checking" && (
-          <div className="flex flex-col items-center gap-3 py-12">
-            <Loader2 className="h-12 w-12 animate-spin text-emerald-400" />
-            <p className="text-base font-semibold text-slate-300">
-              Conectando con el computador...
-            </p>
-          </div>
-        )}
-
         {status === "ready" && (
           <div className="w-full space-y-4">
             {errorMessage && (
