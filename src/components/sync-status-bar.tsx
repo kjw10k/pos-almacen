@@ -7,19 +7,22 @@ import {
   BookUser,
   CheckCircle2,
   Download,
+  Loader2,
   LogOut,
   Package,
+  Radio,
   ReceiptText,
   RefreshCw,
   Settings,
   ShoppingCart,
+  Smartphone,
   Store,
   WifiOff,
   X,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   formatCLP,
   formatDateTimeCL,
@@ -31,6 +34,7 @@ import {
 } from "@/lib/logo-resize";
 import {
   posDb,
+  saveLocalStoreConfig,
   SYNC_META_KEYS,
   wipeLocalStoreDataOnLogout,
   type LocalInventoryOutbox,
@@ -79,6 +83,12 @@ export function SyncStatusBar() {
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
+  const [switchingMpMode, setSwitchingMpMode] = useState(false);
+  const [mpFeedback, setMpFeedback] = useState<{
+    type: "success" | "error";
+    text: string;
+  } | null>(null);
+  const mpFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const fallbackStoreName =
     process.env.NEXT_PUBLIC_STORE_NAME?.trim() || "Mi Almacén";
@@ -97,6 +107,84 @@ export function SyncStatusBar() {
   const storeLogoUrl = activeStoreInfo?.logoUrl ?? null;
   const brandColor = normalizeHexColor(activeStoreInfo?.primaryColor);
   const brandContrast = getContrastTextForHex(brandColor);
+  const hasLinkedMpTerminal = Boolean(
+    activeStoreInfo?.mpTerminalId &&
+      activeStoreInfo.mpHasAccessToken !== false
+  );
+  const isMpInPdvMode =
+    hasLinkedMpTerminal && activeStoreInfo?.mpOperatingMode !== "STANDALONE";
+
+  useEffect(() => {
+    return () => {
+      if (mpFeedbackTimerRef.current) {
+        clearTimeout(mpFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  function showMpFeedback(type: "success" | "error", text: string) {
+    setMpFeedback({ type, text });
+    if (mpFeedbackTimerRef.current) {
+      clearTimeout(mpFeedbackTimerRef.current);
+    }
+    mpFeedbackTimerRef.current = setTimeout(
+      () => setMpFeedback(null),
+      type === "error" ? 4500 : 3000
+    );
+  }
+
+  async function handleToggleMpTerminalMode() {
+    if (!activeStoreInfo?.mpTerminalId || switchingMpMode) return;
+    if (!syncState.isOnline) {
+      showMpFeedback("error", "Sin internet para cambiar la máquina Point.");
+      return;
+    }
+
+    const nextMode: "PDV" | "STANDALONE" = isMpInPdvMode
+      ? "STANDALONE"
+      : "PDV";
+
+    setSwitchingMpMode(true);
+    try {
+      const response = await fetch("/api/mercadopago/terminal-mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({
+          terminalId: activeStoreInfo.mpTerminalId,
+          operatingMode: nextMode,
+        }),
+      });
+      const data = (await response.json().catch(() => null)) as
+        | { ok?: boolean; error?: string; mpOperatingMode?: "PDV" | "STANDALONE" }
+        | null;
+
+      if (!response.ok || !data?.ok) {
+        showMpFeedback(
+          "error",
+          data?.error ?? "No se pudo cambiar el modo de la terminal Point."
+        );
+        return;
+      }
+
+      const appliedMode = data.mpOperatingMode ?? nextMode;
+      await saveLocalStoreConfig({
+        ...activeStoreInfo,
+        mpOperatingMode: appliedMode,
+      });
+
+      showMpFeedback(
+        "success",
+        appliedMode === "PDV"
+          ? "Point en Modo PDV"
+          : "Point en Modo Manual"
+      );
+    } catch {
+      showMpFeedback("error", "Sin conexión con Mercado Pago Point.");
+    } finally {
+      setSwitchingMpMode(false);
+    }
+  }
 
   // Iniciar SyncEngine global una vez al montar el App Shell (omitir en rutas independientes)
   useEffect(() => {
@@ -334,8 +422,63 @@ export function SyncStatusBar() {
             </nav>
           </div>
 
-          {/* Derecha: Semáforo Offline/Sync + Botón Instalar PWA + Cambiar local */}
+          {/* Derecha: Botón Point PDV/Manual + Semáforo Offline/Sync + Instalar PWA + Cambiar local */}
           <div className="flex items-center gap-2">
+            {hasLinkedMpTerminal && (
+              <div className="relative flex items-center">
+                <button
+                  type="button"
+                  disabled={!syncState.isOnline || switchingMpMode}
+                  onClick={() => void handleToggleMpTerminalMode()}
+                  title={
+                    isMpInPdvMode
+                      ? "Terminal Point en Modo PDV. Clic para cambiar a Modo Manual (Standalone)."
+                      : "Terminal Point en Modo Manual (Standalone). Clic para volver a Modo PDV."
+                  }
+                  aria-label={
+                    isMpInPdvMode
+                      ? "Cambiar terminal Mercado Pago Point a Modo Manual"
+                      : "Cambiar terminal Mercado Pago Point a Modo PDV"
+                  }
+                  className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isMpInPdvMode
+                      ? "border-sky-400/60 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
+                      : "border-amber-400/70 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35"
+                  }`}
+                >
+                  {switchingMpMode ? (
+                    <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                  ) : isMpInPdvMode ? (
+                    <Radio className="h-3.5 w-3.5 shrink-0 text-sky-300" />
+                  ) : (
+                    <Smartphone className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  )}
+                  <span className="whitespace-nowrap">
+                    {switchingMpMode
+                      ? "Cambiando..."
+                      : isMpInPdvMode
+                        ? "Point: PDV"
+                        : "Point: Manual"}
+                  </span>
+                </button>
+
+                {mpFeedback && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className={`absolute right-0 top-full z-50 mt-2 whitespace-nowrap rounded-lg border px-3 py-1.5 text-xs font-bold shadow-lg ${
+                      mpFeedback.type === "success"
+                        ? "border-emerald-300 bg-emerald-600 text-white"
+                        : "border-red-300 bg-red-600 text-white"
+                    }`}
+                  >
+                    {mpFeedback.type === "success" ? "✓ " : "⚠️ "}
+                    {mpFeedback.text}
+                  </div>
+                )}
+              </div>
+            )}
+
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}

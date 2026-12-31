@@ -27,6 +27,16 @@ class InsufficientStockConflictError extends Error {
   }
 }
 
+function normalizeLookupText(value: string | null | undefined): string {
+  if (!value) return "";
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function isUniqueViolation(err: unknown): boolean {
   if (typeof err !== "object" || err === null) return false;
   const maybePg = err as { code?: string; cause?: { code?: string } };
@@ -87,21 +97,170 @@ export async function POST(request: NextRequest) {
         };
       }
 
-      // 2. Agrupar cantidades por product_id y ordenar ASC para prevenir deadlocks
+      // 2. Resolver cada ítem contra Neon:
+      //    - Primero por product_id dentro del store_id activo
+      //    - Fallback por código de barras o nombre si el product_id cambió tras una
+      //      reimportación CSV, quedó inactivo o ya existe un producto activo con unlimited_stock = true
+      const rawProductIds = Array.from(
+        new Set(payload.items.map((i) => i.productId))
+      ).sort((a, b) => a - b);
+
+      const directRows =
+        rawProductIds.length > 0
+          ? await tx
+              .select({
+                id: products.id,
+                name: products.name,
+                barcode: products.barcode,
+                department: products.department,
+                stock: products.stock,
+                unlimitedStock: products.unlimitedStock,
+                isBulk: products.isBulk,
+                isActive: products.isActive,
+              })
+              .from(products)
+              .where(
+                and(
+                  eq(products.storeId, store.id),
+                  inArray(products.id, rawProductIds)
+                )
+              )
+          : [];
+
+      const directMap = new Map(directRows.map((p) => [p.id, p]));
+
+      // Verificar si algún ítem requiere resolución por fallback (faltante, inactivo o stock insuficiente sin unlimited_stock)
+      const needsFallbackLookup = payload.items.some((item) => {
+        const direct = directMap.get(item.productId);
+        if (!direct) return true;
+        if (!direct.isActive) return true;
+        if (!direct.unlimitedStock) {
+          const reqDelta = direct.isBulk
+            ? Math.max(1, Math.round(item.quantity))
+            : Math.round(item.quantity);
+          if (direct.stock < reqDelta) return true;
+        }
+        return false;
+      });
+
+      type ResolvedProductRow = (typeof directRows)[number];
+      const activeByBarcode = new Map<string, ResolvedProductRow>();
+      const activeByNormName = new Map<string, ResolvedProductRow>();
+
+      if (needsFallbackLookup) {
+        const activeStoreProducts = await tx
+          .select({
+            id: products.id,
+            name: products.name,
+            barcode: products.barcode,
+            department: products.department,
+            stock: products.stock,
+            unlimitedStock: products.unlimitedStock,
+            isBulk: products.isBulk,
+            isActive: products.isActive,
+          })
+          .from(products)
+          .where(
+            and(eq(products.storeId, store.id), eq(products.isActive, true))
+          );
+
+        const preferCandidate = (
+          prev: ResolvedProductRow | undefined,
+          next: ResolvedProductRow
+        ): ResolvedProductRow => {
+          if (!prev) return next;
+          // Priorizar siempre el producto con unlimited_stock = true; luego mayor stock y mayor id
+          if (next.unlimitedStock !== prev.unlimitedStock) {
+            return next.unlimitedStock ? next : prev;
+          }
+          if (next.stock !== prev.stock) {
+            return next.stock > prev.stock ? next : prev;
+          }
+          return next.id > prev.id ? next : prev;
+        };
+
+        for (const p of activeStoreProducts) {
+          const bcKey = normalizeLookupText(p.barcode);
+          if (bcKey) {
+            activeByBarcode.set(bcKey, preferCandidate(activeByBarcode.get(bcKey), p));
+          }
+          const nameKey = normalizeLookupText(p.name);
+          if (nameKey) {
+            activeByNormName.set(
+              nameKey,
+              preferCandidate(activeByNormName.get(nameKey), p)
+            );
+          }
+        }
+      }
+
+      const resolvedItemsWithProduct: Array<{
+        item: (typeof payload.items)[number];
+        resolvedProductId: number;
+        resolvedProduct: ResolvedProductRow | undefined;
+      }> = [];
+
+      const targetMap = new Map<number, ResolvedProductRow>();
+
+      for (const item of payload.items) {
+        const direct = directMap.get(item.productId);
+        let chosen: ResolvedProductRow | undefined = direct;
+
+        const directHasEnough =
+          direct &&
+          direct.isActive &&
+          (direct.unlimitedStock ||
+            direct.stock >=
+              (direct.isBulk
+                ? Math.max(1, Math.round(item.quantity))
+                : Math.round(item.quantity)));
+
+        if (!directHasEnough && needsFallbackLookup) {
+          const bcKey = normalizeLookupText(item.barcodeSnapshot);
+          const nameKey = normalizeLookupText(item.productNameSnapshot);
+          const byBarcode = bcKey ? activeByBarcode.get(bcKey) : undefined;
+          const byName = nameKey ? activeByNormName.get(nameKey) : undefined;
+          const fallback = byBarcode ?? byName;
+
+          if (fallback) {
+            if (
+              !direct ||
+              !direct.isActive ||
+              fallback.unlimitedStock ||
+              fallback.stock > direct.stock
+            ) {
+              chosen = fallback;
+            }
+          }
+        }
+
+        const resolvedId = chosen ? chosen.id : item.productId;
+        if (chosen) {
+          targetMap.set(resolvedId, chosen);
+        }
+
+        resolvedItemsWithProduct.push({
+          item,
+          resolvedProductId: resolvedId,
+          resolvedProduct: chosen,
+        });
+      }
+
+      // 3. Agrupar cantidades por resolvedProductId y ordenar ASC para prevenir deadlocks
       const qtyByProduct = new Map<
         number,
         { qty: number; fallbackName: string; unitCostNet: number }
       >();
 
-      for (const item of payload.items) {
-        const current = qtyByProduct.get(item.productId);
+      for (const entry of resolvedItemsWithProduct) {
+        const current = qtyByProduct.get(entry.resolvedProductId);
         if (current) {
-          current.qty += item.quantity;
+          current.qty += entry.item.quantity;
         } else {
-          qtyByProduct.set(item.productId, {
-            qty: item.quantity,
-            fallbackName: item.productNameSnapshot,
-            unitCostNet: item.unitCostNetSnapshot,
+          qtyByProduct.set(entry.resolvedProductId, {
+            qty: entry.item.quantity,
+            fallbackName: entry.item.productNameSnapshot,
+            unitCostNet: entry.item.unitCostNetSnapshot,
           });
         }
       }
@@ -110,25 +269,8 @@ export async function POST(request: NextRequest) {
         (a, b) => a - b
       );
 
-      // 3. Consultar productos involucrados y descontar stock atómicamente solo si unlimited_stock = false
-      const targetRows = await tx
-        .select({
-          id: products.id,
-          name: products.name,
-          department: products.department,
-          stock: products.stock,
-          unlimitedStock: products.unlimitedStock,
-          isBulk: products.isBulk,
-        })
-        .from(products)
-        .where(
-          and(
-            eq(products.storeId, store.id),
-            inArray(products.id, orderedProductIds)
-          )
-        );
-
-      const targetMap = new Map(targetRows.map((p) => [p.id, p]));
+      // 3a. Descontar stock atómicamente SOLO si unlimited_stock = false.
+      //     Si unlimited_stock = true en Neon, NUNCA validar ni tocar products.stock.
       const stockAfterByProduct = new Map<number, number>();
       const trackedStockMovements: Array<{
         productId: number;
@@ -167,6 +309,7 @@ export async function POST(request: NextRequest) {
             and(
               eq(products.id, productId),
               eq(products.storeId, store.id),
+              eq(products.unlimitedStock, false),
               sql`${products.stock} >= ${stockDelta}`
             )
           )
@@ -176,6 +319,18 @@ export async function POST(request: NextRequest) {
           });
 
         if (updatedRows.length === 0) {
+          // Doble verificación por si pasó a unlimited_stock = true concurrentemente
+          const [rechecked] = await tx
+            .select({ unlimitedStock: products.unlimitedStock })
+            .from(products)
+            .where(
+              and(eq(products.id, productId), eq(products.storeId, store.id))
+            )
+            .limit(1);
+
+          if (rechecked?.unlimitedStock) {
+            continue;
+          }
           failedProductIds.push(productId);
         } else {
           stockAfterByProduct.set(productId, updatedRows[0].stock);
@@ -287,16 +442,16 @@ export async function POST(request: NextRequest) {
           syncedAt: sales.syncedAt,
         });
 
-      // 5. Insertar detalle histórico de venta (sale_items) incluyendo costo neto y departamento histórico
+      // 5. Insertar detalle histórico de venta (sale_items) usando el productId resuelto en Neon
       await tx.insert(saleItems).values(
-        payload.items.map((item) => ({
+        resolvedItemsWithProduct.map(({ item, resolvedProductId, resolvedProduct }) => ({
           saleId: insertedSale.id,
-          productId: item.productId,
+          productId: resolvedProductId,
           productNameSnapshot: item.productNameSnapshot,
           barcodeSnapshot: item.barcodeSnapshot,
           departmentSnapshot:
             item.departmentSnapshot ??
-            targetMap.get(item.productId)?.department ??
+            resolvedProduct?.department ??
             null,
           unitCostNetSnapshot: item.unitCostNetSnapshot,
           unitPriceGross: item.unitPriceGross,

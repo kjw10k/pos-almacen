@@ -507,41 +507,45 @@ export default function CajaPage() {
     }
   }, [completedSale]);
 
-  // Mantener terminal Mercado Pago Point estable en Modo PDV (y permitir reactivarla en 1 clic si estaba en STANDALONE)
-  const ensurePointPdvModeInCaja = useCallback(
-    async (reason: "manual_activate" | "online_reconnect" = "manual_activate") => {
+  // Alternar o fijar el modo de la terminal Mercado Pago Point (PDV <-> Manual / STANDALONE)
+  const setPointModeInCaja = useCallback(
+    async (
+      targetMode: "PDV" | "STANDALONE",
+      reason: "manual_toggle" | "online_reconnect" = "manual_toggle"
+    ) => {
       if (!resolvedStore.mpTerminalId || !syncState.isOnline) return;
       if (switchingMpMode) return;
 
       setSwitchingMpMode(true);
       try {
         const res = await fetch("/api/mercadopago/terminal-mode", {
-          method: "PATCH",
+          method: "POST",
           headers: { "Content-Type": "application/json" },
           cache: "no-store",
           body: JSON.stringify({
             terminalId: resolvedStore.mpTerminalId,
-            operatingMode: "PDV",
+            operatingMode: targetMode,
           }),
         });
         const data = (await res.json().catch(() => null)) as
-          | { ok?: boolean; error?: string }
+          | { ok?: boolean; error?: string; mpOperatingMode?: "PDV" | "STANDALONE" }
           | null;
 
         if (!res.ok || !data?.ok) {
-          if (reason === "manual_activate") {
+          if (reason === "manual_toggle") {
             flashFeedback(
               "error",
               data?.error ??
-                "No fue posible activar la máquina Point en Modo PDV."
+                "No fue posible cambiar el modo de la máquina Point."
             );
           }
           return;
         }
 
+        const appliedMode = data.mpOperatingMode ?? targetMode;
         const nextStore: LocalStoreInfo = {
           ...resolvedStore,
-          mpOperatingMode: "PDV",
+          mpOperatingMode: appliedMode,
         };
         await saveLocalStoreConfig(nextStore);
 
@@ -549,10 +553,12 @@ export default function CajaPage() {
           "success",
           reason === "online_reconnect"
             ? "📡 Internet recuperado: Point conectada en Modo PDV"
-            : "📡 Point activada y fija en Modo PDV"
+            : appliedMode === "PDV"
+              ? "✓ Point cambiada a Modo PDV"
+              : "✓ Point cambiada a Modo Manual"
         );
       } catch {
-        if (reason === "manual_activate") {
+        if (reason === "manual_toggle") {
           flashFeedback("error", "Sin conexión para conectar la máquina Point.");
         }
       } finally {
@@ -564,15 +570,15 @@ export default function CajaPage() {
 
   // Auto-reconexión a PDV al recuperar conexión a internet (offline -> online)
   const prevOnlineRef = useRef<boolean>(syncState.isOnline);
-  const ensurePointPdvModeRef = useRef(ensurePointPdvModeInCaja);
-  ensurePointPdvModeRef.current = ensurePointPdvModeInCaja;
+  const setPointModeRef = useRef(setPointModeInCaja);
+  setPointModeRef.current = setPointModeInCaja;
 
   useEffect(() => {
     const wasOnline = prevOnlineRef.current;
     prevOnlineRef.current = syncState.isOnline;
 
     if (!wasOnline && syncState.isOnline && hasLinkedMpTerminal) {
-      void ensurePointPdvModeRef.current("online_reconnect");
+      void setPointModeRef.current("PDV", "online_reconnect");
     }
   }, [syncState.isOnline, hasLinkedMpTerminal]);
 
@@ -1534,37 +1540,43 @@ export default function CajaPage() {
                 Pitido {soundOn ? "activado" : "silenciado"}
               </button>
 
-              {hasLinkedMpTerminal &&
-                (isMpInPdvMode ? (
-                  <span
-                    title="Terminal Mercado Pago Point fija en Modo PDV (Efectivo y Tarjeta con boleta SII)"
-                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-300 bg-sky-50 px-3 py-1 text-xs font-extrabold text-sky-900"
-                  >
+              {hasLinkedMpTerminal && (
+                <button
+                  type="button"
+                  disabled={!syncState.isOnline || switchingMpMode}
+                  onClick={() =>
+                    void setPointModeInCaja(
+                      isMpInPdvMode ? "STANDALONE" : "PDV",
+                      "manual_toggle"
+                    )
+                  }
+                  title={
+                    isMpInPdvMode
+                      ? "Terminal Point en Modo PDV. Clic para cambiar a Modo Manual (Standalone)."
+                      : "Terminal Point en Modo Manual (Standalone). Clic para volver a Modo PDV."
+                  }
+                  className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-extrabold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    isMpInPdvMode
+                      ? "border-sky-300 bg-sky-50 text-sky-900 hover:bg-sky-100"
+                      : "border-amber-400 bg-amber-50 text-amber-950 hover:bg-amber-100"
+                  }`}
+                >
+                  {switchingMpMode ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : isMpInPdvMode ? (
                     <Radio className="h-3.5 w-3.5 text-sky-600" />
-                    <span>Point: PDV activo</span>
+                  ) : (
+                    <Smartphone className="h-3.5 w-3.5 text-amber-600" />
+                  )}
+                  <span>
+                    {switchingMpMode
+                      ? "Cambiando..."
+                      : isMpInPdvMode
+                        ? "Point: PDV"
+                        : "Point: Manual"}
                   </span>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!syncState.isOnline || switchingMpMode}
-                    onClick={() =>
-                      void ensurePointPdvModeInCaja("manual_activate")
-                    }
-                    title="La terminal está en Modo Standalone. Clic para fijarla en Modo PDV."
-                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-amber-400 bg-amber-50 px-3 py-1 text-xs font-extrabold text-amber-950 hover:bg-amber-100 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {switchingMpMode ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Smartphone className="h-3.5 w-3.5 text-amber-600" />
-                    )}
-                    <span>
-                      {switchingMpMode
-                        ? "Activando PDV..."
-                        : "Point: Activar PDV"}
-                    </span>
-                  </button>
-                ))}
+                </button>
+              )}
             </div>
 
             <div aria-live="polite" className="min-h-8">
