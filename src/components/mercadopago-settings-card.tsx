@@ -339,10 +339,6 @@ export function MercadoPagoSettingsCard({
             <h2 className="text-base font-black text-slate-900">
               💳 Terminal Mercado Pago Point
             </h2>
-            <p className="text-xs text-slate-500">
-              Envía el monto automáticamente desde Caja a tu Point Smart en Modo
-              PDV (configuración aislada por tienda).
-            </p>
           </div>
         </div>
 
@@ -397,15 +393,10 @@ export function MercadoPagoSettingsCard({
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-sky-200 bg-sky-50/70 p-4">
           <div className="space-y-0.5">
             <div className="text-xs font-bold uppercase tracking-wide text-sky-900/70">
-              Terminal vinculada a este almacén
+              Terminal activa
             </div>
             <div className="font-mono text-sm font-black text-slate-950">
               {savedTerminalId}
-            </div>
-            <div className="text-xs font-medium text-slate-600">
-              {savedMode === "STANDALONE"
-                ? "La máquina funciona por su cuenta (no recibe cobros automáticos desde Caja)."
-                : "Lista para recibir cobros con Tarjeta y Pago Mixto directamente desde /caja."}
             </div>
           </div>
 
@@ -501,31 +492,21 @@ export function MercadoPagoSettingsCard({
         </div>
 
         {showTokenInput ? (
-          <div className="space-y-2">
-            <input
-              id="mp-access-token"
-              name="mp-prod-token-field"
-              type="password"
-              autoComplete="new-password"
-              spellCheck={false}
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-              placeholder="APP_USR-0000000000000000-..."
-              className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-sm text-slate-900 focus:border-sky-600 focus:outline-none"
-            />
-            <p className="text-xs text-slate-500">
-              Lo encuentras en Mercado Pago Developers → Tus integraciones →
-              Credenciales de producción. Se guarda encriptado y nunca vuelve a
-              mostrarse en pantalla.
-            </p>
-          </div>
+          <input
+            id="mp-access-token"
+            name="mp-prod-token-field"
+            type="password"
+            autoComplete="new-password"
+            spellCheck={false}
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="APP_USR-..."
+            className="w-full rounded-xl border border-slate-300 bg-white px-4 py-2.5 font-mono text-sm text-slate-900 focus:border-sky-600 focus:outline-none"
+          />
         ) : (
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs font-bold text-emerald-900">
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-900">
             <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
-            <span>
-              Access Token configurado y protegido en el servidor (oculto por
-              seguridad).
-            </span>
+            <span>Access Token configurado</span>
           </div>
         )}
 

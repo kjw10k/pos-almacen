@@ -394,17 +394,11 @@ export default function VentasPage() {
   return (
     <div className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6">
       {/* Cabecera y selector de fecha */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-        <div>
-          <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
-            <ReceiptText className="h-8 w-8 text-emerald-600" />
-            Historial y Estadísticas de Ventas
-          </h1>
-          <p className="mt-1 text-base text-slate-600">
-            Consolida automáticamente ventas sincronizadas en Neon y ventas
-            pendientes en este PC.
-          </p>
-        </div>
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+        <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
+          <ReceiptText className="h-7 w-7 text-emerald-600" />
+          Ventas
+        </h1>
 
         <div className="flex flex-wrap items-center gap-2">
           <div className="flex h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3">
@@ -475,20 +469,17 @@ export default function VentasPage() {
       )}
 
       {(!syncState.isOnline || cloudFetchError) && (
-        <div className="flex items-center gap-3 rounded-xl border border-orange-300 bg-orange-50 px-4 py-3 text-sm font-medium text-orange-950">
-          <WifiOff className="h-5 w-5 shrink-0 text-orange-600" />
-          <span>
-            {cloudFetchError ??
-              "Sin conexión con Neon: mostrando ventas respaldadas localmente en Dexie.js."}
-          </span>
+        <div className="flex items-center gap-2.5 rounded-xl border border-orange-300 bg-orange-50 px-4 py-2.5 text-sm font-semibold text-orange-950">
+          <WifiOff className="h-4 w-4 shrink-0 text-orange-600" />
+          <span>Sin conexión — mostrando ventas locales</span>
         </div>
       )}
 
       {/* Tarjetas de resumen tributario y medios de pago */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="text-sm font-bold uppercase tracking-wide text-slate-600">
-            Total Vendido (c/IVA)
+          <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+            Total Vendido
           </div>
           <div className="mt-1 text-3xl font-black text-slate-950 tabular-nums">
             {formatCLP(summary.totalGross)}
@@ -505,31 +496,25 @@ export default function VentasPage() {
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="text-sm font-bold uppercase tracking-wide text-slate-600">
-            Total Neto
+          <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+            Neto
           </div>
           <div className="mt-1 text-3xl font-black text-slate-900 tabular-nums">
             {formatCLP(summary.totalNet)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Cuadratura exacta CLP
-          </div>
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="text-sm font-bold uppercase tracking-wide text-slate-600">
-            IVA Débito Fiscal (19%)
+          <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+            IVA 19%
           </div>
           <div className="mt-1 text-3xl font-black text-emerald-700 tabular-nums">
             {formatCLP(summary.totalTax)}
           </div>
-          <div className="mt-1 text-xs text-slate-500">
-            Neto + IVA = {formatCLP(summary.totalNet + summary.totalTax)}
-          </div>
         </div>
 
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="text-sm font-bold uppercase tracking-wide text-slate-600">
+          <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
             Cuadratura de Caja
           </div>
           <div className="mt-2 space-y-1.5 text-xs">
@@ -584,12 +569,8 @@ export default function VentasPage() {
         {unifiedSales.length === 0 ? (
           <div className="p-12 text-center">
             <ReceiptText className="mx-auto h-10 w-10 text-slate-300" />
-            <p className="mt-2 text-sm font-bold text-slate-700">
-              No hay ventas registradas para esta fecha
-            </p>
-            <p className="mt-1 text-xs text-slate-500">
-              Las ventas que cobres en Caja aparecerán aquí al instante, incluso
-              sin internet.
+            <p className="mt-2 text-sm font-bold text-slate-600">
+              Sin ventas en esta fecha
             </p>
           </div>
         ) : (

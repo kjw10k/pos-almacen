@@ -746,17 +746,11 @@ export default function FiadosPage() {
   return (
     <div className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6">
       {/* Cabecera */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-        <div>
-          <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
-            <BookUser className="h-8 w-8 text-amber-600" />
-            Cuaderno Digital de Fiados
-          </h1>
-          <p className="mt-1 text-base text-slate-600">
-            Controla cuentas corrientes de vecinos, revisa qué llevaron cada día
-            y registra abonos directo a tu Caja del Día.
-          </p>
-        </div>
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+        <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
+          <BookUser className="h-7 w-7 text-amber-600" />
+          Fiados
+        </h1>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -768,10 +762,10 @@ export default function FiadosPage() {
               setImportRows([]);
               setImportModalOpen(true);
             }}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-slate-300 bg-white px-4 py-2.5 text-sm font-extrabold text-slate-800 hover:border-amber-500 hover:bg-amber-50 disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-800 hover:border-amber-500 hover:bg-amber-50 disabled:opacity-50"
           >
             <span aria-hidden="true">📥</span>
-            Importar Deudas / Clientes
+            Importar
           </button>
 
           <button
@@ -796,13 +790,9 @@ export default function FiadosPage() {
       </div>
 
       {!syncState.isOnline && (
-        <div className="flex items-center gap-3 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-sm font-semibold text-amber-950">
-          <WifiOff className="h-5 w-5 shrink-0 text-amber-600" />
-          <span>
-            Modo sin internet: puedes consultar los saldos guardados en este PC
-            y seguir cobrando fiados en <strong>Caja</strong>; registrar abonos
-            o importar requiere conexión con Neon.
-          </span>
+        <div className="flex items-center gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-950">
+          <WifiOff className="h-4 w-4 shrink-0 text-amber-600" />
+          <span>Sin internet — solo consulta (abonos requieren conexión)</span>
         </div>
       )}
 
@@ -826,10 +816,10 @@ export default function FiadosPage() {
       )}
 
       {/* KPIs */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <div className="rounded-2xl border-2 border-amber-300 bg-amber-50/70 p-4 shadow-2xs">
           <div className="text-xs font-extrabold uppercase tracking-wide text-amber-900">
-            Total Fiado por Cobrar
+            Por Cobrar
           </div>
           <div className="mt-1 text-3xl font-black text-amber-950 tabular-nums">
             {formatCLP(summary.totalOutstanding)}
@@ -837,7 +827,7 @@ export default function FiadosPage() {
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
           <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
-            Clientes con Deuda
+            Con Deuda
           </div>
           <div className="mt-1 text-3xl font-black text-slate-900 tabular-nums">
             {summary.customersWithDebt}
@@ -845,7 +835,7 @@ export default function FiadosPage() {
         </div>
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
           <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
-            Clientes Registrados
+            Clientes
           </div>
           <div className="mt-1 text-3xl font-black text-slate-900 tabular-nums">
             {summary.totalCustomers}
@@ -853,7 +843,7 @@ export default function FiadosPage() {
         </div>
         <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 shadow-2xs">
           <div className="text-xs font-extrabold uppercase tracking-wide text-emerald-900">
-            Abonos Cobrados Hoy
+            Abonos Hoy
           </div>
           <div className="mt-1 text-3xl font-black text-emerald-800 tabular-nums">
             {formatCLP(summary.paymentsTodayTotal)}

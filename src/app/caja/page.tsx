@@ -10,6 +10,7 @@ import {
   CreditCard,
   Loader2,
   Minus,
+  PackagePlus,
   Plus,
   Printer,
   Radio,
@@ -31,6 +32,7 @@ import {
   useState,
   type FormEvent,
 } from "react";
+import { registerStockEntryAction } from "@/actions/inventory";
 import { BarcodeCameraScanner } from "@/components/barcode-camera-scanner";
 import { MercadoPagoPointModal } from "@/components/mercadopago-point-modal";
 import {
@@ -52,6 +54,7 @@ import {
   checkoutSaleOffline,
   getLocalStoreConfig,
   posDb,
+  registerStockEntryOffline,
   saveLocalStoreConfig,
   upsertLocalCreditCustomer,
   type LocalCreditCustomer,
@@ -65,6 +68,7 @@ import {
 } from "@/lib/thermal-ticket";
 import {
   getSyncEngineState,
+  pullCatalogDelta,
   runSyncCycle,
   subscribeSyncEngine,
   type SyncEngineState,
@@ -185,6 +189,13 @@ export default function CajaPage() {
   const [cameraScannerOpen, setCameraScannerOpen] = useState(false);
   const [mpPointModalOpen, setMpPointModalOpen] = useState(false);
   const [switchingMpMode, setSwitchingMpMode] = useState(false);
+  const [restockModal, setRestockModal] = useState<{
+    product: LocalProduct;
+    desiredNextCartQty: number;
+  } | null>(null);
+  const [restockQtyInput, setRestockQtyInput] = useState("");
+  const [restockSaving, setRestockSaving] = useState(false);
+  const [restockError, setRestockError] = useState<string | null>(null);
   const [bulkModalProduct, setBulkModalProduct] = useState<LocalProduct | null>(
     null
   );
@@ -203,6 +214,7 @@ export default function CajaPage() {
   const cashInputRef = useRef<HTMLInputElement>(null);
   const mixedCashInputRef = useRef<HTMLInputElement>(null);
   const bulkInputRef = useRef<HTMLInputElement>(null);
+  const restockInputRef = useRef<HTMLInputElement>(null);
   const submittingRef = useRef(false);
   const soundOnRef = useRef(true);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -646,6 +658,135 @@ export default function CajaPage() {
     [flashFeedback]
   );
 
+  const openRestockModal = useCallback(
+    (product: LocalProduct, desiredNextCartQty: number) => {
+      setRestockModal({ product, desiredNextCartQty });
+      setRestockQtyInput("");
+      setRestockError(null);
+      setSuggestOpen(false);
+      setTimeout(() => {
+        restockInputRef.current?.focus();
+      }, 25);
+    },
+    []
+  );
+
+  const handleQuickRestockSubmit = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      if (!restockModal || restockSaving) return;
+
+      const { product, desiredNextCartQty } = restockModal;
+      const digits = restockQtyInput.replace(/[^\d]/g, "");
+      const addedQty = digits ? Number.parseInt(digits, 10) : 0;
+      const neededMin = Math.max(1, desiredNextCartQty - product.stock);
+
+      if (addedQty <= 0) {
+        setRestockError("Ingresa una cantidad mayor a 0.");
+        restockInputRef.current?.focus();
+        return;
+      }
+      if (product.stock + addedQty < desiredNextCartQty) {
+        setRestockError(
+          `Necesitas agregar al menos ${neededMin} ${neededMin === 1 ? "unidad" : "unidades"}.`
+        );
+        restockInputRef.current?.focus();
+        return;
+      }
+
+      setRestockSaving(true);
+      setRestockError(null);
+
+      try {
+        const shouldUseOffline = !syncState.isOnline || product.id < 0;
+        let syncedOnline = false;
+
+        if (!shouldUseOffline) {
+          try {
+            const res = await registerStockEntryAction({
+              productId: product.id,
+              movementType: "manual_entry",
+              quantityDelta: addedQty,
+              unitCostNet: null,
+              note: "Reposición rápida en Caja",
+            });
+            if (!res.ok) {
+              setRestockError(res.error ?? "No se pudo actualizar el stock.");
+              return;
+            }
+            const nextStock = res.data?.stock ?? product.stock + addedQty;
+            await posDb.products.update(product.id, {
+              stock: nextStock,
+              updatedAt: new Date().toISOString(),
+            });
+            syncedOnline = true;
+            void pullCatalogDelta();
+          } catch {
+            // Caída de red durante la petición: encolar offline
+          }
+        }
+
+        if (!syncedOnline) {
+          await registerStockEntryOffline({
+            productId: product.id,
+            payload: {
+              movementType: "manual_entry",
+              quantityDelta: addedQty,
+              unitCostNet: null,
+              note: "Reposición rápida en Caja",
+            },
+          });
+        }
+
+        // Sumar automáticamente el producto al carrito de venta
+        setCart((prev) => {
+          const exists = prev.find((l) => l.productId === product.id);
+          if (exists) {
+            return prev.map((l) =>
+              l.productId === product.id
+                ? {
+                    ...l,
+                    name: product.name,
+                    unitPriceGross: product.salePriceGross,
+                    quantity: desiredNextCartQty,
+                    lineTotalGrossOverride: undefined,
+                  }
+                : l
+            );
+          }
+          return [
+            ...prev,
+            {
+              productId: product.id,
+              name: product.name,
+              barcode: product.barcode,
+              unitPriceGross: product.salePriceGross,
+              quantity: desiredNextCartQty,
+              isBulk: false,
+              unlimitedStock: false,
+            },
+          ];
+        });
+
+        setLastTouchedProductId(product.id);
+        setRestockModal(null);
+        setRestockQtyInput("");
+        flashFeedback(
+          "success",
+          `+${addedQty} stock · ${product.name} al carrito`
+        );
+        searchInputRef.current?.focus();
+      } catch (err) {
+        setRestockError(
+          err instanceof Error ? err.message : "No se pudo reponer el stock."
+        );
+      } finally {
+        setRestockSaving(false);
+      }
+    },
+    [restockModal, restockQtyInput, restockSaving, syncState.isOnline, flashFeedback]
+  );
+
   const addProductToCart = useCallback(
     (product: LocalProduct) => {
       const isUnlimited = Boolean(product.unlimitedStock);
@@ -658,21 +799,9 @@ export default function CajaPage() {
       }
 
       const currentQty = cartQtyByProduct.get(product.id) ?? 0;
-      if (!isUnlimited) {
-        if (product.stock <= 0) {
-          flashFeedback(
-            "error",
-            `Sin stock disponible para "${product.name}".`
-          );
-          return;
-        }
-        if (currentQty + 1 > product.stock) {
-          flashFeedback(
-            "error",
-            `Stock máximo local alcanzado para "${product.name}" (${product.stock} un.).`
-          );
-          return;
-        }
+      if (!isUnlimited && (product.stock <= 0 || currentQty + 1 > product.stock)) {
+        openRestockModal(product, currentQty + 1);
+        return;
       }
 
       setCart((prev) => {
@@ -713,7 +842,7 @@ export default function CajaPage() {
       );
       searchInputRef.current?.focus();
     },
-    [cart, cartQtyByProduct, flashFeedback, openBulkWeightModal]
+    [cart, cartQtyByProduct, flashFeedback, openBulkWeightModal, openRestockModal]
   );
 
   const updateCartQuantity = useCallback(
@@ -728,7 +857,7 @@ export default function CajaPage() {
       if (!isBulk && !Number.isInteger(nextQuantity)) {
         flashFeedback(
           "error",
-          "Los productos unitarios solo aceptan cantidades enteras (sin decimales)."
+          "Solo cantidades enteras para este producto."
         );
         return;
       }
@@ -745,10 +874,14 @@ export default function CajaPage() {
       if (!isUnlimited) {
         const required = isBulk ? Math.ceil(normalizedQty) : normalizedQty;
         if (required > maxStock) {
-          flashFeedback(
-            "error",
-            `Stock máximo disponible para "${product?.name ?? "producto"}": ${maxStock} ${isBulk ? "kg" : "un."}.`
-          );
+          if (product && !isBulk) {
+            openRestockModal(product, normalizedQty);
+          } else {
+            flashFeedback(
+              "error",
+              `Stock máximo: ${maxStock} ${isBulk ? "kg" : "un."}.`
+            );
+          }
           return;
         }
       }
@@ -766,7 +899,7 @@ export default function CajaPage() {
       );
       setLastTouchedProductId(productId);
     },
-    [productsById, flashFeedback]
+    [productsById, flashFeedback, openRestockModal]
   );
 
   const removeCartLine = useCallback((productId: number) => {
@@ -1040,6 +1173,15 @@ export default function CajaPage() {
         return;
       }
 
+      if (restockModal) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setRestockModal(null);
+          searchInputRef.current?.focus();
+        }
+        return;
+      }
+
       if (bulkModalProduct) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -1117,6 +1259,7 @@ export default function CajaPage() {
   }, [
     completedSale,
     mpPointModalOpen,
+    restockModal,
     bulkModalProduct,
     cart,
     paymentMethod,
@@ -1487,15 +1630,11 @@ export default function CajaPage() {
           {cart.length === 0 ? (
             <div className="flex min-h-64 flex-col items-center justify-center rounded-3xl border-2 border-dashed border-slate-300 bg-white px-6 py-12 text-center">
               <Barcode
-                className="h-16 w-16 stroke-[1.5] text-slate-400"
+                className="h-14 w-14 stroke-[1.5] text-slate-300"
                 aria-hidden="true"
               />
-              <p className="mt-4 text-2xl font-black text-ink">
-                Escanea el primer producto
-              </p>
-              <p className="mt-1.5 max-w-md text-base text-slate-600">
-                Apunta la pistola al código de barras. Si no tiene código,
-                escribe el nombre arriba y elige de la lista.
+              <p className="mt-3 text-xl font-black text-ink">
+                Escanea o busca un producto
               </p>
             </div>
           ) : (
@@ -1532,7 +1671,7 @@ export default function CajaPage() {
                       <p className="mt-0.5 text-sm text-slate-600 tabular-nums">
                         {line.isBulk
                           ? `${formatCLP(line.unitPriceGross)} /kg · ${formatWeightKg(line.quantity)} kg`
-                          : `${formatCLP(line.unitPriceGross)} c/u · IVA incluido`}
+                          : `${formatCLP(line.unitPriceGross)} c/u`}
                       </p>
                     </div>
 
@@ -1605,11 +1744,10 @@ export default function CajaPage() {
                         />
                         <button
                           type="button"
-                          disabled={!isUnlimited && line.quantity >= maxStock}
                           onClick={() =>
                             updateCartQuantity(line.productId, line.quantity + 1)
                           }
-                          className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-ink hover:bg-slate-100 active:bg-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-ink hover:bg-slate-100 active:bg-slate-200"
                           aria-label={`Sumar una unidad de ${line.name}`}
                         >
                           <Plus className="h-5 w-5" aria-hidden="true" />
@@ -1854,11 +1992,7 @@ export default function CajaPage() {
 
           {/* Tarjeta: Débito / Crédito */}
           {paymentMethod === "card" && (
-            <div className="space-y-2.5 rounded-2xl border-2 border-slate-200 bg-canvas p-3.5">
-              <div className="flex items-center justify-between text-sm font-bold text-slate-700">
-                <span>Tipo de tarjeta</span>
-                <span className="text-emerald-800">Total exacto, sin vuelto</span>
-              </div>
+            <div className="rounded-2xl border-2 border-slate-200 bg-canvas p-3">
               <div className="grid grid-cols-2 gap-2.5">
                 {(["debit", "credit"] as const).map((ct) => {
                   const active = cardType === ct;
@@ -1973,26 +2107,20 @@ export default function CajaPage() {
               {totalGross > 0 && parsedMixedCash >= totalGross ? (
                 <div
                   role="alert"
-                  className="rounded-xl border-2 border-red-300 bg-red-50 px-3.5 py-2.5 text-sm font-bold text-red-800"
+                  className="rounded-xl border-2 border-red-300 bg-red-50 px-3.5 py-2 text-sm font-bold text-red-800"
                 >
-                  El efectivo debe ser menor al total ({formatCLP(totalGross)}).
-                  Si cubre todo, usa el botón Efectivo.
+                  Debe ser menor a {formatCLP(totalGross)}
                 </div>
               ) : totalGross > 0 && parsedMixedCash > 0 ? (
                 <div className="flex items-center justify-between gap-2 rounded-xl border-2 border-sky-600 bg-sky-50 px-4 py-2.5 text-sky-950">
                   <span className="text-sm font-bold">
-                    Resto en tarjeta ({CARD_TYPE_LABELS[cardType]})
+                    Saldo {CARD_TYPE_LABELS[cardType]}
                   </span>
                   <span className="text-3xl leading-tight font-black text-sky-900 tabular-nums">
                     {formatCLP(mixedCardRemaining)}
                   </span>
                 </div>
-              ) : (
-                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-sm font-semibold text-amber-950">
-                  Ingresa cuánto paga en efectivo (más de $0 y menos de{" "}
-                  {formatCLP(totalGross)}).
-                </div>
-              )}
+              ) : null}
             </div>
           )}
 
@@ -2154,15 +2282,12 @@ export default function CajaPage() {
                 ¡Venta Registrada!
               </h2>
               <p className="mt-1 text-sm font-medium text-slate-600">
-                {formatTimeCL(completedSale.soldAt)} •{" "}
+                {formatTimeCL(completedSale.soldAt)} ·{" "}
                 {formatPaymentMethodDetail(
                   completedSale.paymentMethod,
                   completedSale.cardType
-                )}{" "}
-                •{" "}
-                {syncState.isOnline
-                  ? "Sincronizando con Neon en segundo plano"
-                  : "Guardada offline en este PC (se subirá al volver la red)"}
+                )}
+                {!syncState.isOnline ? " · Offline" : ""}
               </p>
               {completedSale.mpReceiptIssued && (
                 <div className="mt-2 inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-extrabold text-emerald-900">
@@ -2544,6 +2669,139 @@ export default function CajaPage() {
                     className="h-12 cursor-pointer rounded-xl bg-emerald-600 text-base font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
                   >
                     Agregar (Enter)
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Modal Sin Stock — Reposición Rápida directa en Caja (online + offline) */}
+      {restockModal && (() => {
+        const { product, desiredNextCartQty } = restockModal;
+        const neededMin = Math.max(1, desiredNextCartQty - product.stock);
+        const parsedAdd = restockQtyInput
+          ? Number.parseInt(restockQtyInput.replace(/[^\d]/g, ""), 10) || 0
+          : 0;
+        const canSubmitRestock =
+          !restockSaving &&
+          parsedAdd > 0 &&
+          product.stock + parsedAdd >= desiredNextCartQty;
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="restock-modal-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-[1px]"
+          >
+            <div className="w-full max-w-md overflow-hidden rounded-3xl bg-white shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-200 bg-slate-900 px-5 py-4 text-white">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-400 text-slate-950">
+                    <PackagePlus className="h-5 w-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2
+                      id="restock-modal-title"
+                      className="truncate text-base font-black leading-tight"
+                    >
+                      Sin stock disponible — {product.name}
+                    </h2>
+                    <p className="text-xs font-semibold text-slate-300 tabular-nums">
+                      Stock actual: {product.stock} un.
+                      {neededMin > 1 ? ` · Faltan ${neededMin} un.` : ""}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRestockModal(null);
+                    searchInputRef.current?.focus();
+                  }}
+                  className="cursor-pointer rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+                  aria-label="Cerrar"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form
+                onSubmit={(e) => void handleQuickRestockSubmit(e)}
+                className="space-y-4 p-5"
+              >
+                <label
+                  htmlFor="quick-restock-qty"
+                  className="block text-sm font-bold text-slate-800"
+                >
+                  ¿Cuántas unidades deseas agregar al inventario ahora?
+                </label>
+
+                <input
+                  id="quick-restock-qty"
+                  ref={restockInputRef}
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={restockQtyInput}
+                  onChange={(e) => {
+                    setRestockQtyInput(e.target.value.replace(/[^\d]/g, ""));
+                    if (restockError) setRestockError(null);
+                  }}
+                  placeholder={`Ej. ${Math.max(10, neededMin)}`}
+                  className="h-16 w-full rounded-2xl border-2 border-slate-900 bg-white px-4 text-center text-4xl font-black text-slate-950 tabular-nums focus:border-emerald-600 focus:outline-none focus:ring-4 focus:ring-emerald-500/20"
+                />
+
+                <div className="grid grid-cols-3 gap-2">
+                  {[6, 12, 24].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => {
+                        setRestockQtyInput(String(preset));
+                        setRestockError(null);
+                        restockInputRef.current?.focus();
+                      }}
+                      className={`h-12 cursor-pointer rounded-xl border-2 text-base font-black tabular-nums transition-colors ${
+                        parsedAdd === preset
+                          ? "border-emerald-600 bg-emerald-50 text-emerald-900"
+                          : "border-slate-200 bg-slate-50 text-slate-900 hover:border-slate-400"
+                      }`}
+                    >
+                      +{preset}
+                    </button>
+                  ))}
+                </div>
+
+                {restockError && (
+                  <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-bold text-red-700">
+                    {restockError}
+                  </p>
+                )}
+
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    disabled={restockSaving}
+                    onClick={() => {
+                      setRestockModal(null);
+                      searchInputRef.current?.focus();
+                    }}
+                    className="h-12 cursor-pointer rounded-xl border-2 border-slate-300 bg-white text-sm font-extrabold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={!canSubmitRestock}
+                    className="flex h-12 cursor-pointer items-center justify-center gap-1.5 rounded-xl bg-emerald-600 px-3 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-500"
+                  >
+                    {restockSaving ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : null}
+                    Agregar stock y sumar al carrito
                   </button>
                 </div>
               </form>

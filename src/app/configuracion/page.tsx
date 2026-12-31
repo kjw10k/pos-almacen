@@ -284,24 +284,15 @@ export default function ConfiguracionPage() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-6 p-4 sm:p-6">
-      <div>
-        <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
-          <Settings className="h-7 w-7 text-emerald-600" />
-          Configuración del Almacén y Ticket
-        </h1>
-        <p className="mt-1 text-base text-slate-600">
-          Personaliza los datos de tu negocio para la barra superior y el
-          comprobante térmico de caja (58mm / 80mm).
-        </p>
-      </div>
+      <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
+        <Settings className="h-7 w-7 text-emerald-600" />
+        Configuración
+      </h1>
 
       {!syncState.isOnline && (
-        <div className="flex items-center gap-3 rounded-xl border-2 border-orange-300 bg-orange-50 px-4 py-3 text-sm font-medium text-orange-950">
-          <WifiOff className="h-5 w-5 shrink-0 text-orange-600" />
-          <span>
-            Modo sin internet: puedes ver tus datos guardados y probar la
-            impresión, pero editar requiere conexión con Neon.
-          </span>
+        <div className="flex items-center gap-2.5 rounded-xl border border-orange-300 bg-orange-50 px-4 py-2.5 text-sm font-semibold text-orange-950">
+          <WifiOff className="h-4 w-4 shrink-0 text-orange-600" />
+          <span>Sin internet — guardar cambios requiere conexión</span>
         </div>
       )}
 
@@ -443,7 +434,7 @@ export default function ConfiguracionPage() {
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-extrabold uppercase tracking-wide text-slate-700">
                 <Palette className="h-4 w-4 text-emerald-600" />
-                Identidad Visual (Logo y Color Principal)
+                Logo y Color
               </div>
               {logoUrl && !logoOptimizationNotice && (
                 <span className="text-[11px] font-semibold text-slate-500">
@@ -590,7 +581,7 @@ export default function ConfiguracionPage() {
 
             <div>
               <span className="mb-1.5 block text-xs font-semibold text-slate-600">
-                Color principal (barra superior y pantalla de ingreso):
+                Color principal
               </span>
               <div className="flex flex-wrap items-center gap-2">
                 {BRAND_COLOR_PRESETS.map((preset) => {

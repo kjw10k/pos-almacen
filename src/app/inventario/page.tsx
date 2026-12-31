@@ -5,6 +5,8 @@ import {
   AlertTriangle,
   ArrowDownUp,
   Barcode,
+  ChevronDown,
+  ChevronUp,
   Clock,
   FileText,
   History,
@@ -125,6 +127,10 @@ export default function InventarioPage() {
   const [formDepartment, setFormDepartment] = useState("");
   const [formFamilyGroup, setFormFamilyGroup] = useState("");
   const [formCostNet, setFormCostNet] = useState("");
+  const [formCostInputMode, setFormCostInputMode] = useState<"net" | "gross">(
+    "net"
+  );
+  const [formAdvancedOpen, setFormAdvancedOpen] = useState(false);
   const [formSalePriceGross, setFormSalePriceGross] = useState("");
   const [formPricingMode, setFormPricingMode] = useState<PricingMode>("margin");
   const [formTargetMarginPercent, setFormTargetMarginPercent] = useState("30");
@@ -487,6 +493,8 @@ export default function InventarioPage() {
     setFormDepartment(filterMode === "perishables" ? "Frutas y Verduras" : "");
     setFormFamilyGroup("");
     setFormCostNet("");
+    setFormCostInputMode("net");
+    setFormAdvancedOpen(false);
     setFormSalePriceGross("");
     setFormPricingMode("margin");
     setFormTargetMarginPercent("30");
@@ -508,6 +516,8 @@ export default function InventarioPage() {
     setFormDepartment(product.department ?? "");
     setFormFamilyGroup(product.familyGroup ?? "");
     setFormCostNet(String(product.costNet));
+    setFormCostInputMode("net");
+    setFormAdvancedOpen(false);
     setFormSalePriceGross(String(product.salePriceGross));
     setFormPricingMode(product.pricingMode ?? "margin");
     setFormTargetMarginPercent(String(product.targetMarginPercent ?? 30));
@@ -772,7 +782,11 @@ export default function InventarioPage() {
       }
     }
 
-    const costNet = parseIntField(formCostNet);
+    const rawCostEntered = parseIntField(formCostNet);
+    const costNet =
+      formCostInputMode === "gross"
+        ? breakdownGrossCLP(rawCostEntered).netAmount
+        : rawCostEntered;
     const salePriceGross = parseIntField(formSalePriceGross);
     const minStock = parseIntField(formMinStock);
     const rawMarginPercent = parseIntField(formTargetMarginPercent);
@@ -1179,9 +1193,12 @@ export default function InventarioPage() {
   }
 
   // Vista previa tributaria en vivo dentro del modal de producto
-  const previewCostNet = parseIntField(formCostNet);
+  const rawCostEntered = parseIntField(formCostNet);
+  const previewCostNet =
+    formCostInputMode === "gross"
+      ? breakdownGrossCLP(rawCostEntered).netAmount
+      : rawCostEntered;
   const previewSaleGross = parseIntField(formSalePriceGross);
-  const previewTax = breakdownGrossCLP(previewSaleGross);
   const previewMargin = calculateSurchargeOverGrossCost(
     previewCostNet,
     previewSaleGross
@@ -1208,27 +1225,16 @@ export default function InventarioPage() {
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6">
-      {/* Banner explícito de modo Offline activo (100% operativo en Dexie.js) */}
+      {/* Banner conciso de modo Offline */}
       {isEffectivelyOffline && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border-2 border-amber-300 bg-amber-50 px-4 py-3 text-amber-950">
-          <div className="flex items-start gap-3">
-            <WifiOff className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
-            <div className="text-sm">
-              <span className="font-extrabold">
-                Modo Offline activo (Sin internet):
-              </span>{" "}
-              Puedes crear productos nuevos, editar precios, ingresar stock y
-              tomar/encolar fotos de facturas normalmente. Todo se refleja al
-              instante en <strong>Caja</strong> y se sincronizará con Neon
-              automáticamente (antes que las ventas) apenas vuelva la conexión.
-            </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-sm font-semibold text-amber-950">
+          <div className="flex items-center gap-2">
+            <WifiOff className="h-4 w-4 shrink-0 text-amber-600" />
+            <span>Sin internet — cambios guardados localmente</span>
           </div>
           {pendingInventoryCount > 0 && (
-            <span className="rounded-full bg-amber-200 px-3 py-1 text-xs font-extrabold text-amber-950">
-              {pendingInventoryCount}{" "}
-              {pendingInventoryCount === 1
-                ? "cambio de inventario en cola"
-                : "cambios de inventario en cola"}
+            <span className="rounded-full bg-amber-200 px-2.5 py-0.5 text-xs font-extrabold text-amber-950">
+              {pendingInventoryCount} pendiente{pendingInventoryCount === 1 ? "" : "s"}
             </span>
           )}
         </div>
@@ -1266,18 +1272,12 @@ export default function InventarioPage() {
         </div>
       )}
 
-      {/* Cabecera + KPIs */}
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
-        <div>
-          <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
-            <Package className="h-8 w-8 text-emerald-600" />
-            Inventario y Catálogo
-          </h1>
-          <p className="mt-1 text-base text-slate-600">
-            Costos netos (sin IVA), precios de venta con IVA 19% y control de
-            stock atómico con Kardex en Neon.
-          </p>
-        </div>
+      {/* Cabecera limpia */}
+      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+        <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
+          <Package className="h-7 w-7 text-emerald-600" />
+          Inventario
+        </h1>
 
         <div className="flex flex-wrap items-center gap-2">
           <button
@@ -1286,21 +1286,10 @@ export default function InventarioPage() {
               setActiveQueuedInvoice(null);
               setInvoiceModalOpen(true);
             }}
-            title={
-              isEffectivelyOffline
-                ? "Sin internet: toma o sube fotos de facturas para encolarlas y procesarlas luego con Gemini"
-                : "Escanear factura de proveedor con IA"
-            }
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-5 py-3 text-sm font-black text-white shadow-md transition-colors hover:bg-slate-800"
+            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-black text-white shadow-xs transition-colors hover:bg-slate-800"
           >
-            <span className="text-base leading-none" aria-hidden="true">
-              📸
-            </span>
-            <span>
-              {isEffectivelyOffline
-                ? "Encolar Factura (Offline)"
-                : "Escanear Factura"}
-            </span>
+            <span aria-hidden="true">📸</span>
+            <span>{isEffectivelyOffline ? "Encolar Factura" : "Factura IA"}</span>
             {queuedInvoices.length > 0 && (
               <span className="rounded-full bg-amber-400 px-2 py-0.5 text-xs font-black text-slate-950">
                 {queuedInvoices.length}
@@ -1312,41 +1301,26 @@ export default function InventarioPage() {
             type="button"
             disabled={!isOnline}
             onClick={() => setImportModalOpen(true)}
-            title={
-              isOnline
-                ? "Importar productos desde archivo Excel (.xlsx) o CSV (compatible con eleventa)"
-                : "Requiere conexión a internet para importar catálogo"
-            }
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-slate-300 bg-white px-3.5 py-3 text-sm font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span aria-hidden="true">📥</span>
-            <span>Importar Excel / CSV (eleventa)</span>
+            <span>Importar Excel</span>
           </button>
 
           <button
             type="button"
             disabled={!isOnline || (products?.length ?? 0) === 0}
             onClick={() => setStandardizeModalOpen(true)}
-            title={
-              isOnline
-                ? "Estandarizar nombres del catálogo con IA"
-                : "Requiere conexión a internet para usar IA"
-            }
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-indigo-200 bg-indigo-50 px-3.5 py-3 text-sm font-extrabold text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-sm font-bold text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <span aria-hidden="true">✨</span>
-            <span>Ordenar Nombres con IA</span>
+            <span>Ordenar IA</span>
           </button>
 
           <button
             type="button"
             onClick={openCreateModal}
-            title={
-              isEffectivelyOffline
-                ? "Crear producto nuevo offline (disponible de inmediato en Caja)"
-                : "Crear un nuevo producto en Neon"
-            }
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2.5 text-sm font-extrabold text-white shadow-xs hover:bg-emerald-700"
           >
             <Plus className="h-4 w-4" />
             Nuevo Producto
@@ -1857,7 +1831,7 @@ export default function InventarioPage() {
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
-              <tr className="border-b-2 border-slate-200 bg-slate-100 text-sm font-extrabold uppercase tracking-wide text-slate-700">
+              <tr className="border-b-2 border-slate-200 bg-slate-100 text-xs font-extrabold uppercase tracking-wide text-slate-600">
                 <th className="w-10 px-3 py-3 text-center">
                   <input
                     type="checkbox"
@@ -1867,12 +1841,12 @@ export default function InventarioPage() {
                     className="h-4 w-4 cursor-pointer rounded accent-emerald-600"
                   />
                 </th>
-                <th className="px-4 py-3">Código de Barras</th>
+                <th className="px-4 py-3">Código</th>
                 <th className="px-4 py-3">Producto</th>
-                <th className="px-4 py-3 text-right">Costo Neto</th>
-                <th className="px-4 py-3 text-right">Venta c/IVA 19%</th>
-                <th className="px-4 py-3 text-right">Recargo y Ganancia</th>
-                <th className="px-4 py-3 text-center">Stock Actual</th>
+                <th className="px-4 py-3 text-right">Costo</th>
+                <th className="px-4 py-3 text-right">Venta</th>
+                <th className="px-4 py-3 text-right">Margen</th>
+                <th className="px-4 py-3 text-center">Stock</th>
                 <th className="px-4 py-3 text-right">Acciones</th>
               </tr>
             </thead>
@@ -1961,25 +1935,14 @@ export default function InventarioPage() {
                           )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                          {pricingMode === "fixed_suggested" ? (
-                            <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                              <Lock className="h-2.5 w-2.5" />
-                              Precio Sugerido Fijo
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-bold text-slate-600">
-                              <Percent className="h-2.5 w-2.5" />
-                              Recargo +{targetMargin}%
-                            </span>
-                          )}
                           <button
                             type="button"
                             disabled={togglingBulkId === product.id}
                             onClick={() => void handleToggleBulkMode(product)}
                             title={
                               product.isBulk
-                                ? "Clic para cambiar a venta Por Unidad Entera"
-                                : "Clic para cambiar a venta Por Kilo (Granel / Balanza)"
+                                ? "Cambiar a Por Unidad"
+                                : "Cambiar a Por Kilo (kg)"
                             }
                             className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold transition-colors disabled:opacity-50 ${
                               product.isBulk
@@ -1990,22 +1953,21 @@ export default function InventarioPage() {
                             {product.isBulk ? (
                               <>
                                 <Scale className="h-2.5 w-2.5" />
-                                Por Kilo (kg)
+                                Por Kilo
                               </>
                             ) : (
-                              <>1u Por Unidad</>
+                              <>Unidad</>
                             )}
                           </button>
-                          {product.department && (
-                            <span className="inline-flex items-center gap-1 rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-bold text-sky-900">
-                              <Tag className="h-2.5 w-2.5" />
-                              {product.department}
+                          {pricingMode === "fixed_suggested" && (
+                            <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                              <Lock className="h-2.5 w-2.5" />
+                              Fijo
                             </span>
                           )}
-                          {product.familyGroup && (
-                            <span className="inline-flex items-center gap-1 rounded bg-purple-100 px-1.5 py-0.5 text-[10px] font-bold text-purple-900">
-                              <Layers className="h-2.5 w-2.5" />
-                              {product.familyGroup}
+                          {product.department && (
+                            <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                              {product.department}
                             </span>
                           )}
                           {!product.isActive && (
@@ -2050,14 +2012,9 @@ export default function InventarioPage() {
 
                       <td className="px-4 py-3 text-center">
                         {product.unlimitedStock ? (
-                          <div className="flex flex-col items-center gap-0.5">
-                            <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-3 py-0.5 text-xs font-black text-blue-800">
-                              ∞ Ilimitado
-                            </span>
-                            <span className="text-[10px] font-semibold text-slate-400">
-                              {product.isBulk ? "Granel (kg)" : "Perecible (un.)"}
-                            </span>
-                          </div>
+                          <span className="inline-flex items-center gap-1 rounded-full bg-blue-100 px-3 py-0.5 text-xs font-black text-blue-800">
+                            ∞ Ilimitado
+                          </span>
                         ) : (
                           <div className="flex flex-col items-center gap-0.5">
                             <span
@@ -2066,14 +2023,11 @@ export default function InventarioPage() {
                               {product.stock <= product.minStock && (
                                 <AlertTriangle className="h-3 w-3" />
                               )}
-                              {product.stock} un.
-                            </span>
-                            <span className="text-[11px] text-slate-400 tabular-nums">
-                              mín {product.minStock}
+                              {product.stock}
                             </span>
                             {pendingQty > 0 && (
                               <span className="rounded bg-orange-100 px-1.5 py-0.5 text-[10px] font-bold text-orange-800">
-                                {pendingQty} en cola offline
+                                -{pendingQty} offline
                               </span>
                             )}
                           </div>
@@ -2169,469 +2123,338 @@ export default function InventarioPage() {
       </div>
       )}
 
-      {/* MODAL 1: Crear / Editar Producto */}
-      {productModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
-          <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
-              <h2 className="text-base font-extrabold text-slate-900">
-                {editingProduct ? "Editar Producto" : "Nuevo Producto"}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setProductModalOpen(false)}
-                className="cursor-pointer rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
+      {/* MODAL 1: Formulario Compacto Crear / Editar Producto (6 datos esenciales + Opciones avanzadas colapsadas) */}
+      {productModalOpen && (() => {
+        const saleType: "unit" | "bulk" | "perishable_unit" = formIsBulk
+          ? "bulk"
+          : formUnlimitedStock
+            ? "perishable_unit"
+            : "unit";
 
-            <form onSubmit={handleProductSubmit} className="space-y-4 p-5">
-              {formError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-                  {formError}
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
+            <div className="max-h-[92vh] w-full max-w-lg overflow-y-auto rounded-2xl bg-white shadow-2xl">
+              <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
+                <h2 className="text-lg font-black text-slate-900">
+                  {editingProduct ? "Editar Producto" : "Nuevo Producto"}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setProductModalOpen(false)}
+                  className="cursor-pointer rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              </div>
+
+              <form onSubmit={handleProductSubmit} className="space-y-4 p-5">
+                {formError && (
+                  <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs font-bold text-red-700">
+                    {formError}
+                  </div>
+                )}
+
+                {/* 1. Tipo de venta (3 opciones claras) */}
+                <div>
+                  <label className="mb-1.5 block text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                    Tipo de venta
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(
+                      [
+                        {
+                          id: "unit",
+                          emoji: "📦",
+                          label: "Unidad",
+                          sub: "Stock normal",
+                        },
+                        {
+                          id: "bulk",
+                          emoji: "⚖️",
+                          label: "Granel / Kilo",
+                          sub: "∞ Ilimitado",
+                        },
+                        {
+                          id: "perishable_unit",
+                          emoji: "🥬",
+                          label: "Perecible Un.",
+                          sub: "∞ Ilimitado",
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = saleType === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            if (opt.id === "unit") {
+                              setFormUnlimitedStock(false);
+                              setFormIsBulk(false);
+                            } else if (opt.id === "bulk") {
+                              setFormUnlimitedStock(true);
+                              setFormIsBulk(true);
+                            } else {
+                              setFormUnlimitedStock(true);
+                              setFormIsBulk(false);
+                            }
+                          }}
+                          className={`flex cursor-pointer flex-col items-center rounded-xl border-2 px-2 py-2.5 text-center transition-colors ${
+                            active
+                              ? "border-emerald-600 bg-emerald-50 text-emerald-950"
+                              : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
+                          }`}
+                        >
+                          <span className="text-lg leading-none" aria-hidden="true">
+                            {opt.emoji}
+                          </span>
+                          <span className="mt-1 text-xs font-black">
+                            {opt.label}
+                          </span>
+                          <span className="text-[10px] font-semibold text-slate-500">
+                            {opt.sub}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              )}
 
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Código de Barras (opcional para pan/granel)
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={formBarcode}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setFormBarcode(val);
-                      if (isOnline) {
-                        triggerManualOffLookup(val, false);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      // Evita enviar el formulario al escanear código con pistola USB
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        const clean = formBarcode.trim();
-                        setFormBarcode(clean);
+                {/* 2. Código de barras */}
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Código de barras
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      value={formBarcode}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setFormBarcode(val);
                         if (isOnline) {
-                          triggerManualOffLookup(clean, true);
-                        }
-                      }
-                    }}
-                    placeholder="Ej. 7801610001622"
-                    className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm focus:border-emerald-600 focus:outline-none"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setBarcodeScannerOpen(true)}
-                    title="Escanear código de barras con la cámara trasera"
-                    className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-xs font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
-                  >
-                    <span aria-hidden="true">📷</span>
-                    <span>Escanear</span>
-                  </button>
-                </div>
-
-                {duplicateBarcodeOwner && (
-                  <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs font-bold text-red-800">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600" />
-                    <span>
-                      Código duplicado: ya pertenece a{" "}
-                      <strong>&ldquo;{duplicateBarcodeOwner.name}&rdquo;</strong>.
-                    </span>
-                  </div>
-                )}
-
-                {offLoading && (
-                  <div className="mt-1.5 flex items-center gap-1.5 text-xs font-medium text-slate-500">
-                    <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
-                    Consultando Open Food Facts...
-                  </div>
-                )}
-
-                {offSuggestedName && (
-                  <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs text-emerald-950">
-                    <span className="flex items-center gap-1.5">
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
-                      <span>
-                        Open Food Facts: <strong>{offSuggestedName}</strong>
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setFormName(offSuggestedName)}
-                      className="cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-extrabold text-white hover:bg-emerald-700"
-                    >
-                      Usar este nombre
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Nombre del Producto *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={formName}
-                  onChange={(e) => setFormName(e.target.value)}
-                  placeholder="Ej. Coca-Cola Original 1.5 L"
-                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-emerald-600 focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Departamento / Categoría
-                  </label>
-                  <input
-                    type="text"
-                    list="existing-departments-datalist"
-                    maxLength={80}
-                    value={formDepartment}
-                    onChange={(e) => setFormDepartment(e.target.value)}
-                    placeholder="Ej. Bebidas, Abarrotes, Lácteos"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-sky-600 focus:outline-none"
-                  />
-                  <datalist id="existing-departments-datalist">
-                    {existingDepartments.map((dep) => (
-                      <option key={dep} value={dep} />
-                    ))}
-                  </datalist>
-                </div>
-
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Familia de Producto (opcional)
-                  </label>
-                  <input
-                    type="text"
-                    list="existing-families-datalist"
-                    maxLength={120}
-                    value={formFamilyGroup}
-                    onChange={(e) => setFormFamilyGroup(e.target.value)}
-                    placeholder="Ej. Coca-Cola 3 L"
-                    className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm focus:border-purple-600 focus:outline-none"
-                  />
-                  <datalist id="existing-families-datalist">
-                    {existingFamilies.map((fam) => (
-                      <option key={fam} value={fam} />
-                    ))}
-                  </datalist>
-                </div>
-              </div>
-
-              {/* Regla de Precio por Producto (pricing_mode + target_margin_percent) */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-extrabold text-slate-700">
-                    Regla de Precio del Producto
-                  </span>
-                  <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setFormPricingMode("margin");
-                        const costVal = parseIntField(formCostNet);
-                        const marginVal = parseIntField(formTargetMarginPercent);
-                        if (costVal > 0) {
-                          setFormSalePriceGross(
-                            String(
-                              calculateSuggestedGrossFromMarginCLP(
-                                costVal,
-                                marginVal
-                              )
-                            )
-                          );
+                          triggerManualOffLookup(val, false);
                         }
                       }}
-                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-extrabold transition-colors ${
-                        formPricingMode === "margin"
-                          ? "bg-emerald-600 text-white"
-                          : "text-slate-600 hover:text-slate-900"
-                      }`}
-                    >
-                      <Percent className="h-3 w-3" />
-                      Por Recargo
-                    </button>
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          const clean = formBarcode.trim();
+                          setFormBarcode(clean);
+                          if (isOnline) {
+                            triggerManualOffLookup(clean, true);
+                          }
+                        }
+                      }}
+                      placeholder="Escanea o escribe (opcional)"
+                      className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm focus:border-emerald-600 focus:outline-none"
+                    />
                     <button
                       type="button"
-                      onClick={() => setFormPricingMode("fixed_suggested")}
-                      className={`inline-flex cursor-pointer items-center gap-1 rounded-md px-2.5 py-1 text-xs font-extrabold transition-colors ${
-                        formPricingMode === "fixed_suggested"
-                          ? "bg-amber-600 text-white"
-                          : "text-slate-600 hover:text-slate-900"
-                      }`}
+                      onClick={() => setBarcodeScannerOpen(true)}
+                      className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
                     >
-                      <Lock className="h-3 w-3" />
-                      Precio Sugerido Fijo
+                      <span aria-hidden="true">📷</span>
+                      <span>Cámara</span>
                     </button>
                   </div>
+
+                  {duplicateBarcodeOwner && (
+                    <div className="mt-1.5 flex items-center gap-1.5 rounded-lg bg-red-50 px-3 py-1.5 text-xs font-bold text-red-800">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-600" />
+                      <span>Ya usado por &ldquo;{duplicateBarcodeOwner.name}&rdquo;</span>
+                    </div>
+                  )}
+
+                  {offLoading && (
+                    <div className="mt-1.5 flex items-center gap-1.5 text-xs text-slate-500">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-600" />
+                      Buscando producto...
+                    </div>
+                  )}
+
+                  {offSuggestedName && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-950">
+                      <span className="truncate font-bold">{offSuggestedName}</span>
+                      <button
+                        type="button"
+                        onClick={() => setFormName(offSuggestedName)}
+                        className="shrink-0 cursor-pointer rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-extrabold text-white hover:bg-emerald-700"
+                      >
+                        Usar
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                {formPricingMode === "margin" ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="text-xs font-semibold text-slate-600">
-                      Recargo sobre costo con IVA:
-                    </label>
-                    <div className="flex items-center gap-1.5">
+                {/* 3. Nombre del producto */}
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Nombre del producto *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={formName}
+                    onChange={(e) => setFormName(e.target.value)}
+                    placeholder="Ej. Coca-Cola Original 1.5 L"
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
+                  />
+                </div>
+
+                {/* 4 y 5. Precio Costo (Neto o c/IVA) + Precio Venta (+25%, +30%, +40%) */}
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-1">
+                      <label className="text-xs font-bold text-slate-700">
+                        Precio Costo
+                      </label>
+                      <div className="inline-flex rounded-lg border border-slate-300 bg-slate-100 p-0.5 text-[10px] font-extrabold">
+                        {(["net", "gross"] as const).map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            onClick={() => setFormCostInputMode(m)}
+                            className={`cursor-pointer rounded-md px-1.5 py-0.5 ${
+                              formCostInputMode === m
+                                ? "bg-slate-900 text-white"
+                                : "text-slate-600 hover:text-slate-900"
+                            }`}
+                          >
+                            {m === "net" ? "Neto" : "c/IVA"}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="relative">
+                      <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-bold text-slate-400">
+                        $
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        value={formCostNet}
+                        onChange={(e) => {
+                          const cleaned = e.target.value.replace(/[^\d]/g, "");
+                          setFormCostNet(cleaned);
+                          if (formPricingMode === "margin") {
+                            const rawVal = parseIntField(cleaned);
+                            const netVal =
+                              formCostInputMode === "gross"
+                                ? breakdownGrossCLP(rawVal).netAmount
+                                : rawVal;
+                            const marginVal = parseIntField(
+                              formTargetMarginPercent
+                            );
+                            if (netVal > 0) {
+                              setFormSalePriceGross(
+                                String(
+                                  calculateSuggestedGrossFromMarginCLP(
+                                    netVal,
+                                    marginVal
+                                  )
+                                )
+                              );
+                            }
+                          }
+                        }}
+                        placeholder="0"
+                        className="w-full rounded-xl border border-slate-300 py-2.5 pr-3 pl-7 text-right text-base font-black tabular-nums focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    {formCostInputMode === "gross" && rawCostEntered > 0 && (
+                      <div className="mt-1 text-right text-[11px] font-semibold text-slate-500 tabular-nums">
+                        Neto: {formatCLP(previewCostNet)}
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-1">
+                      <label className="text-xs font-bold text-slate-700">
+                        Precio Venta (CLP) *
+                      </label>
+                      {previewCostNet > 0 && previewSaleGross > 0 && (
+                        <span
+                          className={`text-[11px] font-extrabold tabular-nums ${
+                            previewMargin.profit < 0
+                              ? "text-red-600"
+                              : "text-emerald-700"
+                          }`}
+                        >
+                          {formatSurchargeLabel(previewCostNet, previewSaleGross)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="relative">
+                      <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-bold text-slate-400">
+                        $
+                      </span>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={formSalePriceGross}
+                        onChange={(e) =>
+                          setFormSalePriceGross(
+                            e.target.value.replace(/[^\d]/g, "")
+                          )
+                        }
+                        placeholder="1990"
+                        className="w-full rounded-xl border-2 border-emerald-500 py-2.5 pr-3 pl-7 text-right text-base font-black text-slate-950 tabular-nums focus:border-emerald-600 focus:outline-none"
+                      />
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-3 gap-1.5">
                       {[25, 30, 40].map((pct) => (
                         <button
                           key={pct}
                           type="button"
                           disabled={previewCostNet <= 0}
-                          title={
-                            previewCostNet <= 0
-                              ? "Costo $0 — Ingresa precio manual"
-                              : `Calcular precio con +${pct}%`
-                          }
                           onClick={() => {
+                            setFormPricingMode("margin");
                             setFormTargetMarginPercent(String(pct));
-                            const costVal = parseIntField(formCostNet);
-                            if (costVal > 0) {
+                            if (previewCostNet > 0) {
                               setFormSalePriceGross(
                                 String(
                                   calculateSuggestedGrossFromMarginCLP(
-                                    costVal,
+                                    previewCostNet,
                                     pct
                                   )
                                 )
                               );
                             }
                           }}
-                          className={`cursor-pointer rounded-md px-2 py-1 text-xs font-bold disabled:cursor-not-allowed disabled:opacity-45 ${
-                            parseIntField(formTargetMarginPercent) === pct
-                              ? "bg-emerald-600 text-white"
-                              : "border border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                          }`}
+                          className="cursor-pointer rounded-lg border border-slate-200 bg-slate-50 py-1 text-xs font-extrabold text-slate-800 hover:border-emerald-500 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           +{pct}%
                         </button>
                       ))}
-                      <div className="relative w-20">
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={formTargetMarginPercent}
-                          onChange={(e) => {
-                            const nextRaw = e.target.value.replace(/[^\d]/g, "");
-                            const parsedVal = nextRaw
-                              ? Number.parseInt(nextRaw, 10)
-                              : 0;
-                            const clampedRaw =
-                              nextRaw === ""
-                                ? ""
-                                : String(Math.min(500, parsedVal));
-                            setFormTargetMarginPercent(clampedRaw);
-                            const costVal = parseIntField(formCostNet);
-                            const marginVal = Math.min(
-                              500,
-                              parseIntField(clampedRaw)
-                            );
-                            if (costVal > 0 && clampedRaw !== "") {
-                              setFormSalePriceGross(
-                                String(
-                                  calculateSuggestedGrossFromMarginCLP(
-                                    costVal,
-                                    marginVal
-                                  )
-                                )
-                              );
-                            }
-                          }}
-                          className="w-full rounded-lg border border-slate-300 bg-white py-1 pr-6 pl-2 text-right text-xs font-black text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none"
-                        />
-                        <span className="pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                          %
-                        </span>
-                      </div>
                     </div>
                   </div>
-                ) : (
-                  <p className="text-xs text-amber-900">
-                    Respeta el precio de venta manual (ideal para bebidas,
-                    helados o snacks con precio de lista). En facturas futuras
-                    avisará si sube el costo sin alterar el precio
-                    automáticamente.
-                  </p>
-                )}
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="mb-1 block text-xs font-bold text-slate-700">
-                    Precio Costo Neto (sin IVA, $0 si no aplica)
-                  </label>
-                  <div className="relative">
-                    <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-xs font-bold text-slate-400">
-                      $
-                    </span>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      value={formCostNet}
-                      onChange={(e) => {
-                        const cleaned = e.target.value.replace(/[^\d]/g, "");
-                        setFormCostNet(cleaned);
-                        if (formPricingMode === "margin") {
-                          const costVal = parseIntField(cleaned);
-                          const marginVal = parseIntField(
-                            formTargetMarginPercent
-                          );
-                          if (costVal > 0) {
-                            setFormSalePriceGross(
-                              String(
-                                calculateSuggestedGrossFromMarginCLP(
-                                  costVal,
-                                  marginVal
-                                )
-                              )
-                            );
-                          }
-                        }
-                      }}
-                      placeholder="0"
-                      className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-7 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
-                    />
-                  </div>
-                  {previewCostNet <= 0 && (
-                    <p className="mt-1 text-[11px] font-bold text-amber-800">
-                      Costo $0 — Ingresa precio manual
-                    </p>
-                  )}
                 </div>
 
-                <div>
-                  <div className="mb-1 flex items-center justify-between">
-                    <label className="text-xs font-bold text-slate-700">
-                      Precio Venta c/IVA 19% *
-                    </label>
-                    {formPricingMode === "margin" && previewCostNet > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const suggested = calculateSuggestedGrossFromMarginCLP(
-                            previewCostNet,
-                            parseIntField(formTargetMarginPercent)
-                          );
-                          setFormSalePriceGross(String(suggested));
-                        }}
-                        className="inline-flex cursor-pointer items-center gap-0.5 text-[11px] font-bold text-emerald-700 hover:underline"
-                      >
-                        <Sparkles className="h-3 w-3" />
-                        Aplicar +{parseIntField(formTargetMarginPercent)}%
-                      </button>
-                    )}
-                  </div>
-                  <div className="relative">
-                    <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-xs font-bold text-slate-400">
-                      $
-                    </span>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={formSalePriceGross}
-                      onChange={(e) =>
-                        setFormSalePriceGross(
-                          e.target.value.replace(/[^\d]/g, "")
-                        )
-                      }
-                      placeholder="1990"
-                      className="w-full rounded-lg border border-slate-300 py-2 pr-3 pl-7 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Vista previa tributaria y margen */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs">
-                <div className="grid grid-cols-3 gap-2 text-center">
+                {/* 6. Stock actual (oculto automáticamente si eligió Granel o Perecible con stock ilimitado) */}
+                {!formUnlimitedStock && (
                   <div>
-                    <div className="text-slate-500">Venta Neta</div>
-                    <div className="font-bold text-slate-900 tabular-nums">
-                      {formatCLP(previewTax.netAmount)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">IVA 19%</div>
-                    <div className="font-bold text-slate-900 tabular-nums">
-                      {formatCLP(previewTax.taxAmount)}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="text-slate-500">Recargo s/ costo c/IVA</div>
-                    <div
-                      className={`font-extrabold tabular-nums ${
-                        !previewMargin.hasValidCost
-                          ? "text-amber-800"
-                          : previewMargin.profit < 0
-                            ? "text-red-600"
-                            : "text-emerald-700"
-                      }`}
-                    >
-                      {formatSurchargeLabel(previewCostNet, previewSaleGross)}
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Modo Stock Ilimitado y Venta a Granel (kg) */}
-              <div className="space-y-2 rounded-xl border border-blue-200 bg-blue-50/70 p-3.5">
-                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={formUnlimitedStock}
-                    onChange={(e) => setFormUnlimitedStock(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded accent-blue-600"
-                  />
-                  <span>
-                    <strong className="text-blue-950">
-                      ∞ Stock Ilimitado (Perecibles / Pan / Verduras)
-                    </strong>
-                    <span className="block text-[11px] text-slate-600">
-                      Nunca bloquea la venta en Caja por falta de stock ni
-                      muestra alertas de stock bajo.
-                    </span>
-                  </span>
-                </label>
-
-                <label className="flex cursor-pointer items-start gap-2.5 text-xs text-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={formIsBulk}
-                    onChange={(e) => setFormIsBulk(e.target.checked)}
-                    className="mt-0.5 h-4 w-4 rounded accent-emerald-600"
-                  />
-                  <span>
-                    <strong className="text-emerald-950">
-                      ⚖️ Venta a Granel por Kilo (peso decimal en kg)
-                    </strong>
-                    <span className="block text-[11px] text-slate-600">
-                      Permite cobrar en Caja por peso decimal (ej. 0,45 kg) o
-                      por monto pedido en pesos (ej. &ldquo;$1.000 de pan&rdquo;).
-                    </span>
-                  </span>
-                </label>
-              </div>
-
-              {formUnlimitedStock ? (
-                <div className="rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2.5 text-xs font-bold text-blue-900">
-                  ∞ Stock Ilimitado activo: este producto aparecerá en la pestaña{" "}
-                  <strong>🥬 Precios Granel / Perecibles</strong> para editar su
-                  precio del día al instante.
-                </div>
-              ) : (
-                <div className="grid grid-cols-2 gap-3">
-                  {!editingProduct ? (
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-700">
-                        Stock Inicial *
+                    <div className="mb-1 flex items-center justify-between">
+                      <label className="text-xs font-bold text-slate-700">
+                        Stock actual
                       </label>
+                      {editingProduct && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const target = editingProduct;
+                            setProductModalOpen(false);
+                            openStockModal(target);
+                          }}
+                          className="cursor-pointer text-xs font-extrabold text-emerald-700 hover:underline"
+                        >
+                          Ajustar stock
+                        </button>
+                      )}
+                    </div>
+                    {!editingProduct ? (
                       <input
                         type="text"
                         inputMode="numeric"
@@ -2640,77 +2463,171 @@ export default function InventarioPage() {
                         onChange={(e) =>
                           setFormStock(e.target.value.replace(/[^\d]/g, ""))
                         }
-                        className="w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
+                        className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-base font-black tabular-nums focus:border-emerald-600 focus:outline-none"
                       />
-                    </div>
-                  ) : (
-                    <div>
-                      <label className="mb-1 block text-xs font-bold text-slate-500">
-                        Stock Actual (usar botón Stock)
-                      </label>
+                    ) : (
                       <input
                         type="text"
                         disabled
                         value={`${editingProduct.stock} un.`}
-                        className="w-full rounded-lg border border-slate-200 bg-slate-100 px-3 py-2 text-right text-sm font-bold text-slate-500 tabular-nums"
+                        className="w-full rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2.5 text-right text-base font-bold text-slate-500 tabular-nums"
                       />
+                    )}
+                  </div>
+                )}
+
+                {/* Desplegable colapsado: Opciones avanzadas (opcional) */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70">
+                  <button
+                    type="button"
+                    onClick={() => setFormAdvancedOpen((v) => !v)}
+                    className="flex w-full cursor-pointer items-center justify-between px-3.5 py-2.5 text-xs font-extrabold text-slate-600 hover:text-slate-900"
+                  >
+                    <span>Opciones avanzadas (opcional)</span>
+                    {formAdvancedOpen ? (
+                      <ChevronUp className="h-4 w-4" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4" />
+                    )}
+                  </button>
+
+                  {formAdvancedOpen && (
+                    <div className="space-y-3 border-t border-slate-200 p-3.5">
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-slate-600">
+                            Departamento
+                          </label>
+                          <input
+                            type="text"
+                            list="existing-departments-datalist"
+                            maxLength={80}
+                            value={formDepartment}
+                            onChange={(e) => setFormDepartment(e.target.value)}
+                            placeholder="Ej. Bebidas, Abarrotes"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold focus:border-emerald-600 focus:outline-none"
+                          />
+                          <datalist id="existing-departments-datalist">
+                            {existingDepartments.map((dep) => (
+                              <option key={dep} value={dep} />
+                            ))}
+                          </datalist>
+                        </div>
+
+                        <div>
+                          <label className="mb-1 block text-xs font-bold text-slate-600">
+                            Familia de producto
+                          </label>
+                          <input
+                            type="text"
+                            list="existing-families-datalist"
+                            maxLength={120}
+                            value={formFamilyGroup}
+                            onChange={(e) => setFormFamilyGroup(e.target.value)}
+                            placeholder="Ej. Coca-Cola 3 L"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold focus:border-purple-600 focus:outline-none"
+                          />
+                          <datalist id="existing-families-datalist">
+                            {existingFamilies.map((fam) => (
+                              <option key={fam} value={fam} />
+                            ))}
+                          </datalist>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        {!formUnlimitedStock && (
+                          <div>
+                            <label className="mb-1 block text-xs font-bold text-slate-600">
+                              Stock mínimo (alerta)
+                            </label>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              value={formMinStock}
+                              onChange={(e) =>
+                                setFormMinStock(
+                                  e.target.value.replace(/[^\d]/g, "")
+                                )
+                              }
+                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-right text-xs font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
+                            />
+                          </div>
+                        )}
+
+                        <div className={formUnlimitedStock ? "col-span-2" : ""}>
+                          <label className="mb-1 block text-xs font-bold text-slate-600">
+                            Regla de precio
+                          </label>
+                          <div className="grid grid-cols-2 gap-1 rounded-lg border border-slate-300 bg-white p-0.5 text-[11px] font-extrabold">
+                            <button
+                              type="button"
+                              onClick={() => setFormPricingMode("margin")}
+                              className={`cursor-pointer rounded-md py-1.5 ${
+                                formPricingMode === "margin"
+                                  ? "bg-emerald-600 text-white"
+                                  : "text-slate-600"
+                              }`}
+                            >
+                              Por margen
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setFormPricingMode("fixed_suggested")
+                              }
+                              className={`cursor-pointer rounded-md py-1.5 ${
+                                formPricingMode === "fixed_suggested"
+                                  ? "bg-amber-600 text-white"
+                                  : "text-slate-600"
+                              }`}
+                            >
+                              Precio fijo
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+
+                      {editingProduct && (
+                        <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                          <input
+                            type="checkbox"
+                            checked={formIsActive}
+                            onChange={(e) => setFormIsActive(e.target.checked)}
+                            className="h-4 w-4 rounded accent-emerald-600"
+                          />
+                          Producto activo en Caja
+                        </label>
+                      )}
                     </div>
                   )}
-
-                  <div>
-                    <label className="mb-1 block text-xs font-bold text-slate-700">
-                      Stock Mínimo (alerta) *
-                    </label>
-                    <input
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      value={formMinStock}
-                      onChange={(e) =>
-                        setFormMinStock(e.target.value.replace(/[^\d]/g, ""))
-                      }
-                      className="w-full rounded-lg border border-slate-300 px-3 py-2 text-right text-sm font-bold tabular-nums focus:border-emerald-600 focus:outline-none"
-                    />
-                  </div>
                 </div>
-              )}
 
-              {editingProduct && (
-                <label className="flex cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-semibold text-slate-700">
-                  <input
-                    type="checkbox"
-                    checked={formIsActive}
-                    onChange={(e) => setFormIsActive(e.target.checked)}
-                    className="h-4 w-4 rounded accent-emerald-600"
-                  />
-                  Producto activo (visible para venta en Caja)
-                </label>
-              )}
-
-              <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
-                <button
-                  type="button"
-                  onClick={() => setProductModalOpen(false)}
-                  className="cursor-pointer rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  disabled={formSaving}
-                  className="cursor-pointer rounded-xl bg-emerald-600 px-5 py-2 text-sm font-extrabold text-white hover:bg-emerald-700 disabled:opacity-50"
-                >
-                  {formSaving
-                    ? "Guardando..."
-                    : editingProduct
-                      ? "Guardar Cambios"
-                      : "Crear Producto"}
-                </button>
-              </div>
-            </form>
+                <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
+                  <button
+                    type="button"
+                    onClick={() => setProductModalOpen(false)}
+                    className="cursor-pointer rounded-xl border border-slate-300 px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={formSaving}
+                    className="cursor-pointer rounded-xl bg-emerald-600 px-6 py-2.5 text-sm font-black text-white hover:bg-emerald-700 disabled:opacity-50"
+                  >
+                    {formSaving
+                      ? "Guardando..."
+                      : editingProduct
+                        ? "Guardar"
+                        : "Crear Producto"}
+                  </button>
+                </div>
+              </form>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL 2: Entrada / Ajuste Transaccional de Stock */}
       {stockModalProduct && (
