@@ -35,8 +35,6 @@ import {
   deleteProductsAction,
   getProductMovementsAction,
   registerStockEntryAction,
-  toggleProductBulkModeAction,
-  updateProductAction,
   type ProductMovementView,
 } from "@/actions/inventory";
 import { BarcodeCameraScanner } from "@/components/barcode-camera-scanner";
@@ -772,8 +770,9 @@ export default function InventarioPage() {
     if (cleanBarcode) {
       const conflictProd = (products ?? []).find(
         (p) =>
+          p.isActive &&
           p.barcode !== null &&
-          p.barcode.trim() === cleanBarcode &&
+          p.barcode.trim().toLowerCase() === cleanBarcode.toLowerCase() &&
           p.id !== (editingProduct?.id ?? null)
       );
       if (conflictProd) {
@@ -821,32 +820,45 @@ export default function InventarioPage() {
         (editingProduct !== null && editingProduct.id < 0);
 
       if (editingProduct) {
+        const editedStock = formUnlimitedStock ? 0 : parseIntField(formStock);
         if (!shouldUseOffline) {
           try {
-            const res = await updateProductAction({
-              id: editingProduct.id,
-              barcode: cleanBarcode,
-              name: cleanName,
-              department: cleanDepartment,
-              familyGroup: cleanFamilyGroup,
-              costNet,
-              salePriceGross,
-              pricingMode: formPricingMode,
-              targetMarginPercent,
-              minStock: formUnlimitedStock ? 0 : minStock,
-              unlimitedStock: formUnlimitedStock,
-              isBulk: formIsBulk,
-              isActive: formIsActive,
+            const response = await fetch(`/api/products/${editingProduct.id}`, {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              cache: "no-store",
+              body: JSON.stringify({
+                barcode: cleanBarcode,
+                name: cleanName,
+                department: cleanDepartment,
+                familyGroup: cleanFamilyGroup,
+                costNet,
+                salePriceGross,
+                pricingMode: formPricingMode,
+                targetMarginPercent,
+                stock: editedStock,
+                minStock: formUnlimitedStock ? 0 : minStock,
+                unlimitedStock: formUnlimitedStock,
+                isBulk: formIsBulk,
+                isActive: formIsActive,
+              }),
             });
-            if (!res.ok) {
-              setFormError(res.error ?? "Error al actualizar producto.");
+            const data = (await response.json().catch(() => null)) as
+              | { ok?: boolean; product?: LocalProduct; error?: string }
+              | null;
+
+            if (!response.ok || !data?.ok || !data.product) {
+              setFormError(data?.error ?? "Error al actualizar producto.");
               return;
             }
-            await pullCatalogDelta();
+
+            // Persistir de inmediato en Dexie.js local para reflejar en /inventario y /caja al instante
+            await posDb.products.put(data.product);
+            void pullCatalogDelta();
             setProductModalOpen(false);
             setToast({
               type: "success",
-              text: `Producto "${cleanName}" actualizado y sincronizado en Caja.`,
+              text: `Producto "${cleanName}" guardado en Neon y sincronizado en Caja.`,
             });
             return;
           } catch {
@@ -871,6 +883,20 @@ export default function InventarioPage() {
             isActive: formIsActive,
           },
         });
+        if (!formUnlimitedStock && editedStock !== editingProduct.stock) {
+          const delta = editedStock - editingProduct.stock;
+          if (delta !== 0) {
+            await registerStockEntryOffline({
+              productId: editingProduct.id,
+              payload: {
+                movementType: "adjustment",
+                quantityDelta: delta,
+                unitCostNet: costNet,
+                note: `Edición de producto offline (${editingProduct.stock} → ${editedStock})`,
+              },
+            });
+          }
+        }
         setProductModalOpen(false);
         setToast({
           type: "success",
@@ -894,11 +920,12 @@ export default function InventarioPage() {
               unlimitedStock: formUnlimitedStock,
               isBulk: formIsBulk,
             });
-            if (!res.ok) {
+            if (!res.ok || !res.data) {
               setFormError(res.error ?? "Error al crear producto.");
               return;
             }
-            await pullCatalogDelta();
+            await posDb.products.put(res.data);
+            void pullCatalogDelta();
             setProductModalOpen(false);
             setToast({
               type: "success",
@@ -947,18 +974,33 @@ export default function InventarioPage() {
     setTogglingBulkId(product.id);
     try {
       if (!isEffectivelyOffline && product.id > 0) {
-        const res = await toggleProductBulkModeAction({
-          id: product.id,
-          isBulk: nextIsBulk,
+        const response = await fetch(`/api/products/${product.id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify({
+            isBulk: nextIsBulk,
+          }),
         });
-        if (!res.ok || !res.data) {
+        const data = (await response.json().catch(() => null)) as
+          | { ok?: boolean; product?: LocalProduct; error?: string }
+          | null;
+
+        if (!response.ok || !data?.ok || !data.product) {
           setToast({
             type: "error",
-            text: res.error ?? "No se pudo cambiar el modo de venta.",
+            text: data?.error ?? "No se pudo cambiar el modo de venta.",
           });
           return;
         }
-        await posDb.products.put(res.data);
+
+        await posDb.products.put(data.product);
+        setQuickBulkEdits((prev) => {
+          if (!(product.id in prev)) return prev;
+          const next = { ...prev };
+          delete next[product.id];
+          return next;
+        });
         void pullCatalogDelta();
       } else {
         await updateProductOffline({
@@ -983,6 +1025,11 @@ export default function InventarioPage() {
       setToast({
         type: "success",
         text: `"${product.name}" cambiado a ${nextIsBulk ? "⚖️ Por Kilo (kg)" : "1u Por Unidad Entera"}.`,
+      });
+    } catch {
+      setToast({
+        type: "error",
+        text: "Error de conexión al cambiar el modo de venta.",
       });
     } finally {
       setTogglingBulkId(null);
@@ -1024,6 +1071,16 @@ export default function InventarioPage() {
             });
             return;
           }
+          const nowIso = new Date().toISOString();
+          await posDb.products.bulkPut(
+            serverChanges.map((c) => ({
+              ...c.product,
+              salePriceGross: c.nextPrice,
+              isBulk: c.nextIsBulk,
+              updatedAt: nowIso,
+            }))
+          );
+          void pullCatalogDelta();
         } catch {
           // Caída de red: aplicar cada edición en Dexie.js offline
           for (const c of serverChanges) {
@@ -1204,13 +1261,14 @@ export default function InventarioPage() {
     previewSaleGross
   );
   const duplicateBarcodeOwner = useMemo(() => {
-    const clean = formBarcode.trim();
+    const clean = formBarcode.trim().toLowerCase();
     if (!clean) return null;
     return (
       (products ?? []).find(
         (p) =>
+          p.isActive &&
           p.barcode !== null &&
-          p.barcode.trim() === clean &&
+          p.barcode.trim().toLowerCase() === clean &&
           p.id !== (editingProduct?.id ?? null)
       ) ?? null
     );
@@ -1699,20 +1757,18 @@ export default function InventarioPage() {
                         <td className="px-4 py-3 text-center">
                           <button
                             type="button"
-                            onClick={() =>
-                              setQuickBulkEdits((prev) => ({
-                                ...prev,
-                                [product.id]: !editedIsBulk,
-                              }))
-                            }
-                            title="Haz clic para alternar entre venta por kilo (kg) o unidad entera"
-                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-extrabold transition-colors ${
-                              editedIsBulk
+                            disabled={togglingBulkId === product.id}
+                            onClick={() => void handleToggleBulkMode(product)}
+                            title="Haz clic para cambiar inmediatamente entre Por Kilo (kg) y Por Unidad"
+                            className={`inline-flex cursor-pointer items-center gap-1 rounded-full px-3 py-1 text-xs font-extrabold transition-colors disabled:opacity-50 ${
+                              Boolean(product.isBulk)
                                 ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
                                 : "bg-amber-100 text-amber-950 hover:bg-amber-200"
                             }`}
                           >
-                            {editedIsBulk ? (
+                            {togglingBulkId === product.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : Boolean(product.isBulk) ? (
                               <>
                                 <Scale className="h-3.5 w-3.5" />
                                 Por Kilo (kg)
@@ -2433,7 +2489,7 @@ export default function InventarioPage() {
                   </div>
                 </div>
 
-                {/* 6. Stock actual (oculto automáticamente si eligió Granel o Perecible con stock ilimitado) */}
+                {/* 6. Stock actual (editable tanto al crear como al editar; oculto si es stock ilimitado) */}
                 {!formUnlimitedStock && (
                   <div>
                     <div className="mb-1 flex items-center justify-between">
@@ -2450,29 +2506,20 @@ export default function InventarioPage() {
                           }}
                           className="cursor-pointer text-xs font-extrabold text-emerald-700 hover:underline"
                         >
-                          Ajustar stock
+                          Entrada / Merma Kardex
                         </button>
                       )}
                     </div>
-                    {!editingProduct ? (
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        required
-                        value={formStock}
-                        onChange={(e) =>
-                          setFormStock(e.target.value.replace(/[^\d]/g, ""))
-                        }
-                        className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-base font-black tabular-nums focus:border-emerald-600 focus:outline-none"
-                      />
-                    ) : (
-                      <input
-                        type="text"
-                        disabled
-                        value={`${editingProduct.stock} un.`}
-                        className="w-full rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-2.5 text-right text-base font-bold text-slate-500 tabular-nums"
-                      />
-                    )}
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      required
+                      value={formStock}
+                      onChange={(e) =>
+                        setFormStock(e.target.value.replace(/[^\d]/g, ""))
+                      }
+                      className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-base font-black tabular-nums focus:border-emerald-600 focus:outline-none"
+                    />
                   </div>
                 )}
 

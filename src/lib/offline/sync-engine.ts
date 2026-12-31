@@ -81,6 +81,13 @@ let consecutiveFailures = 0;
 let lastUnlimitedFlagsSignature: string | null = null;
 
 /**
+ * Época de catálogo: al cambiar este identificador, los navegadores fuerzan un
+ * fullCatalogReset automático una sola vez (limpiando productos locales borrados/duplicados
+ * en Neon sin afectar productos offline aún pendientes de subir).
+ */
+const CATALOG_RESET_EPOCH = "2026-12-31-dedup-v1";
+
+/**
  * 0° PASO ESTRICTO (antes de inventoryOutbox y salesOutbox):
  * Sincroniza hacia Neon Postgres todos los productos locales con unlimited_stock = true
  * (y su is_bulk actual) para que ningún perecible/granel (como Pan) bloquee ventas
@@ -699,8 +706,12 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     return;
   }
 
-  const lastMeta = await posDb.syncMeta.get(SYNC_META_KEYS.LAST_CATALOG_SYNC_AT);
+  const [lastMeta, resetMeta] = await Promise.all([
+    posDb.syncMeta.get(SYNC_META_KEYS.LAST_CATALOG_SYNC_AT),
+    posDb.syncMeta.get(SYNC_META_KEYS.CATALOG_RESET_EPOCH),
+  ]);
   const localProductsSample = await posDb.products.limit(1).toArray();
+  const needsCatalogReset = resetMeta?.value !== CATALOG_RESET_EPOCH;
   const needsSchemaBackfill =
     localProductsSample.length > 0 &&
     (localProductsSample[0].pricingMode === undefined ||
@@ -710,7 +721,10 @@ async function pullCatalogDeltaInternal(): Promise<void> {
       localProductsSample[0].isBulk === undefined ||
       localProductsSample[0].ignorePriceAlert === undefined);
   const since =
-    localProductsSample.length > 0 && !needsSchemaBackfill && lastMeta?.value
+    localProductsSample.length > 0 &&
+    !needsCatalogReset &&
+    !needsSchemaBackfill &&
+    lastMeta?.value
       ? lastMeta.value
       : null;
 
@@ -762,6 +776,13 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     posDb.storeConfig,
     posDb.creditCustomers,
     async () => {
+      // En fullSync (incluye fullCatalogReset tras deduplicación en Neon):
+      // borrar todos los productos sincronizados (id > 0) antes de reinsertar el catálogo limpio
+      // para eliminar inmediatamente cualquier duplicado o producto borrado en el servidor.
+      if (payload.fullSync) {
+        await posDb.products.where("id").above(0).delete();
+      }
+
       if (payload.products.length > 0) {
         await posDb.products.bulkPut(payload.products);
       }
@@ -777,6 +798,10 @@ async function pullCatalogDeltaInternal(): Promise<void> {
         {
           key: SYNC_META_KEYS.LAST_CATALOG_SYNC_AT,
           value: payload.serverTimestamp,
+        },
+        {
+          key: SYNC_META_KEYS.CATALOG_RESET_EPOCH,
+          value: CATALOG_RESET_EPOCH,
         },
         {
           key: SYNC_META_KEYS.ACTIVE_STORE,
@@ -910,6 +935,18 @@ export async function runSyncCycle(
  * Fuerza un Pull incremental inmediato del catálogo (útil tras crear/editar productos o stock en /inventario).
  */
 export async function pullCatalogDelta(): Promise<boolean> {
+  return runSyncCycle({ forceUnlimitedFlags: true });
+}
+
+/**
+ * Fuerza un reinicio y re-descarga completa del catálogo local en Dexie.js desde Neon
+ * (borrando cualquier duplicado o producto eliminado en servidor).
+ */
+export async function fullCatalogReset(): Promise<boolean> {
+  await posDb.syncMeta.bulkDelete([
+    SYNC_META_KEYS.LAST_CATALOG_SYNC_AT,
+    SYNC_META_KEYS.CATALOG_RESET_EPOCH,
+  ]);
   return runSyncCycle({ forceUnlimitedFlags: true });
 }
 

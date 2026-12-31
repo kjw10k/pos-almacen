@@ -416,6 +416,7 @@ export async function getLocalStoreConfig(): Promise<LocalStoreInfo | null> {
 
 export const SYNC_META_KEYS = {
   LAST_CATALOG_SYNC_AT: "lastCatalogSyncAt",
+  CATALOG_RESET_EPOCH: "catalogResetEpoch",
   ACTIVE_STORE: "activeStore",
 } as const;
 
