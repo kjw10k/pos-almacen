@@ -78,6 +78,103 @@ let inMemoryLock = false;
 let started = false;
 let backoffTimer: ReturnType<typeof setTimeout> | null = null;
 let consecutiveFailures = 0;
+let lastUnlimitedFlagsSignature: string | null = null;
+
+/**
+ * 0° PASO ESTRICTO (antes de inventoryOutbox y salesOutbox):
+ * Sincroniza hacia Neon Postgres todos los productos locales con unlimited_stock = true
+ * (y su is_bulk actual) para que ningún perecible/granel (como Pan) bloquee ventas
+ * pendientes con CHECK (stock >= 0).
+ */
+async function pushUnlimitedFlagsToNeon(
+  force = false
+): Promise<{ synced: boolean; networkFailed: boolean }> {
+  const allLocalProducts = await posDb.products.toArray();
+  const unlimitedItems = allLocalProducts
+    .filter((p) => p.id > 0 && Boolean(p.unlimitedStock))
+    .map((p) => ({
+      productId: p.id,
+      isBulk: Boolean(p.isBulk),
+    }))
+    .sort((a, b) => a.productId - b.productId);
+
+  if (unlimitedItems.length === 0) {
+    return { synced: true, networkFailed: false };
+  }
+
+  const signature = unlimitedItems
+    .map((item) => `${item.productId}:${item.isBulk ? 1 : 0}`)
+    .join(",");
+
+  if (!force && signature === lastUnlimitedFlagsSignature) {
+    const [pendingSalesCount, conflictSalesCount] = await Promise.all([
+      posDb.salesOutbox.where("syncStatus").equals("pending").count(),
+      posDb.salesOutbox.where("syncStatus").equals("conflict").count(),
+    ]);
+    if (pendingSalesCount === 0 && conflictSalesCount === 0) {
+      return { synced: true, networkFailed: false };
+    }
+  }
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15_000);
+    let response: Response;
+    try {
+      response = await fetch("/api/sync/unlimited-flags", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ items: unlimitedItems }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (response.status === 401) {
+      handleUnauthorizedSession();
+      return { synced: false, networkFailed: false };
+    }
+
+    if (response.ok) {
+      lastUnlimitedFlagsSignature = signature;
+      return { synced: true, networkFailed: false };
+    }
+
+    return { synced: false, networkFailed: false };
+  } catch {
+    return { synced: false, networkFailed: true };
+  }
+}
+
+async function resetConflictsToPending(): Promise<void> {
+  const [conflictInv, conflictSales] = await Promise.all([
+    posDb.inventoryOutbox.where("syncStatus").equals("conflict").toArray(),
+    posDb.salesOutbox.where("syncStatus").equals("conflict").toArray(),
+  ]);
+
+  if (conflictInv.length > 0) {
+    await posDb.inventoryOutbox.bulkPut(
+      conflictInv.map((m) => ({
+        ...m,
+        syncStatus: "pending" as const,
+        lastError: null,
+      }))
+    );
+  }
+
+  if (conflictSales.length > 0) {
+    await posDb.salesOutbox.bulkPut(
+      conflictSales.map((sale) => ({
+        ...sale,
+        syncStatus: "pending" as const,
+        lastError: null,
+        conflictItems: null,
+      }))
+    );
+  }
+}
 
 function emitState(patch: Partial<SyncEngineState>) {
   engineState = { ...engineState, ...patch };
@@ -709,11 +806,19 @@ function scheduleNextBackoff() {
   }, delayMs);
 }
 
+export interface RunSyncCycleOptions {
+  forceUnlimitedFlags?: boolean;
+  autoRetryConflicts?: boolean;
+}
+
 /**
  * Ejecuta un ciclo completo de sincronización:
- * 1° Health -> 2° Push FIFO Inventario -> 3° Push FIFO Ventas -> 4° Pull Delta Catálogo.
+ * 1° Health -> 2° Push Unlimited Flags -> 3° (Opcional) Reintentar Conflictos ->
+ * 4° Push FIFO Inventario -> 5° Push FIFO Ventas -> 6° Pull Delta Catálogo.
  */
-export async function runSyncCycle(): Promise<boolean> {
+export async function runSyncCycle(
+  options?: RunSyncCycleOptions
+): Promise<boolean> {
   const result = await withSyncLock(async () => {
     emitState({ isSyncing: true });
 
@@ -727,6 +832,28 @@ export async function runSyncCycle(): Promise<boolean> {
         });
         scheduleNextBackoff();
         return false;
+      }
+
+      // 1° Sincronizar banderas unlimited_stock e is_bulk desde Dexie.js hacia Neon
+      const flagsResult = await pushUnlimitedFlagsToNeon(
+        Boolean(options?.forceUnlimitedFlags || options?.autoRetryConflicts)
+      );
+      if (flagsResult.networkFailed) {
+        consecutiveFailures += 1;
+        emitState({
+          isOnline: false,
+          isSyncing: false,
+          lastError:
+            "Conexión interrumpida al sincronizar productos de stock ilimitado.",
+        });
+        scheduleNextBackoff();
+        return false;
+      }
+
+      // 2° Si corresponde (inicio online, reconexión o "Reintentar todo ahora"),
+      // devolver conflictos a pending justo después de actualizar unlimited_stock en Neon
+      if (options?.autoRetryConflicts) {
+        await resetConflictsToPending();
       }
 
       const invPushResult = await pushPendingInventoryFIFO();
@@ -783,11 +910,12 @@ export async function runSyncCycle(): Promise<boolean> {
  * Fuerza un Pull incremental inmediato del catálogo (útil tras crear/editar productos o stock en /inventario).
  */
 export async function pullCatalogDelta(): Promise<boolean> {
-  return runSyncCycle();
+  return runSyncCycle({ forceUnlimitedFlags: true });
 }
 
 /**
  * Reintenta con 1 clic una venta marcada en conflicto (rojo) luego de ajustar stock en /inventario.
+ * Sincroniza primero las banderas unlimited_stock hacia Neon.
  */
 export async function retryConflictSale(clientSaleId: string): Promise<boolean> {
   const existing: LocalSaleOutbox | undefined =
@@ -797,13 +925,14 @@ export async function retryConflictSale(clientSaleId: string): Promise<boolean> 
   await posDb.salesOutbox.update(clientSaleId, {
     syncStatus: "pending",
     lastError: null,
+    conflictItems: null,
   });
 
-  return runSyncCycle();
+  return runSyncCycle({ forceUnlimitedFlags: true });
 }
 
 /**
- * Reintenta con 1 clic todas las ventas en conflicto.
+ * Reintenta con 1 clic todas las ventas en conflicto (sincronizando primero unlimited_stock).
  */
 export async function retryAllConflictSales(): Promise<boolean> {
   const conflicts = await posDb.salesOutbox
@@ -811,17 +940,29 @@ export async function retryAllConflictSales(): Promise<boolean> {
     .equals("conflict")
     .toArray();
 
-  if (conflicts.length === 0) return true;
+  if (conflicts.length > 0) {
+    await posDb.salesOutbox.bulkPut(
+      conflicts.map((sale) => ({
+        ...sale,
+        syncStatus: "pending" as const,
+        lastError: null,
+        conflictItems: null,
+      }))
+    );
+  }
 
-  await posDb.salesOutbox.bulkPut(
-    conflicts.map((sale) => ({
-      ...sale,
-      syncStatus: "pending" as const,
-      lastError: null,
-    }))
-  );
+  return runSyncCycle({ forceUnlimitedFlags: true });
+}
 
-  return runSyncCycle();
+/**
+ * Ejecuta sincronización completa de banderas unlimited_stock y reintenta automáticamente
+ * todas las acciones en revisión (inventario y ventas en conflicto o pendientes).
+ */
+export async function retryAllPendingAndConflictActions(): Promise<boolean> {
+  return runSyncCycle({
+    forceUnlimitedFlags: true,
+    autoRetryConflicts: true,
+  });
 }
 
 /**
@@ -883,7 +1024,7 @@ export function startSyncEngine(): () => void {
   }
   started = true;
 
-  // Hidratar estado inicial desde IndexedDB
+  // Hidratar estado inicial desde IndexedDB y ejecutar ciclo con sync de unlimited_stock + auto-reintento de conflictos
   void (async () => {
     const [count, lastMeta] = await Promise.all([
       posDb.products.count(),
@@ -893,12 +1034,18 @@ export function startSyncEngine(): () => void {
       hasInitialCatalog: count > 0,
       lastCatalogSyncAt: lastMeta?.value ?? null,
     });
-    await runSyncCycle();
+    await runSyncCycle({
+      forceUnlimitedFlags: true,
+      autoRetryConflicts: true,
+    });
   })();
 
   const handleOnline = () => {
     consecutiveFailures = 0;
-    void runSyncCycle();
+    void runSyncCycle({
+      forceUnlimitedFlags: true,
+      autoRetryConflicts: true,
+    });
   };
 
   const handleOffline = () => {

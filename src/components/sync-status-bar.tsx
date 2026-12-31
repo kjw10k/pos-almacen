@@ -40,8 +40,7 @@ import {
 import {
   discardConflictInventoryMutation,
   getSyncEngineState,
-  retryAllConflictInventoryMutations,
-  retryAllConflictSales,
+  retryAllPendingAndConflictActions,
   retryConflictInventoryMutation,
   retryConflictSale,
   runSyncCycle,
@@ -193,8 +192,7 @@ export function SyncStatusBar() {
   async function handleRetryAll() {
     setRetryingAll(true);
     try {
-      await retryAllConflictInventoryMutations();
-      await retryAllConflictSales();
+      await retryAllPendingAndConflictActions();
     } finally {
       setRetryingAll(false);
     }
@@ -420,17 +418,37 @@ export function SyncStatusBar() {
                     : "Sin sincronizar aún"}
                 </span>
               </div>
-              <button
-                type="button"
-                disabled={syncState.isSyncing}
-                onClick={() => void runSyncCycle()}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${syncState.isSyncing ? "animate-spin" : ""}`}
-                />
-                Sincronizar ahora
-              </button>
+              <div className="flex items-center gap-2">
+                {conflictCount > 0 && (
+                  <button
+                    type="button"
+                    disabled={retryingAll || syncState.isSyncing || !syncState.isOnline}
+                    onClick={() => void handleRetryAll()}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-red-600 px-3 py-1.5 text-xs font-bold text-white hover:bg-red-700 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${retryingAll ? "animate-spin" : ""}`}
+                    />
+                    {retryingAll ? "Reintentando..." : "🔄 Reintentar todo ahora"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={syncState.isSyncing}
+                  onClick={() =>
+                    void runSyncCycle({
+                      forceUnlimitedFlags: true,
+                      autoRetryConflicts: conflictCount > 0,
+                    })
+                  }
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${syncState.isSyncing ? "animate-spin" : ""}`}
+                  />
+                  Sincronizar ahora
+                </button>
+              </div>
             </div>
 
             {/* Cuerpo scrollable */}
@@ -442,14 +460,14 @@ export function SyncStatusBar() {
                     <AlertTriangle className="h-4 w-4" />
                     Conflictos de Ventas ({conflictSalesCount})
                   </h3>
-                  {conflictCount > 1 && (
+                  {conflictCount >= 1 && (
                     <button
                       type="button"
                       disabled={retryingAll || !syncState.isOnline}
-                      onClick={handleRetryAll}
+                      onClick={() => void handleRetryAll()}
                       className="cursor-pointer rounded-md bg-red-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
                     >
-                      {retryingAll ? "Reintentando..." : "Reintentar todas"}
+                      {retryingAll ? "Reintentando..." : "🔄 Reintentar todo ahora"}
                     </button>
                   )}
                 </div>
