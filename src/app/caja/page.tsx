@@ -2101,8 +2101,7 @@ export default function CajaPage() {
               >
                 <Smartphone className="h-6 w-6 shrink-0" aria-hidden="true" />
                 <span className="truncate">
-                  📲 Enviar cobro a Point (Boleta SII) ·{" "}
-                  {formatCLP(mpChargeAmount)}
+                  📲 Enviar cobro a Point · {formatCLP(mpChargeAmount)}
                 </span>
               </button>
 
@@ -2116,9 +2115,7 @@ export default function CajaPage() {
                 <span>
                   {isSubmitting
                     ? "Registrando cobro…"
-                    : paymentMethod === "cash"
-                      ? "Registrar solo en POS (sin boleta Point)"
-                      : "Registro manual (sin terminal)"}
+                    : "Registrar solo en POS"}
                 </span>
               </button>
             </>

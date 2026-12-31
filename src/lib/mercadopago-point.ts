@@ -6,6 +6,7 @@ const TOKEN_ENC_PREFIX = "enc:v1:";
 
 export type MercadoPagoOperatingMode = "PDV" | "STANDALONE";
 export type MercadoPagoOrderApiMode = "order" | "payment_intent";
+export type MercadoPagoPointPaymentType = "card" | "cash";
 
 export interface MercadoPagoTerminalItem {
   id: string;
@@ -527,12 +528,11 @@ function shouldFallbackFromOrdersError(err: MercadoPagoApiError): boolean {
 }
 
 /**
- * Envía un cobro presencial con Tarjeta a una máquina Mercado Pago Point Smart (ej. Newland N950 Chile):
- * 1° Envía a POST /v1/orders SIN total_amount en el nivel raíz y con transactions.payments[0].amount
- *    como string entero CLP sin decimales (ej. "500", nunca "500.00"), type: "point",
- *    external_reference único, config.point.terminal_id y header X-Idempotency-Key único.
- * 2° Si v1/orders falla por formato o incompatibilidad con la terminal/cuenta, hace fallback automático
- *    al endpoint clásico POST /point/integration-api/devices/{terminal_id}/payment-intents ({ amount: 500 }).
+ * Envía un cobro presencial a una máquina Mercado Pago Point Smart (ej. Newland N950 Chile):
+ * - Monto siempre como string entero CLP sin decimales en transactions.payments[0].amount (sin total_amount en raíz).
+ * - Si paymentType === "card": incluye default_type ('debit_card' | 'credit_card') para saltar directo a acercar/insertar
+ *   tarjeta en la terminal, con fallback limpio sin payment/payment_method si la terminal rechazara ese campo.
+ * - Si paymentType === "cash": envía la orden estándar SIN objeto payment para abrir el selector en pantalla y elegir Efectivo (Boleta SII).
  */
 export async function createMercadoPagoPointOrder(params: {
   accessToken: string;
@@ -540,6 +540,7 @@ export async function createMercadoPagoPointOrder(params: {
   amountCLP: number;
   externalReference: string;
   description: string;
+  paymentType?: MercadoPagoPointPaymentType;
   cardType?: "debit" | "credit";
 }): Promise<MercadoPagoPointOrderSnapshot> {
   const intAmount = Math.round(params.amountCLP);
@@ -551,58 +552,118 @@ export async function createMercadoPagoPointOrder(params: {
     );
   }
 
+  const paymentType: MercadoPagoPointPaymentType =
+    params.paymentType === "cash" ? "cash" : "card";
   const cardType = params.cardType === "credit" ? "credit" : "debit";
+  const defaultCardType = cardType === "credit" ? "credit_card" : "debit_card";
   const integerAmountStr = String(intAmount);
   const cleanDescription = params.description.slice(0, 120);
 
   const attemptErrors: string[] = [];
   let primaryError: MercadoPagoApiError | null = null;
 
-  // Intento 1: POST /v1/orders formato exacto CLP entero sin total_amount en raíz
-  try {
-    const { data } = await mpFetchJson("/v1/orders", {
-      method: "POST",
-      accessToken: params.accessToken,
-      timeoutMs: 7_500,
-      extraHeaders: {
-        "X-Idempotency-Key": crypto.randomUUID(),
-      },
-      body: {
-        type: "point",
-        external_reference: params.externalReference,
-        expiration_time: "PT5M",
-        description: cleanDescription,
-        transactions: {
-          payments: [
-            {
-              amount: integerAmountStr,
+  type OrderVariant = {
+    label: string;
+    refSuffix: string;
+    config: Record<string, unknown>;
+    timeoutMs: number;
+  };
+
+  const orderVariants: OrderVariant[] =
+    paymentType === "card"
+      ? [
+          {
+            label: "v1/orders (point.payment default_type)",
+            refSuffix: "",
+            config: {
+              point: {
+                terminal_id: params.terminalId,
+                payment: {
+                  default_type: defaultCardType,
+                },
+              },
             },
-          ],
-        },
-        config: {
-          point: {
-            terminal_id: params.terminalId,
+            timeoutMs: 5_500,
           },
+          {
+            label: "v1/orders (payment_method default_type)",
+            refSuffix: "-pm",
+            config: {
+              point: {
+                terminal_id: params.terminalId,
+              },
+              payment_method: {
+                default_type: defaultCardType,
+              },
+            },
+            timeoutMs: 4_500,
+          },
+          {
+            label: "v1/orders (estándar sin payment)",
+            refSuffix: "-std",
+            config: {
+              point: {
+                terminal_id: params.terminalId,
+              },
+            },
+            timeoutMs: 4_500,
+          },
+        ]
+      : [
+          {
+            label: "v1/orders (efectivo estándar sin payment)",
+            refSuffix: "",
+            config: {
+              point: {
+                terminal_id: params.terminalId,
+              },
+            },
+            timeoutMs: 7_500,
+          },
+        ];
+
+  for (const variant of orderVariants) {
+    try {
+      const { data } = await mpFetchJson("/v1/orders", {
+        method: "POST",
+        accessToken: params.accessToken,
+        timeoutMs: variant.timeoutMs,
+        extraHeaders: {
+          "X-Idempotency-Key": crypto.randomUUID(),
         },
-      },
-    });
-    const snapshot = extractOrderSnapshot(data);
-    if (snapshot.orderId) return snapshot;
-  } catch (err) {
-    if (err instanceof MercadoPagoApiError) {
-      primaryError = err;
-      attemptErrors.push(
-        `v1/orders (CLP entero): HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
-      );
-      if (!shouldFallbackFromOrdersError(err)) {
+        body: {
+          type: "point",
+          external_reference: `${params.externalReference}${variant.refSuffix}`,
+          expiration_time: "PT5M",
+          description: cleanDescription,
+          transactions: {
+            payments: [
+              {
+                amount: integerAmountStr,
+              },
+            ],
+          },
+          config: variant.config,
+        },
+      });
+      const snapshot = extractOrderSnapshot(data);
+      if (snapshot.orderId) return snapshot;
+    } catch (err) {
+      if (err instanceof MercadoPagoApiError) {
+        if (!primaryError) primaryError = err;
+        attemptErrors.push(
+          `${variant.label}: HTTP ${err.statusCode} [${err.mpCode ?? "error"}] ${err.rawDetail ?? err.message}`
+        );
+        if (!shouldFallbackFromOrdersError(err)) {
+          throw err;
+        }
+      } else {
         throw err;
       }
-    } else {
-      throw err;
     }
   }
 
-  // Intento 2 (Fallback automático): Endpoint clásico Point Payment Intents
+  // Fallback automático final: Endpoint clásico Point Payment Intents
   // POST https://api.mercadopago.com/point/integration-api/devices/{terminal_id}/payment-intents
   try {
     const { data } = await mpFetchJson(
@@ -610,17 +671,21 @@ export async function createMercadoPagoPointOrder(params: {
       {
         method: "POST",
         accessToken: params.accessToken,
-        timeoutMs: 6_500,
+        timeoutMs: 5_000,
         extraHeaders: {
           "X-Idempotency-Key": crypto.randomUUID(),
         },
         body: {
           amount: intAmount,
           description: cleanDescription,
-          payment: {
-            type: cardType === "credit" ? "credit_card" : "debit_card",
-            ...(cardType === "credit" ? { installments: 1 } : {}),
-          },
+          ...(paymentType === "card"
+            ? {
+                payment: {
+                  type: defaultCardType,
+                  ...(cardType === "credit" ? { installments: 1 } : {}),
+                },
+              }
+            : {}),
           additional_info: {
             external_reference: params.externalReference,
             print_on_terminal: true,

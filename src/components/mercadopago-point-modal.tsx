@@ -151,6 +151,7 @@ export function MercadoPagoPointModal({
         cache: "no-store",
         body: JSON.stringify({
           amountCLP,
+          payment_type: isCash ? "cash" : "card",
           cardType,
           description: `Venta ${storeName}`.slice(0, 120),
         }),
@@ -217,7 +218,7 @@ export function MercadoPagoPointModal({
         createAbortRef.current = null;
       }
     }
-  }, [amountCLP, cardType, storeName, stopAllAsync]);
+  }, [amountCLP, isCash, cardType, storeName, stopAllAsync]);
 
   const createOrderRef = useRef(createOrder);
   createOrderRef.current = createOrder;
@@ -580,9 +581,7 @@ export function MercadoPagoPointModal({
                 onClick={onFallbackManual}
                 className="flex h-11 w-full cursor-pointer items-center justify-center gap-2 rounded-xl border-2 border-slate-300 bg-white text-xs font-extrabold text-slate-800 hover:bg-slate-50"
               >
-                {isCash
-                  ? "Registrar solo en POS (sin boleta Point)"
-                  : "Registro manual (sin terminal)"}
+                Registrar solo en POS
               </button>
 
               <button
