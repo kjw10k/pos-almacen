@@ -17,8 +17,6 @@ const createOrderSchema = z.object({
     .int("El monto debe ser un número entero CLP.")
     .min(1, "El monto debe ser mayor a $0 CLP.")
     .max(50_000_000, "Monto fuera de rango."),
-  payment_type: z.enum(["card", "cash"]).optional(),
-  paymentType: z.enum(["card", "cash"]).optional(),
   cardType: z.enum(["debit", "credit"]).default("debit"),
   description: z
     .string()
@@ -79,15 +77,9 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const paymentType =
-      parsed.data.payment_type ?? parsed.data.paymentType ?? "card";
     const externalReference = `pos-${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const description =
-      parsed.data.description ||
-      (paymentType === "cash"
-        ? `Venta efectivo ${store.name}`
-        : `Venta ${store.name}`
-      ).slice(0, 120);
+      parsed.data.description || `Venta ${store.name}`.slice(0, 120);
 
     const order = await createMercadoPagoPointOrder({
       accessToken,
@@ -95,7 +87,6 @@ export async function POST(request: NextRequest) {
       amountCLP: parsed.data.amountCLP,
       externalReference,
       description,
-      paymentType,
       cardType: parsed.data.cardType,
     });
 
@@ -103,7 +94,6 @@ export async function POST(request: NextRequest) {
       {
         orderId: order.orderId,
         apiMode: order.apiMode,
-        paymentType,
         status: order.status,
         statusDetail: order.statusDetail,
         externalReference: order.externalReference ?? externalReference,
