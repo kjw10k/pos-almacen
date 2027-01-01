@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { Plus_Jakarta_Sans } from "next/font/google";
+import { StoreConfigProvider } from "@/components/store-config-provider";
 import { SyncStatusBar } from "@/components/sync-status-bar";
 import "./globals.css";
 
@@ -40,13 +41,15 @@ export default function RootLayout({
         suppressHydrationWarning
         className="flex min-h-screen flex-col bg-canvas text-ink"
       >
-        <a href="#contenido" className="skip-link">
-          Saltar al contenido
-        </a>
-        <SyncStatusBar />
-        <main id="contenido" className="flex-1">
-          {children}
-        </main>
+        <StoreConfigProvider>
+          <a href="#contenido" className="skip-link">
+            Saltar al contenido
+          </a>
+          <SyncStatusBar />
+          <main id="contenido" className="flex-1">
+            {children}
+          </main>
+        </StoreConfigProvider>
       </body>
     </html>
   );

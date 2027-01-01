@@ -4,6 +4,7 @@ import { Loader2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import { useEffect } from "react";
 import { LazyModalErrorBoundary } from "@/components/lazy-modal-error-boundary";
+import type { StoreFeatureFlags } from "@/config/verticals";
 import type { InventoryDataState } from "../hooks/useInventoryData";
 
 function ModalLoadingOverlay({ label }: { label: string }) {
@@ -70,11 +71,15 @@ const DynamicBulkPriceModal = dynamic(
 
 interface InventoryDynamicModalsProps {
   data: InventoryDataState;
+  features: StoreFeatureFlags;
+  defaultTargetMarginPercent: number;
   preloadInvoiceScanner?: boolean;
 }
 
 export function InventoryDynamicModals({
   data,
+  features,
+  defaultTargetMarginPercent,
   preloadInvoiceScanner = true,
 }: InventoryDynamicModalsProps) {
   const {
@@ -96,13 +101,18 @@ export function InventoryDynamicModals({
     setBulkPriceModalOpen,
   } = data;
 
-  // Preload no bloqueante en idle para garantizar disponibilidad offline del flujo "Encolar Factura"
+  // Preload no bloqueante en idle para garantizar disponibilidad offline de Factura e Importador CSV
   useEffect(() => {
-    if (!preloadInvoiceScanner || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
 
     const preload = () => {
-      void import("@/components/invoice-scanner-modal").catch(() => {
-        // Si no hay red o falló el preload, el ErrorBoundary cubrirá cualquier apertura manual
+      if (preloadInvoiceScanner) {
+        void import("@/components/invoice-scanner-modal").catch(() => {
+          // Si no hay red o falló el preload, el ErrorBoundary cubrirá cualquier apertura manual
+        });
+      }
+      void import("@/components/import-catalog-modal").catch(() => {
+        // Fallback cubierto por LazyModalErrorBoundary
       });
     };
 
@@ -129,7 +139,7 @@ export function InventoryDynamicModals({
   return (
     <>
       {/* Escáner de Facturas IA (Gemini + Revisión Humana + Cola Offline) */}
-      {invoiceModalOpen && (
+      {features.aiInvoiceScanner && invoiceModalOpen && (
         <LazyModalErrorBoundary
           modalName="Escáner de Facturas IA"
           onDismiss={handleCloseInvoiceModal}
@@ -152,7 +162,7 @@ export function InventoryDynamicModals({
         </LazyModalErrorBoundary>
       )}
 
-      {/* Importar Excel / CSV (eleventa) + Estandarización IA */}
+      {/* Importar Excel / CSV (Modo Directo/Offline sin IA y Modo Asistido con IA) */}
       {importModalOpen && (
         <LazyModalErrorBoundary
           modalName="Importar Catálogo Excel/CSV"
@@ -162,11 +172,18 @@ export function InventoryDynamicModals({
           <DynamicImportCatalogModal
             open={true}
             existingProducts={products ?? []}
+            isOnline={data.isOnline}
+            isEffectivelyOffline={data.isEffectivelyOffline}
+            aiEnabled={features.aiCatalogTools}
+            familyPriceAlertsEnabled={features.familyPriceAlerts}
+            defaultTargetMarginPercent={defaultTargetMarginPercent}
             onClose={() => setImportModalOpen(false)}
             onImported={(res) => {
               setToast({
                 type: "success",
-                text: `Importación completada: ${res.createdCount} creados, ${res.updatedCount} actualizados, ${res.skippedCount} omitidos. Catálogo sincronizado en Caja.`,
+                text: res.savedOffline
+                  ? `Importación offline guardada en Dexie.js: ${res.createdCount} creados, ${res.updatedCount} actualizados, ${res.skippedCount} omitidos. Se sincronizará automáticamente al volver internet.`
+                  : `Importación completada: ${res.createdCount} creados, ${res.updatedCount} actualizados, ${res.skippedCount} omitidos. Catálogo sincronizado en Caja.`,
               });
             }}
           />
@@ -174,7 +191,7 @@ export function InventoryDynamicModals({
       )}
 
       {/* Ordenar Nombres con IA */}
-      {standardizeModalOpen && (
+      {features.aiCatalogTools && standardizeModalOpen && (
         <LazyModalErrorBoundary
           modalName="Ordenar Nombres con IA"
           onDismiss={() => setStandardizeModalOpen(false)}

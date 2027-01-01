@@ -1,9 +1,10 @@
 import Dexie, { type EntityTable } from "dexie";
-import type {
-  ResolvedStoreConfig,
-  StoreFeatureOverrides,
-  StoreModuleConfigs,
-  StoreUiOverrides,
+import {
+  resolveStoreConfig,
+  type ResolvedStoreConfig,
+  type StoreFeatureOverrides,
+  type StoreModuleConfigs,
+  type StoreUiOverrides,
 } from "@/config/verticals";
 import {
   breakdownGrossCLP,
@@ -12,6 +13,7 @@ import {
   type PaymentMethod,
   type PricingMode,
 } from "@/lib/currency";
+import { generateUUID } from "@/lib/uuid";
 
 export interface LocalProduct {
   id: number;
@@ -227,7 +229,27 @@ export interface StoreBrandingCache {
 
 const ACTIVE_STORE_STORAGE_KEY = "pos_active_store_id";
 const LAST_BRANDING_STORAGE_KEY = "pos_last_store_branding";
+const LAST_STORE_CONFIG_STORAGE_KEY = "pos_last_store_config";
+const LOGOUT_BACKUP_NOTICE_STORAGE_KEY = "pos_logout_backup_notice";
 const DRAFT_CART_STORAGE_PREFIX = "pos_draft_cart_";
+
+export interface LogoutBackupNotice {
+  storeName: string;
+  total: number;
+  pendingSales: number;
+  pendingInventory: number;
+  queuedInvoices: number;
+  savedAt: string;
+}
+
+export interface PendingOfflineOperationsSummary {
+  pendingSales: number;
+  conflictSales: number;
+  pendingInventory: number;
+  conflictInventory: number;
+  queuedInvoices: number;
+  total: number;
+}
 
 export function getDraftCartStorageKey(storeId: string): string {
   return `${DRAFT_CART_STORAGE_PREFIX}${storeId}`;
@@ -265,14 +287,153 @@ export function setActiveLocalStoreId(storeId: string): void {
   }
 }
 
+export function saveLastStoreConfigSnapshot(store: LocalStoreInfo): void {
+  if (typeof window === "undefined") return;
+  try {
+    const resolved = store.storeConfig ?? resolveStoreConfig(store);
+    window.localStorage.setItem(
+      LAST_STORE_CONFIG_STORAGE_KEY,
+      JSON.stringify(resolved)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadLastStoreConfigSnapshot(): ResolvedStoreConfig | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LAST_STORE_CONFIG_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<ResolvedStoreConfig> | null;
+    if (!parsed || typeof parsed !== "object" || !parsed.features) return null;
+    return parsed as ResolvedStoreConfig;
+  } catch {
+    return null;
+  }
+}
+
 export function clearActiveLocalStoreSession(): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.removeItem(ACTIVE_STORE_STORAGE_KEY);
     window.localStorage.removeItem(LAST_BRANDING_STORAGE_KEY);
+    window.localStorage.removeItem(LAST_STORE_CONFIG_STORAGE_KEY);
   } catch {
     // ignore storage errors
   }
+}
+
+export function saveLogoutBackupNotice(notice: LogoutBackupNotice): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      LOGOUT_BACKUP_NOTICE_STORAGE_KEY,
+      JSON.stringify(notice)
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadLogoutBackupNotice(): LogoutBackupNotice | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(LOGOUT_BACKUP_NOTICE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LogoutBackupNotice> | null;
+    if (
+      !parsed ||
+      typeof parsed.storeName !== "string" ||
+      typeof parsed.total !== "number" ||
+      parsed.total <= 0
+    ) {
+      return null;
+    }
+    return {
+      storeName: parsed.storeName,
+      total: parsed.total,
+      pendingSales:
+        typeof parsed.pendingSales === "number" ? parsed.pendingSales : 0,
+      pendingInventory:
+        typeof parsed.pendingInventory === "number"
+          ? parsed.pendingInventory
+          : 0,
+      queuedInvoices:
+        typeof parsed.queuedInvoices === "number" ? parsed.queuedInvoices : 0,
+      savedAt:
+        typeof parsed.savedAt === "string"
+          ? parsed.savedAt
+          : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearLogoutBackupNotice(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(LOGOUT_BACKUP_NOTICE_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+/**
+ * Cambia de local limpiando solo las claves activas de sesión en localStorage,
+ * manteniendo intacta la base IndexedDB `pos_almacen_chile_${storeId}` en disco
+ * para no perder ventas, ajustes o facturas pendientes de sincronizar.
+ */
+export function detachLocalStoreSessionPreservingQueues(): void {
+  clearActiveLocalStoreSession();
+  clearLogoutBackupNotice();
+}
+
+export function deleteGuestIndexedDbIfExists(): void {
+  if (typeof window === "undefined" || !window.indexedDB) return;
+  try {
+    window.indexedDB.deleteDatabase("pos_almacen_chile_guest");
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Contabiliza todas las operaciones offline aún no sincronizadas en este navegador
+ * (ventas pendientes/en conflicto, mutaciones de inventario y facturas en cola).
+ */
+export async function getPendingOfflineOperationsSummary(): Promise<PendingOfflineOperationsSummary> {
+  const [
+    pendingSales,
+    conflictSales,
+    pendingInventory,
+    conflictInventory,
+    queuedInvoices,
+  ] = await Promise.all([
+    posDb.salesOutbox.where("syncStatus").anyOf(["pending", "syncing"]).count(),
+    posDb.salesOutbox.where("syncStatus").equals("conflict").count(),
+    posDb.inventoryOutbox
+      .where("syncStatus")
+      .anyOf(["pending", "syncing"])
+      .count(),
+    posDb.inventoryOutbox.where("syncStatus").equals("conflict").count(),
+    posDb.queuedInvoices.count(),
+  ]);
+
+  return {
+    pendingSales,
+    conflictSales,
+    pendingInventory,
+    conflictInventory,
+    queuedInvoices,
+    total:
+      pendingSales +
+      conflictSales +
+      pendingInventory +
+      conflictInventory +
+      queuedInvoices,
+  };
 }
 
 /**
@@ -301,6 +462,7 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
     }
   }
   clearActiveLocalStoreSession();
+  clearLogoutBackupNotice();
   try {
     await posDb.transaction(
       "rw",
@@ -436,6 +598,12 @@ export const posDb = new PosLocalDB(getActiveLocalStoreId());
 export async function saveLocalStoreConfig(
   store: LocalStoreInfo
 ): Promise<void> {
+  saveLastStoreBranding({
+    name: store.name,
+    logoUrl: store.logoUrl ?? null,
+    primaryColor: store.primaryColor || "#10b981",
+  });
+  saveLastStoreConfigSnapshot(store);
   await posDb.transaction(
     "rw",
     posDb.storeConfig,
@@ -719,7 +887,7 @@ export async function checkoutSaleOffline(
 
       const nowIso = new Date().toISOString();
       const saleRecord: LocalSaleOutbox = {
-        clientSaleId: crypto.randomUUID(),
+        clientSaleId: generateUUID(),
         serverSaleId: null,
         storeId: inferredStoreId,
         soldAt: nowIso,
@@ -828,7 +996,7 @@ export async function createProductOffline(
         if (p.id < minId) minId = p.id;
       }
       const tempLocalId = minId - 1;
-      const clientProductId = crypto.randomUUID();
+      const clientProductId = generateUUID();
       const nowIso = new Date().toISOString();
 
       const normalizedPayload: CreateProductMutationPayload = {
@@ -873,7 +1041,7 @@ export async function createProductOffline(
       };
 
       const mutation: LocalInventoryOutbox = {
-        clientMutationId: crypto.randomUUID(),
+        clientMutationId: generateUUID(),
         storeId,
         mutationType: "create_product",
         productId: tempLocalId,
@@ -987,7 +1155,7 @@ export async function updateProductOffline(params: {
       };
 
       const mutation: LocalInventoryOutbox = {
-        clientMutationId: crypto.randomUUID(),
+        clientMutationId: generateUUID(),
         storeId,
         mutationType: "update_product",
         productId: existing.id,
@@ -1064,7 +1232,7 @@ export async function registerStockEntryOffline(params: {
       };
 
       const mutation: LocalInventoryOutbox = {
-        clientMutationId: crypto.randomUUID(),
+        clientMutationId: generateUUID(),
         storeId,
         mutationType: "stock_entry",
         productId: existing.id,
@@ -1099,7 +1267,7 @@ export async function enqueueOfflineInvoice(input: {
 }): Promise<LocalQueuedInvoice> {
   const storeId = await resolveLocalStoreId();
   const record: LocalQueuedInvoice = {
-    id: crypto.randomUUID(),
+    id: generateUUID(),
     storeId,
     fileName: input.fileName,
     mimeType: input.mimeType,
@@ -1136,7 +1304,7 @@ export async function upsertLocalCreditCustomer(input: {
   const storeId = await resolveLocalStoreId();
   const nowIso = new Date().toISOString();
   const record: LocalCreditCustomer = {
-    id: input.id ?? crypto.randomUUID(),
+    id: input.id ?? generateUUID(),
     storeId,
     name: cleanName,
     phone: input.phone?.trim() || null,
@@ -1266,4 +1434,319 @@ export async function cacheCloudSalesInDexie(
       await posDb.salesOutbox.bulkPut(toPut);
     }
   });
+}
+
+export interface ImportCatalogOfflineRow {
+  action: "create_new" | "update_existing";
+  matchedProductId: number | null;
+  barcode: string | null;
+  name: string;
+  department: string | null;
+  familyGroup: string | null;
+  costNet: number;
+  salePriceGross: number;
+  stock: number;
+  minStock: number;
+  unlimitedStock: boolean;
+  isBulk: boolean;
+  ignorePriceAlert: boolean;
+  pricingMode: PricingMode;
+  targetMarginPercent: number;
+  metadata?: Record<string, unknown>;
+}
+
+/**
+ * Importa un lote de productos desde Excel / CSV 100% offline en Dexie.js:
+ * aplica los cambios al instante en `posDb.products` (disponibles de inmediato en Caja e Inventario)
+ * y encola mutaciones idempotentes (`create_product`, `update_product`, `stock_entry`) en `inventoryOutbox`.
+ */
+export async function importCatalogProductsOffline(params: {
+  duplicatePolicy: "skip" | "update_info" | "update_add_stock";
+  rows: ImportCatalogOfflineRow[];
+}): Promise<{
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  queuedMutationsCount: number;
+}> {
+  const { duplicatePolicy, rows } = params;
+  if (rows.length === 0) {
+    throw new Error("Debes seleccionar al menos 1 producto para importar.");
+  }
+
+  for (const row of rows) {
+    const cleanName = row.name.trim();
+    if (!cleanName) {
+      throw new Error("Hay filas sin nombre de producto válido.");
+    }
+    if (!Number.isFinite(row.salePriceGross) || Math.round(row.salePriceGross) < 1) {
+      throw new Error(
+        `El producto "${cleanName}" tiene precio de venta inválido (debe ser al menos $1 CLP).`
+      );
+    }
+  }
+
+  // Deduplicar filas dentro del mismo archivo por código de barras (última gana)
+  const seenBarcodesInFile = new Map<string, number>();
+  const dedupedRows: ImportCatalogOfflineRow[] = [];
+  for (const row of rows) {
+    const cleanBarcode = row.barcode?.trim() || null;
+    if (cleanBarcode) {
+      const prevIdx = seenBarcodesInFile.get(cleanBarcode);
+      if (prevIdx !== undefined) {
+        dedupedRows[prevIdx] = row;
+        continue;
+      }
+      seenBarcodesInFile.set(cleanBarcode, dedupedRows.length);
+    }
+    dedupedRows.push(row);
+  }
+
+  return posDb.transaction(
+    "rw",
+    posDb.products,
+    posDb.inventoryOutbox,
+    posDb.syncMeta,
+    async () => {
+      const storeId = await resolveLocalStoreId();
+      const existingProducts = await posDb.products.toArray();
+      const existingById = new Map<number, LocalProduct>();
+      const existingByBarcode = new Map<string, LocalProduct>();
+      let minId = 0;
+
+      for (const p of existingProducts) {
+        existingById.set(p.id, p);
+        if (p.barcode && p.barcode.trim()) {
+          existingByBarcode.set(p.barcode.trim(), p);
+        }
+        if (p.id < minId) {
+          minId = p.id;
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const productsToPut: LocalProduct[] = [];
+      const mutationsToAdd: LocalInventoryOutbox[] = [];
+      let createdCount = 0;
+      let updatedCount = 0;
+      let skippedCount = 0;
+
+      for (const row of dedupedRows) {
+        const cleanName = row.name.trim().slice(0, 160);
+        const cleanBarcode = row.barcode?.trim().slice(0, 80) || null;
+        const cleanDepartment = row.department?.trim().slice(0, 80) || null;
+        const cleanFamily = row.familyGroup?.trim().slice(0, 120) || null;
+        const costNet = Math.max(0, Math.round(row.costNet));
+        const salePriceGross = Math.max(1, Math.round(row.salePriceGross));
+        const targetMarginPercent = Math.max(
+          0,
+          Math.min(500, Math.round(row.targetMarginPercent))
+        );
+        const unlimitedStock = Boolean(row.unlimitedStock);
+        const isBulk = Boolean(row.isBulk);
+        const stock = unlimitedStock ? 0 : Math.max(0, Math.round(row.stock));
+        const minStock = unlimitedStock
+          ? 0
+          : Math.max(0, Math.round(row.minStock));
+
+        const matchedById =
+          row.action === "update_existing" && row.matchedProductId !== null
+            ? existingById.get(row.matchedProductId)
+            : undefined;
+        const matchedByBarcode = cleanBarcode
+          ? existingByBarcode.get(cleanBarcode)
+          : undefined;
+        const existing = matchedById ?? matchedByBarcode;
+
+        if (existing) {
+          if (duplicatePolicy === "skip") {
+            skippedCount += 1;
+            continue;
+          }
+
+          const canAssignBarcode =
+            !existing.barcode &&
+            cleanBarcode !== null &&
+            !existingByBarcode.has(cleanBarcode);
+          const nextBarcode = canAssignBarcode
+            ? cleanBarcode
+            : existing.barcode;
+          const addStock =
+            !unlimitedStock &&
+            duplicatePolicy === "update_add_stock" &&
+            stock > 0
+              ? stock
+              : 0;
+          const nextStock = unlimitedStock
+            ? 0
+            : existing.stock + addStock;
+          const nextMinStock = unlimitedStock ? 0 : existing.minStock;
+          const nextDepartment = cleanDepartment ?? existing.department ?? null;
+          const nextFamily = cleanFamily ?? existing.familyGroup ?? null;
+          const nextMetadata = row.metadata ?? existing.metadata ?? {};
+
+          const updatedProduct: LocalProduct = {
+            ...existing,
+            barcode: nextBarcode,
+            name: cleanName,
+            department: nextDepartment,
+            familyGroup: nextFamily,
+            costNet,
+            salePriceGross,
+            pricingMode: row.pricingMode,
+            targetMarginPercent,
+            stock: nextStock,
+            minStock: nextMinStock,
+            unlimitedStock,
+            isBulk,
+            ignorePriceAlert:
+              Boolean(row.ignorePriceAlert) || Boolean(existing.ignorePriceAlert),
+            metadata: nextMetadata,
+            isActive: true,
+            isPendingSync: true,
+            updatedAt: nowIso,
+          };
+
+          const updatePayload: UpdateProductMutationPayload = {
+            barcode: nextBarcode,
+            name: cleanName,
+            department: nextDepartment,
+            familyGroup: nextFamily,
+            costNet,
+            salePriceGross,
+            pricingMode: row.pricingMode,
+            targetMarginPercent,
+            minStock: nextMinStock,
+            unlimitedStock,
+            isBulk,
+            isActive: true,
+            metadata: nextMetadata,
+          };
+
+          mutationsToAdd.push({
+            clientMutationId: generateUUID(),
+            storeId,
+            mutationType: "update_product",
+            productId: existing.id,
+            clientProductId: existing.clientProductId ?? null,
+            productNameSnapshot: cleanName,
+            createdAt: nowIso,
+            syncedAt: null,
+            syncStatus: "pending",
+            retryCount: 0,
+            lastError: null,
+            payload: updatePayload,
+          });
+
+          if (addStock > 0) {
+            const stockPayload: StockEntryMutationPayload = {
+              movementType: "manual_entry",
+              quantityDelta: addStock,
+              unitCostNet: costNet,
+              note: "Stock sumado desde importación offline Excel / CSV",
+            };
+            mutationsToAdd.push({
+              clientMutationId: generateUUID(),
+              storeId,
+              mutationType: "stock_entry",
+              productId: existing.id,
+              clientProductId: existing.clientProductId ?? null,
+              productNameSnapshot: cleanName,
+              createdAt: nowIso,
+              syncedAt: null,
+              syncStatus: "pending",
+              retryCount: 0,
+              lastError: null,
+              payload: stockPayload,
+            });
+          }
+
+          productsToPut.push(updatedProduct);
+          existingById.set(updatedProduct.id, updatedProduct);
+          if (nextBarcode) {
+            existingByBarcode.set(nextBarcode, updatedProduct);
+          }
+          updatedCount += 1;
+        } else {
+          minId -= 1;
+          const tempLocalId = minId;
+          const clientProductId = generateUUID();
+          const createPayload: CreateProductMutationPayload = {
+            barcode: cleanBarcode,
+            name: cleanName,
+            department: cleanDepartment,
+            familyGroup: cleanFamily,
+            costNet,
+            salePriceGross,
+            pricingMode: row.pricingMode,
+            targetMarginPercent,
+            stock,
+            minStock,
+            unlimitedStock,
+            isBulk,
+            metadata: row.metadata ?? {},
+          };
+
+          const newProduct: LocalProduct = {
+            id: tempLocalId,
+            storeId,
+            clientProductId,
+            isPendingSync: true,
+            barcode: cleanBarcode,
+            name: cleanName,
+            department: cleanDepartment,
+            familyGroup: cleanFamily,
+            costNet,
+            salePriceGross,
+            pricingMode: row.pricingMode,
+            targetMarginPercent,
+            stock,
+            minStock,
+            unlimitedStock,
+            isBulk,
+            ignorePriceAlert: Boolean(row.ignorePriceAlert),
+            metadata: row.metadata ?? {},
+            isActive: true,
+            updatedAt: nowIso,
+          };
+
+          mutationsToAdd.push({
+            clientMutationId: generateUUID(),
+            storeId,
+            mutationType: "create_product",
+            productId: tempLocalId,
+            clientProductId,
+            productNameSnapshot: cleanName,
+            createdAt: nowIso,
+            syncedAt: null,
+            syncStatus: "pending",
+            retryCount: 0,
+            lastError: null,
+            payload: createPayload,
+          });
+
+          productsToPut.push(newProduct);
+          existingById.set(tempLocalId, newProduct);
+          if (cleanBarcode) {
+            existingByBarcode.set(cleanBarcode, newProduct);
+          }
+          createdCount += 1;
+        }
+      }
+
+      if (productsToPut.length > 0) {
+        await posDb.products.bulkPut(productsToPut);
+      }
+      if (mutationsToAdd.length > 0) {
+        await posDb.inventoryOutbox.bulkAdd(mutationsToAdd);
+      }
+
+      return {
+        createdCount,
+        updatedCount,
+        skippedCount,
+        queuedMutationsCount: mutationsToAdd.length,
+      };
+    }
+  );
 }

@@ -30,7 +30,7 @@ const serwist = new Serwist({
     {
       matcher: ({ request }) => request.mode === "navigate",
       handler: new NetworkFirst({
-        cacheName: "pos-pages-shell-v2",
+        cacheName: "pos-pages-shell-v3",
         networkTimeoutSeconds: 3,
         plugins: [
           {

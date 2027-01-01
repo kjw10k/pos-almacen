@@ -76,6 +76,7 @@ import {
 } from "@/lib/offline/sync-engine";
 import { shouldShowPackUnpackAlert } from "@/lib/pack-heuristics";
 import { formatChileanRutLive } from "@/lib/sanitize";
+import { generateUUID } from "@/lib/uuid";
 
 interface InvoiceScannerModalProps {
   open: boolean;
@@ -874,7 +875,7 @@ export function InvoiceScannerModal({
     setRows((prev) => [
       ...prev,
       {
-        tempId: `manual-${crypto.randomUUID().slice(0, 8)}`,
+        tempId: `manual-${generateUUID().slice(0, 8)}`,
         included: true,
         rawCode: null,
         rawDescription: "Producto ingresado manualmente",

@@ -12,6 +12,7 @@ import {
   Tag,
   Trash2,
 } from "lucide-react";
+import type { StoreFeatureFlags } from "@/config/verticals";
 import {
   calculateSurchargeOverGrossCost,
   formatCLP,
@@ -22,10 +23,15 @@ import type { InventoryDataState } from "../hooks/useInventoryData";
 
 interface InventoryTableProps {
   data: InventoryDataState;
+  features: StoreFeatureFlags;
   onEditProduct: (product: LocalProduct) => void;
 }
 
-export function InventoryTable({ data, onEditProduct }: InventoryTableProps) {
+export function InventoryTable({
+  data,
+  features,
+  onEditProduct,
+}: InventoryTableProps) {
   const {
     products,
     outboxSnapshot,
@@ -158,30 +164,37 @@ export function InventoryTable({ data, onEditProduct }: InventoryTableProps) {
                           )}
                         </div>
                         <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={togglingBulkId === product.id}
-                            onClick={() => void handleToggleBulkMode(product)}
-                            title={
-                              product.isBulk
-                                ? "Cambiar a Por Unidad"
-                                : "Cambiar a Por Kilo (kg)"
-                            }
-                            className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold transition-colors disabled:opacity-50 ${
-                              product.isBulk
-                                ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
-                                : "bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900"
-                            }`}
-                          >
-                            {product.isBulk ? (
-                              <>
-                                <Scale className="h-2.5 w-2.5" />
-                                Por Kilo
-                              </>
-                            ) : (
-                              <>Unidad</>
-                            )}
-                          </button>
+                          {features.bulkWeight ? (
+                            <button
+                              type="button"
+                              disabled={togglingBulkId === product.id}
+                              onClick={() => void handleToggleBulkMode(product)}
+                              title={
+                                product.isBulk
+                                  ? "Cambiar a Por Unidad"
+                                  : "Cambiar a Por Kilo (kg)"
+                              }
+                              className={`inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-bold transition-colors disabled:opacity-50 ${
+                                product.isBulk
+                                  ? "bg-emerald-100 text-emerald-900 hover:bg-emerald-200"
+                                  : "bg-slate-100 text-slate-600 hover:bg-slate-200 hover:text-slate-900"
+                              }`}
+                            >
+                              {product.isBulk ? (
+                                <>
+                                  <Scale className="h-2.5 w-2.5" />
+                                  Por Kilo
+                                </>
+                              ) : (
+                                <>Unidad</>
+                              )}
+                            </button>
+                          ) : product.isBulk ? (
+                            <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900">
+                              <Scale className="h-2.5 w-2.5" />
+                              Por Kilo
+                            </span>
+                          ) : null}
                           {pricingMode === "fixed_suggested" && (
                             <span className="inline-flex items-center gap-1 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
                               <Lock className="h-2.5 w-2.5" />
@@ -370,20 +383,22 @@ export function InventoryTable({ data, onEditProduct }: InventoryTableProps) {
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              disabled={!isOnline}
-              onClick={() => setStandardizeModalOpen(true)}
-              title={
-                isOnline
-                  ? "Estandarizar los nombres de los productos seleccionados con Gemini 4 Hydrogen"
-                  : "Requiere conexión a internet"
-              }
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/50 bg-indigo-500/20 px-4 py-2.5 text-sm font-extrabold text-indigo-200 hover:bg-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              <span aria-hidden="true">✨</span>
-              <span>Ordenar Nombres</span>
-            </button>
+            {features.aiCatalogTools && (
+              <button
+                type="button"
+                disabled={!isOnline}
+                onClick={() => setStandardizeModalOpen(true)}
+                title={
+                  isOnline
+                    ? "Estandarizar los nombres de los productos seleccionados con Gemini 4 Hydrogen"
+                    : "Requiere conexión a internet"
+                }
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-400/50 bg-indigo-500/20 px-4 py-2.5 text-sm font-extrabold text-indigo-200 hover:bg-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <span aria-hidden="true">✨</span>
+                <span>Ordenar Nombres</span>
+              </button>
+            )}
 
             <button
               type="button"

@@ -9,12 +9,19 @@ import {
   Loader2,
   ShieldCheck,
   Store,
+  X,
 } from "lucide-react";
 import Link from "next/link";
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
+  clearLogoutBackupNotice,
+  deleteGuestIndexedDbIfExists,
+  loadLogoutBackupNotice,
+  saveLastStoreBranding,
+  saveLastStoreConfigSnapshot,
   setActiveLocalStoreId,
   type LocalStoreInfo,
+  type LogoutBackupNotice,
 } from "@/lib/offline/db";
 
 // Anchos relativos de las barras del código decorativo (patrón fijo, sin aleatoriedad)
@@ -49,6 +56,13 @@ export default function LoginPage() {
   const [showCode, setShowCode] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [backupNotice, setBackupNotice] = useState<LogoutBackupNotice | null>(
+    null
+  );
+
+  useEffect(() => {
+    setBackupNotice(loadLogoutBackupNotice());
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -77,7 +91,16 @@ export default function LoginPage() {
         return;
       }
 
+      // Sobrescritura atómica de identidad y configuración de la tienda recién autenticada
       setActiveLocalStoreId(data.store.id);
+      saveLastStoreBranding({
+        name: data.store.name,
+        logoUrl: data.store.logoUrl ?? null,
+        primaryColor: data.store.primaryColor || "#10b981",
+      });
+      saveLastStoreConfigSnapshot(data.store);
+      clearLogoutBackupNotice();
+      deleteGuestIndexedDbIfExists();
 
       // Navegación completa para inicializar Dexie.js aislado para este store_id
       window.location.href = "/caja";
@@ -124,6 +147,47 @@ export default function LoginPage() {
           <p className="mt-2 text-base text-slate-700">
             Escribe la clave de acceso de tu negocio para abrir la caja.
           </p>
+
+          {backupNotice && (
+            <div
+              role="status"
+              className="mt-5 flex items-start justify-between gap-3 rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+            >
+              <div className="flex items-start gap-2.5">
+                <ShieldCheck
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <div className="space-y-0.5">
+                  <div className="font-black">
+                    Respaldo local conservado ({backupNotice.storeName})
+                  </div>
+                  <p className="font-medium text-amber-900">
+                    Quedaron{" "}
+                    <strong>
+                      {backupNotice.total}{" "}
+                      {backupNotice.total === 1
+                        ? "operación pendiente"
+                        : "operaciones pendientes"}
+                    </strong>{" "}
+                    guardadas en este equipo. Se sincronizarán automáticamente
+                    cuando vuelvas a iniciar sesión con internet.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  clearLogoutBackupNotice();
+                  setBackupNotice(null);
+                }}
+                className="cursor-pointer rounded-lg p-1 text-amber-800 hover:bg-amber-200/60"
+                aria-label="Cerrar aviso de respaldo"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
 
           <form onSubmit={handleSubmit} className="mt-8 space-y-5" noValidate>
             <div>

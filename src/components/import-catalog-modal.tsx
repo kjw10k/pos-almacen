@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Sparkles,
   Trash2,
+  WifiOff,
   X,
   Zap,
 } from "lucide-react";
@@ -45,22 +46,32 @@ import {
   normalizeFamilyKey,
   normalizeLiquidBareSizeInName,
 } from "@/lib/family-pricing";
-import type { LocalProduct } from "@/lib/offline/db";
+import {
+  importCatalogProductsOffline,
+  type LocalProduct,
+} from "@/lib/offline/db";
 import { pullCatalogDelta } from "@/lib/offline/sync-engine";
 import {
   areVariantsCompatible,
   computeTokenSimilarity,
   computeTrigramSimilarity,
 } from "@/lib/product-matching";
+import { generateUUID } from "@/lib/uuid";
 
 interface ImportCatalogModalProps {
   open: boolean;
   existingProducts: LocalProduct[];
+  isOnline: boolean;
+  isEffectivelyOffline: boolean;
+  aiEnabled: boolean;
+  familyPriceAlertsEnabled: boolean;
+  defaultTargetMarginPercent?: number;
   onClose: () => void;
   onImported: (summary: {
     createdCount: number;
     updatedCount: number;
     skippedCount: number;
+    savedOffline?: boolean;
   }) => void;
 }
 
@@ -240,9 +251,17 @@ function autoDetectMapping(headers: string[]): ColumnMapping {
 export function ImportCatalogModal({
   open,
   existingProducts,
+  isOnline,
+  isEffectivelyOffline,
+  aiEnabled,
+  familyPriceAlertsEnabled,
+  defaultTargetMarginPercent = 30,
   onClose,
   onImported,
 }: ImportCatalogModalProps) {
+  const offlineMode = isEffectivelyOffline || !isOnline;
+  const canUseAi = aiEnabled && !offlineMode;
+
   const [step, setStep] = useState<ImportStep>("upload");
   const [error, setError] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -300,6 +319,7 @@ export function ImportCatalogModal({
     createdCount: number;
     updatedCount: number;
     skippedCount: number;
+    savedOffline?: boolean;
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -444,7 +464,7 @@ export function ImportCatalogModal({
         : 0;
 
       rawBaseRows.push({
-        rowId: `imp-${i}-${crypto.randomUUID().slice(0, 6)}`,
+        rowId: `imp-${i}-${generateUUID().slice(0, 6)}`,
         barcode: rawBarcode,
         originalName: rawName.slice(0, 160),
         department: rawDepartment,
@@ -847,7 +867,7 @@ export function ImportCatalogModal({
       )
     );
 
-    if (catalogSiblingIds.length > 0) {
+    if (!offlineMode && catalogSiblingIds.length > 0) {
       setLevelingCatalogFamily(familyKey);
       try {
         const res = await setFamilyPriceAlertIgnoredAction({
@@ -884,8 +904,8 @@ export function ImportCatalogModal({
       )
     );
 
-    // 2. Si existen hermanos en catálogo con precio distinto, nivelarlos en Neon también
-    if (catalogSiblingIds.length > 0) {
+    // 2. Si existen hermanos en catálogo con precio distinto y hay conexión, nivelarlos en Neon también
+    if (!offlineMode && catalogSiblingIds.length > 0) {
       setLevelingCatalogFamily(familyKey);
       try {
         const res = await bulkUpdatePricesAction({
@@ -924,7 +944,14 @@ export function ImportCatalogModal({
       })
     );
 
-    // 2. Nivelar hermanos del catálogo que estuvieran desfasados
+    // 2. Nivelar hermanos del catálogo que estuvieran desfasados (solo si hay internet)
+    if (offlineMode) {
+      setLeveledNotice(
+        `Todas las familias del archivo (${importFamilyMismatches.length}) fueron niveladas al precio más alto.`
+      );
+      return;
+    }
+
     setLevelingCatalogFamily("__all__");
     try {
       for (const m of importFamilyMismatches) {
@@ -962,30 +989,59 @@ export function ImportCatalogModal({
       return;
     }
 
+    const invalidPriceRow = included.find(
+      (r) => !Number.isFinite(r.salePriceGross) || Math.round(r.salePriceGross) < 1
+    );
+    if (invalidPriceRow) {
+      setError(
+        `El producto "${invalidPriceRow.finalName || invalidPriceRow.originalName}" tiene precio $0. Ingresa un precio de venta válido (al menos $1 CLP) o desmárcalo antes de importar.`
+      );
+      return;
+    }
+
+    const mappedRows = included.map((r) => ({
+      action: r.action,
+      matchedProductId:
+        r.action === "update_existing" && r.matchedProduct
+          ? r.matchedProduct.id
+          : null,
+      barcode: r.barcode.trim() || null,
+      name: r.finalName.trim() || r.originalName.trim(),
+      department: r.department.trim() || null,
+      familyGroup: r.familyGroup.trim() || null,
+      costNet: r.costNet,
+      salePriceGross: r.salePriceGross,
+      stock: r.unlimitedStock ? 0 : r.stock,
+      minStock: r.unlimitedStock ? 0 : 5,
+      unlimitedStock: r.unlimitedStock,
+      isBulk: r.isBulk,
+      ignorePriceAlert: r.ignorePriceAlert,
+      pricingMode: "margin" as const,
+      targetMarginPercent: defaultTargetMarginPercent,
+    }));
+
     setImporting(true);
     try {
+      if (offlineMode) {
+        const offlineRes = await importCatalogProductsOffline({
+          duplicatePolicy,
+          rows: mappedRows,
+        });
+        const summary = {
+          createdCount: offlineRes.createdCount,
+          updatedCount: offlineRes.updatedCount,
+          skippedCount: offlineRes.skippedCount,
+          savedOffline: true,
+        };
+        setImportResult(summary);
+        setStep("done");
+        onImported(summary);
+        return;
+      }
+
       const res = await importCatalogProductsAction({
         duplicatePolicy,
-        rows: included.map((r) => ({
-          action: r.action,
-          matchedProductId:
-            r.action === "update_existing" && r.matchedProduct
-              ? r.matchedProduct.id
-              : null,
-          barcode: r.barcode.trim() || null,
-          name: r.finalName.trim() || r.originalName.trim(),
-          department: r.department.trim() || null,
-          familyGroup: r.familyGroup.trim() || null,
-          costNet: r.costNet,
-          salePriceGross: r.salePriceGross,
-          stock: r.unlimitedStock ? 0 : r.stock,
-          minStock: r.unlimitedStock ? 0 : 5,
-          unlimitedStock: r.unlimitedStock,
-          isBulk: r.isBulk,
-          ignorePriceAlert: r.ignorePriceAlert,
-          pricingMode: "margin",
-          targetMarginPercent: 30,
-        })),
+        rows: mappedRows,
       });
 
       if (!res.ok || !res.data) {
@@ -994,9 +1050,16 @@ export function ImportCatalogModal({
       }
 
       await pullCatalogDelta();
-      setImportResult(res.data);
+      const summary = { ...res.data, savedOffline: false };
+      setImportResult(summary);
       setStep("done");
-      onImported(res.data);
+      onImported(summary);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "No se pudo completar la importación del catálogo."
+      );
     } finally {
       setImporting(false);
     }
@@ -1053,8 +1116,11 @@ export function ImportCatalogModal({
                 Importar Catálogo desde Excel / CSV (eleventa)
               </h2>
               <p className="text-xs text-slate-300">
-                1° Limpieza y Familias con Gemini 4 Hydrogen → 2° Cruce contra
-                Neon → 3° Nivelación de Precios
+                {offlineMode
+                  ? "Modo Offline (sin IA) → Limpieza local → Guardado en Dexie.js con sincronización diferida"
+                  : !aiEnabled
+                    ? "Modo Directo (sin IA) → Limpieza local → Cruce contra catálogo y guardado"
+                    : "Modo Directo / Offline (sin IA) o Análisis Asistido con IA (Online)"}
               </p>
             </div>
           </div>
@@ -1094,7 +1160,71 @@ export function ImportCatalogModal({
 
         {/* PASO 1: Subir archivo Excel / CSV */}
         {step === "upload" && (
-          <div className="p-6">
+          <div className="space-y-4 overflow-y-auto p-6">
+            {offlineMode && (
+              <div className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-950">
+                <WifiOff className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                <span>
+                  Sin internet — puedes importar tu Excel o CSV ahora mismo{" "}
+                  <strong>sin análisis IA</strong>. Los productos quedarán
+                  activos al instante en Caja e Inventario y se subirán
+                  automáticamente a Neon cuando vuelva la conexión.
+                </span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3.5 text-xs text-emerald-950">
+                <div className="flex items-center gap-1.5 font-black text-emerald-900">
+                  <Zap className="h-4 w-4 text-emerald-600" />
+                  <span>Directo / Offline (Sin IA)</span>
+                  <span className="ml-auto rounded-full bg-emerald-200 px-2 py-0.5 text-[10px] font-black text-emerald-900">
+                    Siempre activo
+                  </span>
+                </div>
+                <p className="mt-1 text-emerald-900/80">
+                  Mantiene los nombres originales de tu CSV/Excel, descarta
+                  basura y duplicados, y cruza contra tu catálogo local sin usar
+                  IA ni requerir internet.
+                </p>
+              </div>
+
+              <div
+                className={`rounded-xl border p-3.5 text-xs ${
+                  canUseAi
+                    ? "border-indigo-200 bg-indigo-50/70 text-indigo-950"
+                    : "border-slate-200 bg-slate-50 text-slate-600"
+                }`}
+              >
+                <div className="flex items-center gap-1.5 font-black">
+                  <Sparkles
+                    className={`h-4 w-4 ${canUseAi ? "text-indigo-600" : "text-slate-400"}`}
+                  />
+                  <span>Asistido con IA (Online)</span>
+                  <span
+                    className={`ml-auto rounded-full px-2 py-0.5 text-[10px] font-black ${
+                      canUseAi
+                        ? "bg-indigo-200 text-indigo-900"
+                        : "bg-slate-200 text-slate-600"
+                    }`}
+                  >
+                    {!aiEnabled
+                      ? "Desactivado"
+                      : offlineMode
+                        ? "Sin internet"
+                        : "Disponible"}
+                  </span>
+                </div>
+                <p className="mt-1 opacity-85">
+                  {!aiEnabled
+                    ? "El módulo Herramientas IA de Catálogo está desactivado para este local. Usa la importación directa sin IA."
+                    : offlineMode
+                      ? "Requiere conexión a internet para estandarizar nombres y familias con Gemini."
+                      : "Opcional: estandariza nombres y agrupa familias automáticamente con Gemini antes de revisar."}
+                </p>
+              </div>
+            </div>
+
             <input
               ref={fileInputRef}
               type="file"
@@ -1109,7 +1239,7 @@ export function ImportCatalogModal({
               }}
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
-              className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-10 text-center transition-colors ${
+              className={`flex flex-col items-center justify-center rounded-2xl border-2 border-dashed p-9 text-center transition-colors ${
                 isDragging
                   ? "border-emerald-500 bg-emerald-50"
                   : "border-slate-300 bg-slate-50"
@@ -1122,9 +1252,9 @@ export function ImportCatalogModal({
                 Sube tu archivo .xlsx o .csv de eleventa o Excel
               </h3>
               <p className="mt-1 max-w-md text-sm text-slate-600">
-                Gemini 4 Hydrogen limpiará automáticamente los nombres, asignará
-                familias de variantes, cruzará contra tu catálogo actual y
-                detectará precios desfasados antes de guardar.
+                {canUseAi
+                  ? "En el siguiente paso podrás elegir entre importar directo sin IA o analizar y estandarizar con Gemini."
+                  : "La lectura y limpieza del archivo se ejecuta 100% en tu navegador, sin necesidad de análisis por IA."}
               </p>
               <button
                 type="button"
@@ -1135,8 +1265,8 @@ export function ImportCatalogModal({
                 Elegir Archivo Excel / CSV
               </button>
               <p className="mt-3 text-xs text-slate-400">
-                Hasta 5.000 productos por archivo • Modo paralelo ultrarrápido •
-                Compatible con eleventa
+                Hasta 5.000 productos por archivo • Compatible con Excel, CSV y
+                eleventa
               </p>
             </div>
           </div>
@@ -1302,20 +1432,46 @@ export function ImportCatalogModal({
                   type="button"
                   onClick={handlePrepareWithoutAi}
                   title="Sube tu catálogo de inmediato manteniendo los nombres actuales del archivo (con limpieza de basura, duplicados y perecibles)"
-                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-2.5 text-sm font-extrabold text-amber-950 hover:bg-amber-100"
+                  className={
+                    !canUseAi
+                      ? "inline-flex cursor-pointer items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-emerald-700"
+                      : "inline-flex cursor-pointer items-center gap-1.5 rounded-xl border-2 border-amber-400 bg-amber-50 px-4 py-2.5 text-sm font-extrabold text-amber-950 hover:bg-amber-100"
+                  }
                 >
-                  <Zap className="h-4 w-4 text-amber-600" />
-                  Importar sin IA (mantener nombres actuales)
+                  <Zap
+                    className={`h-4 w-4 ${!canUseAi ? "text-emerald-100" : "text-amber-600"}`}
+                  />
+                  {!canUseAi
+                    ? "Continuar sin IA (Modo Local)"
+                    : "Importar sin IA (mantener nombres)"}
+                  {!canUseAi && <ArrowRight className="h-4 w-4" />}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => void handleMandatoryPrepareAndMatch()}
-                  className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-indigo-700"
-                >
-                  <Sparkles className="h-4 w-4" />
-                  Analizar con IA y Cruzar Catálogo
-                  <ArrowRight className="h-4 w-4" />
-                </button>
+                {aiEnabled && (
+                  <button
+                    type="button"
+                    disabled={offlineMode}
+                    title={
+                      offlineMode
+                        ? "Requiere conexión a internet para analizar con Gemini"
+                        : "Estandarizar nombres y familias con Gemini antes de revisar"
+                    }
+                    onClick={() => void handleMandatoryPrepareAndMatch()}
+                    className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-indigo-700 disabled:cursor-not-allowed disabled:bg-slate-200 disabled:text-slate-500"
+                  >
+                    {offlineMode ? (
+                      <>
+                        <WifiOff className="h-4 w-4" />
+                        Analizar con IA (sin internet)
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-4 w-4" />
+                        Analizar con IA y Cruzar Catálogo
+                        <ArrowRight className="h-4 w-4" />
+                      </>
+                    )}
+                  </button>
+                )}
               </div>
             </div>
           </>
@@ -1440,8 +1596,19 @@ export function ImportCatalogModal({
                 </div>
               )}
 
+              {offlineMode && (
+                <div className="flex items-center gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-bold text-amber-950">
+                  <WifiOff className="h-4 w-4 shrink-0 text-amber-600" />
+                  <span>
+                    Modo Offline activo: al confirmar se guardará localmente en
+                    este equipo (Dexie.js) y se sincronizará con Neon al
+                    reconectar.
+                  </span>
+                </div>
+              )}
+
               {/* ALERTA VISIBLE DE PRECIOS DESFASADOS POR FAMILIA (CSV + Catálogo) */}
-              {importFamilyMismatches.length > 0 && (
+              {familyPriceAlertsEnabled && importFamilyMismatches.length > 0 && (
                 <div className="rounded-xl border-2 border-amber-400 bg-amber-50 p-3.5 text-xs text-amber-950 shadow-2xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2 text-sm font-black">
@@ -1987,8 +2154,12 @@ export function ImportCatalogModal({
                 >
                   {importing && <Loader2 className="h-4 w-4 animate-spin" />}
                   {importing
-                    ? "Guardando en Neon..."
-                    : `Confirmar e Importar (${summaryCounts.total})`}
+                    ? offlineMode
+                      ? "Guardando offline..."
+                      : "Guardando en Neon..."
+                    : offlineMode
+                      ? `Guardar Offline (${summaryCounts.total})`
+                      : `Confirmar e Importar (${summaryCounts.total})`}
                 </button>
               </div>
             </div>
@@ -2003,11 +2174,14 @@ export function ImportCatalogModal({
             </div>
             <div>
               <h3 className="text-xl font-black text-slate-900">
-                ¡Importación Completada!
+                {importResult.savedOffline
+                  ? "¡Importación Offline Guardada!"
+                  : "¡Importación Completada!"}
               </h3>
               <p className="mt-1 text-sm text-slate-600">
-                Catálogo estandarizado en Neon Postgres y sincronizado con Caja
-                (Dexie.js).
+                {importResult.savedOffline
+                  ? "Productos guardados localmente en Dexie.js y disponibles al instante en Caja e Inventario. Se sincronizarán automáticamente con Neon cuando vuelva internet."
+                  : "Catálogo guardado en Neon Postgres y sincronizado con Caja (Dexie.js)."}
               </p>
             </div>
             <div className="grid w-full max-w-md grid-cols-3 gap-3 rounded-2xl border border-slate-200 bg-slate-50 p-4">

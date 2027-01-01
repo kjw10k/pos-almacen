@@ -6,6 +6,7 @@ import { saveLocalStoreConfig, type LocalStoreInfo } from "@/lib/offline/db";
 import type { SyncEngineState } from "@/lib/offline/sync-engine";
 
 interface UseMercadoPagoPointParams {
+  enabled?: boolean;
   resolvedStore: LocalStoreInfo;
   syncState: SyncEngineState;
   paymentMethod: PaymentMethod;
@@ -17,6 +18,7 @@ interface UseMercadoPagoPointParams {
 }
 
 export function useMercadoPagoPoint({
+  enabled = true,
   resolvedStore,
   syncState,
   paymentMethod,
@@ -30,7 +32,9 @@ export function useMercadoPagoPoint({
   const [switchingMpMode, setSwitchingMpMode] = useState(false);
 
   const hasLinkedMpTerminal = Boolean(
-    resolvedStore.mpTerminalId && resolvedStore.mpHasAccessToken !== false
+    enabled &&
+      resolvedStore.mpTerminalId &&
+      resolvedStore.mpHasAccessToken !== false
   );
   const isMpInPdvMode =
     hasLinkedMpTerminal && resolvedStore.mpOperatingMode !== "STANDALONE";

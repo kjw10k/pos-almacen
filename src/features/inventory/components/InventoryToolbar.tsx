@@ -14,6 +14,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import type { StoreFeatureFlags } from "@/config/verticals";
 import { formatCLP, formatDateTimeCL } from "@/lib/currency";
 import { removeQueuedInvoice, type LocalQueuedInvoice } from "@/lib/offline/db";
 import {
@@ -24,12 +25,16 @@ import type { InventoryDataState } from "../hooks/useInventoryData";
 
 interface InventoryToolbarProps {
   data: InventoryDataState;
+  features: StoreFeatureFlags;
+  inventoryTitle: string;
   onOpenCreateProduct: () => void;
   onOpenInvoiceModal: (queuedInvoice: LocalQueuedInvoice | null) => void;
 }
 
 export function InventoryToolbar({
   data,
+  features,
+  inventoryTitle,
   onOpenCreateProduct,
   onOpenInvoiceModal,
 }: InventoryToolbarProps) {
@@ -108,45 +113,52 @@ export function InventoryToolbar({
       <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
         <h1 className="flex items-center gap-2.5 text-3xl font-black tracking-tight text-slate-900">
           <Package className="h-7 w-7 text-emerald-600" />
-          Inventario
+          {inventoryTitle}
         </h1>
 
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => onOpenInvoiceModal(null)}
-            className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-black text-white shadow-xs transition-colors hover:bg-slate-800"
-          >
-            <span aria-hidden="true">📸</span>
-            <span>
-              {isEffectivelyOffline ? "Encolar Factura" : "Factura IA"}
-            </span>
-            {queuedInvoices.length > 0 && (
-              <span className="rounded-full bg-amber-400 px-2 py-0.5 text-xs font-black text-slate-950">
-                {queuedInvoices.length}
+          {features.aiInvoiceScanner && (
+            <button
+              type="button"
+              onClick={() => onOpenInvoiceModal(null)}
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-sm font-black text-white shadow-xs transition-colors hover:bg-slate-800"
+            >
+              <span aria-hidden="true">📸</span>
+              <span>
+                {isEffectivelyOffline ? "Encolar Factura" : "Factura IA"}
               </span>
-            )}
-          </button>
+              {queuedInvoices.length > 0 && (
+                <span className="rounded-full bg-amber-400 px-2 py-0.5 text-xs font-black text-slate-950">
+                  {queuedInvoices.length}
+                </span>
+              )}
+            </button>
+          )}
 
           <button
             type="button"
-            disabled={!isOnline}
             onClick={() => setImportModalOpen(true)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-bold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
           >
             <span aria-hidden="true">📥</span>
-            <span>Importar Excel</span>
+            <span>
+              {isEffectivelyOffline
+                ? "Importar CSV (Offline)"
+                : "Importar Excel / CSV"}
+            </span>
           </button>
 
-          <button
-            type="button"
-            disabled={!isOnline || (products?.length ?? 0) === 0}
-            onClick={() => setStandardizeModalOpen(true)}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-sm font-bold text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <span aria-hidden="true">✨</span>
-            <span>Ordenar IA</span>
-          </button>
+          {features.aiCatalogTools && (
+            <button
+              type="button"
+              disabled={!isOnline || (products?.length ?? 0) === 0}
+              onClick={() => setStandardizeModalOpen(true)}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-sm font-bold text-indigo-900 hover:border-indigo-400 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span aria-hidden="true">✨</span>
+              <span>Ordenar IA</span>
+            </button>
+          )}
 
           <button
             type="button"
@@ -172,7 +184,7 @@ export function InventoryToolbar({
       </div>
 
       {/* Sección: Facturas en cola (esperando internet) */}
-      {queuedInvoices.length > 0 && (
+      {features.aiInvoiceScanner && queuedInvoices.length > 0 && (
         <section className="rounded-2xl border-2 border-sky-300 bg-sky-50/80 p-4 shadow-2xs">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5">
@@ -262,7 +274,7 @@ export function InventoryToolbar({
       )}
 
       {/* Banner de Alerta: Precios desfasados dentro de una misma Familia */}
-      {familyMismatches.length > 0 && (
+      {features.familyPriceAlerts && familyMismatches.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-amber-300 bg-amber-50 px-4 py-3.5 text-amber-950 shadow-2xs">
           <div className="flex items-start gap-3">
             <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" />
@@ -346,15 +358,22 @@ export function InventoryToolbar({
         <div className="flex flex-wrap items-center gap-1.5">
           {(
             [
-              { id: "active", label: "Activos" },
+              { id: "active", label: "Activos", visible: true },
               {
                 id: "perishables",
                 label: `🥬 Precios Granel / Perecibles (${kpis.unlimitedCount})`,
+                visible: features.perishablesQuickList,
               },
-              { id: "low_stock", label: `Stock bajo (${kpis.lowStockCount})` },
-              { id: "all", label: "Todos" },
+              {
+                id: "low_stock",
+                label: `Stock bajo (${kpis.lowStockCount})`,
+                visible: true,
+              },
+              { id: "all", label: "Todos", visible: true },
             ] as const
-          ).map((tab) => (
+          )
+            .filter((tab) => tab.visible)
+            .map((tab) => (
             <button
               key={tab.id}
               type="button"

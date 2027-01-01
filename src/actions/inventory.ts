@@ -574,7 +574,6 @@ export async function importCatalogProductsAction(
 
   try {
     const tenant = await requireTenant();
-    requireFeature(tenant, "aiCatalogTools");
     const { store } = tenant;
     const { duplicatePolicy, rows } = parsed.data;
     const SQL_CHUNK_SIZE = 250;

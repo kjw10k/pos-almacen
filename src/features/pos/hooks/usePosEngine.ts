@@ -3,6 +3,10 @@
 import { useLiveQuery } from "dexie-react-hooks";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  resolveStoreConfig,
+  type ResolvedStoreConfig,
+} from "@/config/verticals";
+import {
   getContrastTextForHex,
   normalizeHexColor,
 } from "@/lib/logo-resize";
@@ -22,9 +26,13 @@ import { usePosQuickRestock } from "./usePosQuickRestock";
 
 interface UsePosEngineOptions {
   scannerFirst: boolean;
+  storeConfig?: ResolvedStoreConfig;
 }
 
-export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
+export function usePosEngine({
+  scannerFirst,
+  storeConfig: providedStoreConfig,
+}: UsePosEngineOptions) {
   const [syncState, setSyncState] = useState<SyncEngineState>(
     INITIAL_SYNC_ENGINE_STATE
   );
@@ -39,7 +47,11 @@ export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
   }, []);
 
   const resolvedStore = activeStore ?? DEFAULT_STORE_INFO;
-  const brandColor = normalizeHexColor(resolvedStore.primaryColor);
+  const storeConfig =
+    providedStoreConfig ??
+    resolvedStore.storeConfig ??
+    resolveStoreConfig(resolvedStore);
+  const brandColor = normalizeHexColor(storeConfig.theme.primaryColor);
   const brandContrast = getContrastTextForHex(brandColor);
 
   // Refs puente para evitar dependencias circulares entre catálogo, carrito y reposición
@@ -108,6 +120,7 @@ export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
   });
 
   const point = useMercadoPagoPoint({
+    enabled: storeConfig.features.mercadoPagoPoint,
     resolvedStore,
     syncState,
     paymentMethod: checkout.paymentMethod,
@@ -117,6 +130,14 @@ export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
     flashFeedback: catalog.flashFeedback,
     searchInputRef: catalog.searchInputRef,
   });
+
+  // Si el módulo Fiados se desactiva mientras estaba seleccionado, volver a Efectivo
+  const { paymentMethod: currentPaymentMethod, selectPaymentMethod } = checkout;
+  useEffect(() => {
+    if (!storeConfig.features.fiados && currentPaymentMethod === "credit") {
+      selectPaymentMethod("cash");
+    }
+  }, [storeConfig.features.fiados, currentPaymentMethod, selectPaymentMethod]);
 
   usePosKeyboardShortcuts({
     scannerFirst,
@@ -150,6 +171,7 @@ export function usePosEngine({ scannerFirst }: UsePosEngineOptions) {
   return {
     syncState,
     resolvedStore,
+    storeConfig,
     brandColor,
     brandContrast,
     catalog,

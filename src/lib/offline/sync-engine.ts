@@ -1,10 +1,12 @@
 "use client";
 
 import { normalizePaymentFields } from "@/lib/currency";
+import { generateUUID } from "@/lib/uuid";
 import {
   clearActiveLocalStoreSession,
   posDb,
   saveLastStoreBranding,
+  saveLastStoreConfigSnapshot,
   setActiveLocalStoreId,
   SYNC_META_KEYS,
   type LocalCreditCustomer,
@@ -152,6 +154,12 @@ async function pushUnlimitedFlagsToNeon(
     if (response.status === 401) {
       handleUnauthorizedSession();
       return { synced: false, networkFailed: false };
+    }
+
+    if (response.status === 403) {
+      // Módulo desactivado en servidor: detener reintentos sobre este endpoint
+      lastUnlimitedFlagsSignature = signature;
+      return { synced: true, networkFailed: false };
     }
 
     if (response.ok) {
@@ -441,7 +449,7 @@ async function pushPendingInventoryFIFO(): Promise<{
           ? {
               clientMutationId: mutation.clientMutationId,
               mutationType: "create_product" as const,
-              clientProductId: mutation.clientProductId ?? crypto.randomUUID(),
+              clientProductId: mutation.clientProductId ?? generateUUID(),
               createdAt: mutation.createdAt,
               payload: mutation.payload,
             }
@@ -510,6 +518,24 @@ async function pushPendingInventoryFIFO(): Promise<{
         });
         handleUnauthorizedSession();
         return { networkFailed: true, pushedCount };
+      }
+
+      if (response.status === 403) {
+        const errBody = (await response.json().catch(() => null)) as {
+          error?: string;
+          module?: string;
+          message?: string;
+        } | null;
+        await posDb.inventoryOutbox.update(mutation.clientMutationId, {
+          syncStatus: "conflict",
+          retryCount: mutation.retryCount + 1,
+          lastError:
+            errBody?.message ||
+            (errBody?.module
+              ? `Módulo desactivado (${errBody.module}). Actualiza la configuración del local.`
+              : "Módulo desactivado para este local (HTTP 403)."),
+        });
+        continue;
       }
 
       if (
@@ -623,6 +649,7 @@ async function pushPendingSalesFIFO(): Promise<{
           taxAmount: sale.taxAmount,
           totalAmount: sale.totalAmount,
           taxRate: sale.taxRate,
+          metadata: sale.metadata ?? {},
           items: sale.items,
         }),
       });
@@ -659,6 +686,24 @@ async function pushPendingSalesFIFO(): Promise<{
           conflictItems: conflictData.conflicts ?? null,
         });
         // No bloquea el resto de la cola FIFO
+        continue;
+      }
+
+      if (response.status === 403) {
+        const body = (await response.json().catch(() => null)) as {
+          error?: string;
+          module?: string;
+          message?: string;
+        } | null;
+        await posDb.salesOutbox.update(sale.clientSaleId, {
+          syncStatus: "conflict",
+          retryCount: sale.retryCount + 1,
+          lastError:
+            body?.message ||
+            (body?.module
+              ? `Módulo desactivado (${body.module}): esta venta no puede sincronizarse hasta reactivar el módulo.`
+              : "Operación bloqueada: módulo desactivado para este local (HTTP 403)."),
+        });
         continue;
       }
 
@@ -729,7 +774,8 @@ async function pullCatalogDeltaInternal(): Promise<void> {
       localProductsSample[0].department === undefined ||
       localProductsSample[0].unlimitedStock === undefined ||
       localProductsSample[0].isBulk === undefined ||
-      localProductsSample[0].ignorePriceAlert === undefined);
+      localProductsSample[0].ignorePriceAlert === undefined ||
+      localProductsSample[0].metadata === undefined);
   const since =
     localProductsSample.length > 0 &&
     !needsCatalogReset &&
@@ -767,6 +813,7 @@ async function pullCatalogDeltaInternal(): Promise<void> {
       logoUrl: payload.store.logoUrl ?? null,
       primaryColor: payload.store.primaryColor || "#10b981",
     });
+    saveLastStoreConfigSnapshot(payload.store);
     if (typeof window !== "undefined") {
       window.location.reload();
     }
@@ -778,6 +825,7 @@ async function pullCatalogDeltaInternal(): Promise<void> {
     logoUrl: payload.store.logoUrl ?? null,
     primaryColor: payload.store.primaryColor || "#10b981",
   });
+  saveLastStoreConfigSnapshot(payload.store);
 
   await posDb.transaction(
     "rw",

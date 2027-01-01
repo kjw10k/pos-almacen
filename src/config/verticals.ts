@@ -49,7 +49,7 @@ export const STORE_FEATURE_META: Record<
   aiCatalogTools: {
     label: "Herramientas IA de Catálogo",
     description:
-      "Importador asistido Excel/CSV y estandarización automática de nombres con IA.",
+      "Análisis y agrupación con IA al importar Excel/CSV y estandarización automática de nombres con IA.",
     category: "inventario",
   },
   bulkWeight: {

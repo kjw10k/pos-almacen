@@ -23,6 +23,8 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
+import { useStoreConfig } from "@/components/store-config-provider";
+import type { StoreFeatureKey } from "@/config/verticals";
 import {
   formatCLP,
   formatDateTimeCL,
@@ -33,8 +35,11 @@ import {
   normalizeHexColor,
 } from "@/lib/logo-resize";
 import {
+  detachLocalStoreSessionPreservingQueues,
+  getPendingOfflineOperationsSummary,
   posDb,
   saveLocalStoreConfig,
+  saveLogoutBackupNotice,
   SYNC_META_KEYS,
   wipeLocalStoreDataOnLogout,
   type LocalInventoryOutbox,
@@ -59,14 +64,35 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed"; platform: string }>;
 }
 
-const NAV_ITEMS = [
-  { href: "/caja", label: "Caja", icon: ShoppingCart },
-  { href: "/inventario", label: "Inventario", icon: Package },
-  { href: "/ventas", label: "Ventas", icon: ReceiptText },
-  { href: "/estadisticas", label: "Estadísticas", icon: BarChart3 },
-  { href: "/fiados", label: "Fiados", icon: BookUser },
-  { href: "/configuracion", label: "Configuración", icon: Settings },
-] as const;
+const NAV_ITEMS: ReadonlyArray<{
+  href: string;
+  labelKey:
+    | "posTitle"
+    | "inventoryTitle"
+    | "salesTitle"
+    | "analyticsTitle"
+    | "creditTitle"
+    | "settingsTitle";
+  icon: typeof ShoppingCart;
+  feature?: StoreFeatureKey;
+}> = [
+  { href: "/caja", labelKey: "posTitle", icon: ShoppingCart },
+  { href: "/inventario", labelKey: "inventoryTitle", icon: Package },
+  { href: "/ventas", labelKey: "salesTitle", icon: ReceiptText },
+  {
+    href: "/estadisticas",
+    labelKey: "analyticsTitle",
+    icon: BarChart3,
+    feature: "analyticsAdvanced",
+  },
+  {
+    href: "/fiados",
+    labelKey: "creditTitle",
+    icon: BookUser,
+    feature: "fiados",
+  },
+  { href: "/configuracion", labelKey: "settingsTitle", icon: Settings },
+];
 
 export function SyncStatusBar() {
   const pathname = usePathname();
@@ -86,6 +112,7 @@ export function SyncStatusBar() {
   const [retryingAll, setRetryingAll] = useState(false);
   const [loggingOut, setLoggingOut] = useState(false);
   const [switchingMpMode, setSwitchingMpMode] = useState(false);
+  const { features, labels } = useStoreConfig();
   const [mpFeedback, setMpFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -110,7 +137,8 @@ export function SyncStatusBar() {
   const brandColor = normalizeHexColor(activeStoreInfo?.primaryColor);
   const brandContrast = getContrastTextForHex(brandColor);
   const hasLinkedMpTerminal = Boolean(
-    activeStoreInfo?.mpTerminalId &&
+    features.mercadoPagoPoint &&
+      activeStoreInfo?.mpTerminalId &&
       activeStoreInfo.mpHasAccessToken !== false
   );
   const isMpInPdvMode =
@@ -301,9 +329,7 @@ export function SyncStatusBar() {
     await discardConflictInventoryMutation(mutation.clientMutationId);
   }
 
-  async function handleLogout() {
-    if (loggingOut) return;
-    setLoggingOut(true);
+  async function completeCleanLogout() {
     try {
       await fetch("/api/auth/logout", {
         method: "POST",
@@ -314,6 +340,44 @@ export function SyncStatusBar() {
     } finally {
       await wipeLocalStoreDataOnLogout();
       window.location.href = "/";
+    }
+  }
+
+  async function handleLogout() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      if (syncState.isOnline) {
+        await runSyncCycle().catch(() => false);
+      }
+      const pendingSummary = await getPendingOfflineOperationsSummary();
+      if (pendingSummary.total > 0) {
+        saveLogoutBackupNotice({
+          storeName,
+          total: pendingSummary.total,
+          pendingSales:
+            pendingSummary.pendingSales + pendingSummary.conflictSales,
+          pendingInventory:
+            pendingSummary.pendingInventory + pendingSummary.conflictInventory,
+          queuedInvoices: pendingSummary.queuedInvoices,
+          savedAt: new Date().toISOString(),
+        });
+        try {
+          await fetch("/api/auth/logout", {
+            method: "POST",
+            cache: "no-store",
+          });
+        } catch {
+          // Continuar preservando IndexedDB de esta tienda aunque no haya red
+        } finally {
+          detachLocalStoreSessionPreservingQueues();
+          window.location.href = "/login";
+        }
+        return;
+      }
+      await completeCleanLogout();
+    } catch {
+      setLoggingOut(false);
     }
   }
 
@@ -387,13 +451,16 @@ export function SyncStatusBar() {
                   {storeName}
                 </div>
                 <div className="text-[11px] font-medium text-slate-300">
-                  POS Almacén • CLP IVA 19%
+                  POS {labels.storeSingular} • CLP IVA 19%
                 </div>
               </div>
             </Link>
 
             <nav className="flex items-center gap-1" aria-label="Navegación principal">
-              {NAV_ITEMS.map(({ href, label, icon: Icon }) => {
+              {NAV_ITEMS.filter(
+                (item) => !item.feature || features[item.feature]
+              ).map(({ href, labelKey, icon: Icon }) => {
+                const label = labels[labelKey];
                 const active =
                   pathname === href || pathname.startsWith(`${href}/`);
                 return (

@@ -7,6 +7,7 @@ import {
   Loader2,
   X,
 } from "lucide-react";
+import type { StoreFeatureFlags } from "@/config/verticals";
 import {
   breakdownGrossCLP,
   calculateSuggestedGrossFromMarginCLP,
@@ -20,6 +21,7 @@ import { VerticalProductFields } from "./VerticalProductFields";
 
 interface ProductFormModalProps {
   form: ProductFormState;
+  features: StoreFeatureFlags;
   isOnline: boolean;
   existingDepartments: string[];
   existingFamilies: string[];
@@ -29,6 +31,7 @@ interface ProductFormModalProps {
 
 export function ProductFormModal({
   form,
+  features,
   isOnline,
   existingDepartments,
   existingFamilies,
@@ -66,69 +69,89 @@ export function ProductFormModal({
             </div>
           )}
 
-          {/* 1. Tipo de venta (3 opciones claras) */}
-          <div>
-            <label className="mb-1.5 block text-xs font-extrabold uppercase tracking-wide text-slate-600">
-              Tipo de venta
-            </label>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  {
-                    id: "unit",
-                    emoji: "📦",
-                    label: "Unidad",
-                    sub: "Stock normal",
-                  },
-                  {
-                    id: "bulk",
-                    emoji: "⚖️",
-                    label: "Granel / Kilo",
-                    sub: "∞ Ilimitado",
-                  },
-                  {
-                    id: "perishable_unit",
-                    emoji: "🥬",
-                    label: "Perecible Un.",
-                    sub: "∞ Ilimitado",
-                  },
-                ] as const
-              ).map((opt) => {
-                const active = saleType === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      if (opt.id === "unit") {
-                        form.setFormUnlimitedStock(false);
-                        form.setFormIsBulk(false);
-                      } else if (opt.id === "bulk") {
-                        form.setFormUnlimitedStock(true);
-                        form.setFormIsBulk(true);
-                      } else {
-                        form.setFormUnlimitedStock(true);
-                        form.setFormIsBulk(false);
-                      }
-                    }}
-                    className={`flex cursor-pointer flex-col items-center rounded-xl border-2 px-2 py-2.5 text-center transition-colors ${
-                      active
-                        ? "border-emerald-600 bg-emerald-50 text-emerald-950"
-                        : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
-                    }`}
-                  >
-                    <span className="text-lg leading-none" aria-hidden="true">
-                      {opt.emoji}
-                    </span>
-                    <span className="mt-1 text-xs font-black">{opt.label}</span>
-                    <span className="text-[10px] font-semibold text-slate-500">
-                      {opt.sub}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          {/* 1. Tipo de venta */}
+          {(() => {
+            const showBulkOption =
+              features.bulkWeight || Boolean(form.editingProduct?.isBulk);
+            const saleOptions = (
+              [
+                {
+                  id: "unit",
+                  emoji: "📦",
+                  label: "Unidad",
+                  sub: "Stock normal",
+                  visible: true,
+                },
+                {
+                  id: "bulk",
+                  emoji: "⚖️",
+                  label: "Granel / Kilo",
+                  sub: "∞ Ilimitado",
+                  visible: showBulkOption,
+                },
+                {
+                  id: "perishable_unit",
+                  emoji: "🥬",
+                  label: "Perecible Un.",
+                  sub: "∞ Ilimitado",
+                  visible: true,
+                },
+              ] as const
+            ).filter((o) => o.visible);
+
+            return (
+              <div>
+                <label className="mb-1.5 block text-xs font-extrabold uppercase tracking-wide text-slate-600">
+                  Tipo de venta
+                </label>
+                <div
+                  className={`grid gap-2 ${
+                    saleOptions.length === 3 ? "grid-cols-3" : "grid-cols-2"
+                  }`}
+                >
+                  {saleOptions.map((opt) => {
+                    const active = saleType === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          if (opt.id === "unit") {
+                            form.setFormUnlimitedStock(false);
+                            form.setFormIsBulk(false);
+                          } else if (opt.id === "bulk") {
+                            form.setFormUnlimitedStock(true);
+                            form.setFormIsBulk(true);
+                          } else {
+                            form.setFormUnlimitedStock(true);
+                            form.setFormIsBulk(false);
+                          }
+                        }}
+                        className={`flex cursor-pointer flex-col items-center rounded-xl border-2 px-2 py-2.5 text-center transition-colors ${
+                          active
+                            ? "border-emerald-600 bg-emerald-50 text-emerald-950"
+                            : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
+                        }`}
+                      >
+                        <span
+                          className="text-lg leading-none"
+                          aria-hidden="true"
+                        >
+                          {opt.emoji}
+                        </span>
+                        <span className="mt-1 text-xs font-black">
+                          {opt.label}
+                        </span>
+                        <span className="text-[10px] font-semibold text-slate-500">
+                          {opt.sub}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()}
 
           {/* 2. Código de barras */}
           <div>
@@ -142,7 +165,7 @@ export function ProductFormModal({
                 onChange={(e) => {
                   const val = e.target.value;
                   form.setFormBarcode(val);
-                  if (isOnline) {
+                  if (isOnline && features.barcodeCamera) {
                     form.triggerManualOffLookup(val, false);
                   }
                 }}
@@ -151,7 +174,7 @@ export function ProductFormModal({
                     e.preventDefault();
                     const clean = form.formBarcode.trim();
                     form.setFormBarcode(clean);
-                    if (isOnline) {
+                    if (isOnline && features.barcodeCamera) {
                       form.triggerManualOffLookup(clean, true);
                     }
                   }
@@ -159,14 +182,16 @@ export function ProductFormModal({
                 placeholder="Escanea o escribe (opcional)"
                 className="min-w-0 flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono text-sm focus:border-emerald-600 focus:outline-none"
               />
-              <button
-                type="button"
-                onClick={() => form.setBarcodeScannerOpen(true)}
-                className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
-              >
-                <span aria-hidden="true">📷</span>
-                <span>Cámara</span>
-              </button>
+              {features.barcodeCamera && (
+                <button
+                  type="button"
+                  onClick={() => form.setBarcodeScannerOpen(true)}
+                  className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-1 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-extrabold text-slate-800 hover:border-emerald-600 hover:bg-emerald-50"
+                >
+                  <span aria-hidden="true">📷</span>
+                  <span>Cámara</span>
+                </button>
+              )}
             </div>
 
             {form.duplicateBarcodeOwner && (

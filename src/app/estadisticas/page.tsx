@@ -14,6 +14,7 @@ import {
   TrendingUp,
   WifiOff,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bar,
@@ -27,6 +28,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { useStoreConfig } from "@/components/store-config-provider";
 import { formatCLP } from "@/lib/currency";
 import {
   cacheCloudSalesInDexie,
@@ -93,6 +95,8 @@ function formatCompactCLP(value: number): string {
 }
 
 export default function EstadisticasPage() {
+  const router = useRouter();
+  const { features, isLoaded } = useStoreConfig();
   const todayChile = getTodayChileDateString();
   const [syncState, setSyncState] = useState<SyncEngineState>(
     INITIAL_SYNC_ENGINE_STATE
@@ -211,8 +215,17 @@ export default function EstadisticasPage() {
   );
 
   useEffect(() => {
+    if (isLoaded && !features.analyticsAdvanced) {
+      router.replace("/caja");
+    }
+  }, [isLoaded, features.analyticsAdvanced, router]);
+
+  useEffect(() => {
+    if (!isLoaded || !features.analyticsAdvanced) return;
     void fetchAnalytics(dateFrom, dateTo);
   }, [
+    isLoaded,
+    features.analyticsAdvanced,
     dateFrom,
     dateTo,
     syncState.isOnline,
@@ -258,6 +271,10 @@ export default function EstadisticasPage() {
       )
     );
   }, [top10Products, topSortBy]);
+
+  if (isLoaded && !features.analyticsAdvanced) {
+    return null;
+  }
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-6 p-4 sm:p-6">

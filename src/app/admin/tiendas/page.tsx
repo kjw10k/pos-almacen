@@ -21,6 +21,17 @@ import {
 import Link from "next/link";
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  getVerticalPresetList,
+  resolveStoreConfig,
+  STORE_FEATURE_KEYS,
+  STORE_FEATURE_META,
+  type ResolvedStoreConfig,
+  type StoreFeatureFlags,
+  type StoreFeatureKey,
+  type StoreFeatureOverrides,
+  type StoreModuleConfigs,
+} from "@/config/verticals";
+import {
   BRAND_COLOR_PRESETS,
   getContrastTextForHex,
   normalizeHexColor,
@@ -36,10 +47,25 @@ interface AdminStoreRow {
   logoUrl: string | null;
   isActive: boolean;
   monthlyInvoiceLimit: number;
+  businessType: string;
+  featureOverrides: StoreFeatureOverrides;
+  uiOverrides: Record<string, unknown>;
+  moduleConfigs: StoreModuleConfigs;
+  storeConfig?: ResolvedStoreConfig;
   createdAt: string;
   activeProducts: number;
   monthlyInvoices: number;
   totalInvoices: number;
+}
+
+const VERTICAL_PRESET_LIST = getVerticalPresetList();
+
+function getPresetDefaultFeatures(businessType: string): StoreFeatureFlags {
+  return { ...resolveStoreConfig({ businessType }).features };
+}
+
+function countEnabledFeatures(features: StoreFeatureFlags): number {
+  return STORE_FEATURE_KEYS.filter((k) => features[k]).length;
 }
 
 export default function MasterAdminStoresPage() {
@@ -67,6 +93,11 @@ export default function MasterAdminStoresPage() {
   const [newRut, setNewRut] = useState("");
   const [newColor, setNewColor] = useState("#10b981");
   const [newMonthlyLimit, setNewMonthlyLimit] = useState("200");
+  const [newBusinessType, setNewBusinessType] = useState("almacen");
+  const [newFeatures, setNewFeatures] = useState<StoreFeatureFlags>(() =>
+    getPresetDefaultFeatures("almacen")
+  );
+  const [newDefaultMargin, setNewDefaultMargin] = useState("30");
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
 
@@ -76,6 +107,11 @@ export default function MasterAdminStoresPage() {
   const [editAccessCode, setEditAccessCode] = useState("");
   const [editColor, setEditColor] = useState("#10b981");
   const [editMonthlyLimit, setEditMonthlyLimit] = useState("200");
+  const [editBusinessType, setEditBusinessType] = useState("almacen");
+  const [editFeatures, setEditFeatures] = useState<StoreFeatureFlags>(() =>
+    getPresetDefaultFeatures("almacen")
+  );
+  const [editDefaultMargin, setEditDefaultMargin] = useState("30");
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
 
@@ -90,6 +126,7 @@ export default function MasterAdminStoresPage() {
       }
       const data = (await res.json().catch(() => null)) as {
         stores?: AdminStoreRow[];
+        monthLabel?: string;
         month?: string;
         error?: string;
       } | null;
@@ -98,7 +135,7 @@ export default function MasterAdminStoresPage() {
         return;
       }
       setStores(data.stores);
-      setMonthLabel(data.month ?? "");
+      setMonthLabel(data.monthLabel ?? data.month ?? "");
     } catch {
       setStoresError("No se pudo conectar con el servidor.");
     } finally {
@@ -172,6 +209,13 @@ export default function MasterAdminStoresPage() {
     setCreateError(null);
     setCreating(true);
     try {
+      const parsedMargin = Math.min(
+        500,
+        Math.max(
+          0,
+          Number.parseInt(newDefaultMargin.replace(/[^\d]/g, "") || "30", 10)
+        )
+      );
       const res = await fetch("/api/admin/stores", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -184,6 +228,11 @@ export default function MasterAdminStoresPage() {
             0,
             Number.parseInt(newMonthlyLimit.replace(/[^\d]/g, "") || "200", 10)
           ),
+          businessType: newBusinessType,
+          featureOverrides: newFeatures,
+          moduleConfigs: {
+            defaultTargetMarginPercent: parsedMargin,
+          },
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -201,6 +250,9 @@ export default function MasterAdminStoresPage() {
       setNewRut("");
       setNewColor("#10b981");
       setNewMonthlyLimit("200");
+      setNewBusinessType("almacen");
+      setNewFeatures(getPresetDefaultFeatures("almacen"));
+      setNewDefaultMargin("30");
       setCopiedKeyBanner(false);
       setOneTimeKeyNotice({ storeName: createdName, plainCode: createdCode });
       await loadStores();
@@ -212,11 +264,17 @@ export default function MasterAdminStoresPage() {
   }
 
   function openEditModal(store: AdminStoreRow) {
+    const resolved = store.storeConfig ?? resolveStoreConfig(store);
     setEditingStore(store);
     setEditName(store.name);
     setEditAccessCode("");
     setEditColor(normalizeHexColor(store.primaryColor));
     setEditMonthlyLimit(String(store.monthlyInvoiceLimit ?? 200));
+    setEditBusinessType(store.businessType || "almacen");
+    setEditFeatures({ ...resolved.features });
+    setEditDefaultMargin(
+      String(resolved.moduleConfigs.defaultTargetMarginPercent ?? 30)
+    );
     setEditError(null);
   }
 
@@ -227,6 +285,13 @@ export default function MasterAdminStoresPage() {
     setSavingEdit(true);
     try {
       const trimmedNewCode = editAccessCode.trim();
+      const parsedMargin = Math.min(
+        500,
+        Math.max(
+          0,
+          Number.parseInt(editDefaultMargin.replace(/[^\d]/g, "") || "30", 10)
+        )
+      );
       const res = await fetch(`/api/admin/stores/${editingStore.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
@@ -238,6 +303,12 @@ export default function MasterAdminStoresPage() {
             0,
             Number.parseInt(editMonthlyLimit.replace(/[^\d]/g, "") || "200", 10)
           ),
+          businessType: editBusinessType,
+          featureOverrides: editFeatures,
+          moduleConfigs: {
+            ...(editingStore.moduleConfigs ?? {}),
+            defaultTargetMarginPercent: parsedMargin,
+          },
         }),
       });
       const data = (await res.json().catch(() => null)) as {
@@ -555,6 +626,7 @@ export default function MasterAdminStoresPage() {
               <thead className="border-b border-slate-200 bg-slate-50 text-xs font-bold uppercase tracking-wide text-slate-500">
                 <tr>
                   <th className="px-5 py-3">Tienda</th>
+                  <th className="px-4 py-3">Rubro y Módulos</th>
                   <th className="px-4 py-3">Clave (access_code)</th>
                   <th className="px-4 py-3">Estado</th>
                   <th className="px-4 py-3 text-right">Productos</th>
@@ -566,7 +638,7 @@ export default function MasterAdminStoresPage() {
                 {loadingStores && stores.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-5 py-10 text-center text-slate-500"
                     >
                       <Loader2 className="mx-auto h-6 w-6 animate-spin text-emerald-600" />
@@ -575,7 +647,7 @@ export default function MasterAdminStoresPage() {
                 ) : stores.length === 0 ? (
                   <tr>
                     <td
-                      colSpan={6}
+                      colSpan={7}
                       className="px-5 py-10 text-center text-sm text-slate-500"
                     >
                       No hay tiendas registradas todavía.
@@ -585,6 +657,11 @@ export default function MasterAdminStoresPage() {
                   stores.map((store) => {
                     const color = normalizeHexColor(store.primaryColor);
                     const contrast = getContrastTextForHex(color);
+                    const resolvedCfg =
+                      store.storeConfig ?? resolveStoreConfig(store);
+                    const enabledModulesCount = countEnabledFeatures(
+                      resolvedCfg.features
+                    );
                     return (
                       <tr
                         key={store.id}
@@ -625,6 +702,16 @@ export default function MasterAdminStoresPage() {
                                 </span>
                               </div>
                             </div>
+                          </div>
+                        </td>
+
+                        <td className="px-4 py-3.5">
+                          <div className="inline-flex items-center rounded-md bg-slate-100 px-2 py-0.5 text-xs font-bold text-slate-800">
+                            {resolvedCfg.presetLabel}
+                          </div>
+                          <div className="mt-0.5 text-[11px] font-semibold text-slate-500 tabular-nums">
+                            {enabledModulesCount}/{STORE_FEATURE_KEYS.length}{" "}
+                            módulos activos
                           </div>
                         </td>
 
@@ -710,7 +797,7 @@ export default function MasterAdminStoresPage() {
       {/* Modal: Nueva Tienda */}
       {createOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-lg font-black text-slate-900">
                 Crear Nueva Tienda
@@ -795,6 +882,103 @@ export default function MasterAdminStoresPage() {
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Rubro / Vertical
+                  </label>
+                  <select
+                    value={newBusinessType}
+                    onChange={(e) => {
+                      const nextType = e.target.value;
+                      setNewBusinessType(nextType);
+                      const resolved = resolveStoreConfig({
+                        businessType: nextType,
+                      });
+                      setNewFeatures({ ...resolved.features });
+                      setNewDefaultMargin(
+                        String(resolved.moduleConfigs.defaultTargetMarginPercent)
+                      );
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 focus:border-slate-900 focus:outline-none"
+                  >
+                    {VERTICAL_PRESET_LIST.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Margen objetivo base (%)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={newDefaultMargin}
+                    onChange={(e) =>
+                      setNewDefaultMargin(e.target.value.replace(/[^\d]/g, ""))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Módulos Habilitados ({countEnabledFeatures(newFeatures)}/
+                    {STORE_FEATURE_KEYS.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setNewFeatures(getPresetDefaultFeatures(newBusinessType))
+                    }
+                    className="cursor-pointer text-[11px] font-bold text-emerald-700 hover:underline"
+                  >
+                    Restaurar del rubro
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {STORE_FEATURE_KEYS.map((key: StoreFeatureKey) => {
+                    const meta = STORE_FEATURE_META[key];
+                    const checked = newFeatures[key];
+                    return (
+                      <label
+                        key={key}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                          checked
+                            ? "border-emerald-300 bg-emerald-50/70 text-slate-900"
+                            : "border-slate-200 bg-white text-slate-500"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setNewFeatures((prev) => ({
+                              ...prev,
+                              [key]: e.target.checked,
+                            }))
+                          }
+                          className="mt-0.5 h-4 w-4 accent-emerald-600"
+                        />
+                        <span className="leading-tight">
+                          <span className="block font-bold text-slate-900">
+                            {meta.label}
+                          </span>
+                          <span className="mt-0.5 block text-[11px] text-slate-500">
+                            {meta.description}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div>
                 <label className="mb-1.5 block text-xs font-bold text-slate-700">
                   Color de marca
@@ -842,7 +1026,7 @@ export default function MasterAdminStoresPage() {
       {/* Modal: Editar Tienda */}
       {editingStore && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-md rounded-2xl bg-white p-6 shadow-2xl">
+          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-2xl bg-white p-6 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <h3 className="text-lg font-black text-slate-900">
                 Editar Tienda
@@ -894,19 +1078,116 @@ export default function MasterAdminStoresPage() {
                 </p>
               </div>
 
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  Cuota mensual de Facturas IA
-                </label>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  value={editMonthlyLimit}
-                  onChange={(e) =>
-                    setEditMonthlyLimit(e.target.value.replace(/[^\d]/g, ""))
-                  }
-                  className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
-                />
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Rubro / Vertical
+                  </label>
+                  <select
+                    value={editBusinessType}
+                    onChange={(e) => {
+                      const nextType = e.target.value;
+                      setEditBusinessType(nextType);
+                      const resolved = resolveStoreConfig({
+                        businessType: nextType,
+                      });
+                      setEditFeatures({ ...resolved.features });
+                    }}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-900 focus:border-slate-900 focus:outline-none"
+                  >
+                    {VERTICAL_PRESET_LIST.map((preset) => (
+                      <option key={preset.id} value={preset.id}>
+                        {preset.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Cuota mensual Facturas IA
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={editMonthlyLimit}
+                    onChange={(e) =>
+                      setEditMonthlyLimit(e.target.value.replace(/[^\d]/g, ""))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-1 block text-xs font-bold text-slate-700">
+                    Margen objetivo base (%)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    value={editDefaultMargin}
+                    onChange={(e) =>
+                      setEditDefaultMargin(e.target.value.replace(/[^\d]/g, ""))
+                    }
+                    className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-right text-sm font-bold tabular-nums text-slate-900 focus:border-slate-900 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="mb-2 flex items-center justify-between">
+                  <span className="text-xs font-extrabold uppercase tracking-wide text-slate-700">
+                    Módulos Habilitados ({countEnabledFeatures(editFeatures)}/
+                    {STORE_FEATURE_KEYS.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditFeatures(
+                        getPresetDefaultFeatures(editBusinessType)
+                      )
+                    }
+                    className="cursor-pointer text-[11px] font-bold text-emerald-700 hover:underline"
+                  >
+                    Restaurar del rubro
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {STORE_FEATURE_KEYS.map((key: StoreFeatureKey) => {
+                    const meta = STORE_FEATURE_META[key];
+                    const checked = editFeatures[key];
+                    return (
+                      <label
+                        key={key}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                          checked
+                            ? "border-emerald-300 bg-emerald-50/70 text-slate-900"
+                            : "border-slate-200 bg-white text-slate-500"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) =>
+                            setEditFeatures((prev) => ({
+                              ...prev,
+                              [key]: e.target.checked,
+                            }))
+                          }
+                          className="mt-0.5 h-4 w-4 accent-emerald-600"
+                        />
+                        <span className="leading-tight">
+                          <span className="block font-bold text-slate-900">
+                            {meta.label}
+                          </span>
+                          <span className="mt-0.5 block text-[11px] text-slate-500">
+                            {meta.description}
+                          </span>
+                        </span>
+                      </label>
+                    );
+                  })}
+                </div>
               </div>
 
               <div>

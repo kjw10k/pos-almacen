@@ -38,7 +38,7 @@ interface UsePosKeyboardShortcutsParams {
 }
 
 /**
- * Atajos de teclado de caja rápida: F2, F12, +, -, Escape y Enter (post-venta).
+ * Atajos de teclado de caja rápida: F1 (buscar), F2 (cobrar), +, -, Escape y Enter (post-venta).
  */
 export function usePosKeyboardShortcuts({
   scannerFirst,
@@ -100,14 +100,14 @@ export function usePosKeyboardShortcuts({
         return;
       }
 
-      if (scannerFirst && e.key === "F2") {
+      if (scannerFirst && e.key === "F1") {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
         return;
       }
 
-      if (e.key === "F12") {
+      if (e.key === "F2") {
         e.preventDefault();
         if (e.repeat || submittingRef.current || isSubmitting) return;
         if (cart.length === 0 || totalGross <= 0) return;

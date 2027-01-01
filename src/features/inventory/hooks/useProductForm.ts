@@ -31,6 +31,7 @@ interface UseProductFormParams {
   filterMode: FilterMode;
   isOnline: boolean;
   isEffectivelyOffline: boolean;
+  defaultTargetMarginPercent?: number;
   setToast: (toast: InventoryToast | null) => void;
 }
 
@@ -39,6 +40,7 @@ export function useProductForm({
   filterMode,
   isOnline,
   isEffectivelyOffline,
+  defaultTargetMarginPercent = 30,
   setToast,
 }: UseProductFormParams) {
   const [productModalOpen, setProductModalOpen] = useState(false);
@@ -133,7 +135,7 @@ export function useProductForm({
     setFormAdvancedOpen(false);
     setFormSalePriceGross("");
     setFormPricingMode("margin");
-    setFormTargetMarginPercent("30");
+    setFormTargetMarginPercent(String(defaultTargetMarginPercent));
     setFormStock("0");
     setFormMinStock("5");
     setFormUnlimitedStock(filterMode === "perishables");
@@ -144,7 +146,7 @@ export function useProductForm({
     setOffLoading(false);
     setOffSuggestedName(null);
     setProductModalOpen(true);
-  }, [filterMode]);
+  }, [filterMode, defaultTargetMarginPercent]);
 
   const openEditModal = useCallback((product: LocalProduct) => {
     setEditingProduct(product);

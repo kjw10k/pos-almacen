@@ -80,6 +80,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
   const {
     syncState,
     resolvedStore,
+    storeConfig,
     brandColor,
     brandContrast,
     catalog,
@@ -88,6 +89,10 @@ export function AlmacenPosView({ engine }: PosViewProps) {
     checkout,
     point,
   } = engine;
+  const { features, labels, moduleConfigs } = storeConfig;
+  const visiblePaymentOptions = PAYMENT_OPTIONS.filter(
+    (opt) => opt.id !== "credit" || features.fiados
+  );
 
   const scanBoxClass =
     catalog.scanFlash === "ok"
@@ -159,7 +164,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                     catalog.setActiveIndex((i) => Math.max(i - 1, 0));
                   }
                 }}
-                placeholder="Escanea un producto o escribe su nombre…"
+                placeholder={labels.searchPlaceholder}
                 className={`h-16 w-full rounded-2xl border-[3px] pr-32 pl-16 text-xl font-bold text-ink transition-colors duration-150 placeholder:font-medium placeholder:text-slate-500 focus:outline-none sm:h-20 sm:text-2xl ${scanBoxClass}`}
               />
 
@@ -180,7 +185,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                   </button>
                 )}
                 <span className="hidden rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-extrabold text-slate-700 sm:inline">
-                  F2
+                  F1
                 </span>
               </div>
 
@@ -304,32 +309,36 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={() => catalog.setCameraScannerOpen(true)}
-              title="Escanear código de barras con la cámara del celular o tablet"
-              className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-slate-300 bg-white px-4 text-base font-extrabold text-ink hover:border-royal hover:bg-blue-50 active:bg-blue-100 sm:h-20 sm:px-5"
-            >
-              <span aria-hidden="true" className="text-2xl">
-                📷
-              </span>
-              <span className="hidden xl:inline">Cámara</span>
-              <span className="sr-only xl:hidden">Escanear con la cámara</span>
-            </button>
+            {features.barcodeCamera && (
+              <button
+                type="button"
+                onClick={() => catalog.setCameraScannerOpen(true)}
+                title="Escanear código de barras con la cámara del celular o tablet"
+                className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-slate-300 bg-white px-4 text-base font-extrabold text-ink hover:border-royal hover:bg-blue-50 active:bg-blue-100 sm:h-20 sm:px-5"
+              >
+                <span aria-hidden="true" className="text-2xl">
+                  📷
+                </span>
+                <span className="hidden xl:inline">Cámara</span>
+                <span className="sr-only xl:hidden">
+                  Escanear con la cámara
+                </span>
+              </button>
+            )}
           </form>
 
           {/* Atajos + aviso de último escaneo */}
           <div className="mt-3 flex min-h-8 flex-wrap items-center justify-between gap-x-4 gap-y-2 text-sm">
             <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium text-slate-600">
               <span>
-                <kbd className={kbdClass}>F2</kbd> Buscar
+                <kbd className={kbdClass}>F1</kbd> Buscar
               </span>
               <span>
                 <kbd className={kbdClass}>+</kbd>{" "}
                 <kbd className={kbdClass}>-</kbd> Cantidad
               </span>
               <span>
-                <kbd className={kbdClass}>F12</kbd> Cobrar
+                <kbd className={kbdClass}>F2</kbd> Cobrar
               </span>
               <button
                 type="button"
@@ -637,9 +646,13 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           <div
             role="group"
             aria-label="Medio de pago"
-            className="grid grid-cols-2 gap-2 sm:grid-cols-4"
+            className={`grid grid-cols-2 gap-2 ${
+              visiblePaymentOptions.length === 4
+                ? "sm:grid-cols-4"
+                : "sm:grid-cols-3"
+            }`}
           >
-            {PAYMENT_OPTIONS.map(({ id, label, icon: Icon }) => {
+            {visiblePaymentOptions.map(({ id, label, icon: Icon }) => {
               const selected = checkout.paymentMethod === id;
               return (
                 <button
@@ -663,7 +676,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           </div>
 
           {/* Fiado: selector o alta rápida de cliente */}
-          {checkout.paymentMethod === "credit" && (
+          {features.fiados && checkout.paymentMethod === "credit" && (
             <div className="space-y-3 rounded-2xl border-2 border-amber-300 bg-amber-50/70 p-3.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-sm font-black text-amber-950">
@@ -1109,7 +1122,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               </span>
               {!checkout.isSubmitting && (
                 <kbd className="hidden rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
-                  F12
+                  F2
                 </kbd>
               )}
             </button>
@@ -1139,6 +1152,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           onChangeWeightInput={cart.setBulkWeightInput}
           amountInput={cart.bulkAmountInput}
           onChangeAmountInput={cart.setBulkAmountInput}
+          amountPresets={moduleConfigs.bulkAmountPresets}
           inputRef={cart.bulkInputRef}
           onConfirm={cart.confirmBulkProductToCart}
           onClose={cart.closeBulkWeightModal}
@@ -1154,6 +1168,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           saving={restock.restockSaving}
           error={restock.restockError}
           onClearError={() => restock.setRestockError(null)}
+          quickPresets={moduleConfigs.quickRestockPresets}
           inputRef={restock.restockInputRef}
           onSubmit={restock.handleQuickRestockSubmit}
           onClose={restock.closeRestockModal}
@@ -1205,13 +1220,15 @@ export function AlmacenPosView({ engine }: PosViewProps) {
       )}
 
       {/* Escáner de código de barras con cámara trasera (funciona 100% offline sobre Dexie.js) */}
-      <BarcodeCameraScanner
-        open={catalog.cameraScannerOpen}
-        title="Escanear Producto en Caja"
-        subtitle="Apunta al código EAN-13 para sumarlo directo al carrito"
-        onClose={() => catalog.setCameraScannerOpen(false)}
-        onDetected={catalog.handleCameraBarcodeDetected}
-      />
+      {features.barcodeCamera && (
+        <BarcodeCameraScanner
+          open={catalog.cameraScannerOpen}
+          title="Escanear Producto en Caja"
+          subtitle="Apunta al código EAN-13 para sumarlo directo al carrito"
+          onClose={() => catalog.setCameraScannerOpen(false)}
+          onDetected={catalog.handleCameraBarcodeDetected}
+        />
+      )}
     </div>
   );
 }

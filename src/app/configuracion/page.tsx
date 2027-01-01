@@ -20,6 +20,7 @@ import {
   updateStoreSettingsAction,
 } from "@/actions/store";
 import { MercadoPagoSettingsCard } from "@/components/mercadopago-settings-card";
+import { FeatureGate } from "@/components/store-config-provider";
 import { formatCLP } from "@/lib/currency";
 import {
   getDataUrlBinaryBytes,
@@ -37,7 +38,7 @@ import {
   type LocalStoreInfo,
 } from "@/lib/offline/db";
 import {
-  getSyncEngineState,
+  INITIAL_SYNC_ENGINE_STATE,
   pullCatalogDelta,
   subscribeSyncEngine,
   type SyncEngineState,
@@ -52,7 +53,9 @@ import {
 } from "@/lib/thermal-ticket";
 
 export default function ConfiguracionPage() {
-  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
   const [name, setName] = useState("");
   const [rut, setRut] = useState("");
   const [address, setAddress] = useState("");
@@ -751,13 +754,15 @@ export default function ConfiguracionPage() {
       </div>
 
       {/* Integración multi-tienda con Terminal Mercado Pago Point Smart (Modo PDV / Standalone) */}
-      <MercadoPagoSettingsCard
-        store={localStore ?? null}
-        isOnline={syncState.isOnline}
-        onUpdated={(nextStore) => {
-          void saveLocalStoreConfig(nextStore);
-        }}
-      />
+      <FeatureGate feature="mercadoPagoPoint">
+        <MercadoPagoSettingsCard
+          store={localStore ?? null}
+          isOnline={syncState.isOnline}
+          onUpdated={(nextStore) => {
+            void saveLocalStoreConfig(nextStore);
+          }}
+        />
+      </FeatureGate>
     </div>
   );
 }

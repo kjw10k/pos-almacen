@@ -25,7 +25,9 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useStoreConfig } from "@/components/store-config-provider";
 import {
   CARD_TYPE_LABELS,
   formatCLP,
@@ -38,11 +40,12 @@ import {
   type LocalCreditCustomer,
 } from "@/lib/offline/db";
 import {
-  getSyncEngineState,
+  INITIAL_SYNC_ENGINE_STATE,
   pullCatalogDelta,
   subscribeSyncEngine,
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
+import { generateUUID } from "@/lib/uuid";
 
 interface CreditTransactionItem {
   id: number;
@@ -200,7 +203,7 @@ function parsePastedDebtsText(rawText: string): ImportDebtDraftRow[] {
 
     if (name.trim().length > 0) {
       out.push({
-        id: `paste-${i}-${crypto.randomUUID().slice(0, 6)}`,
+        id: `paste-${i}-${generateUUID().slice(0, 6)}`,
         name: name.slice(0, 120),
         initialBalance: amount,
         phone: phone.slice(0, 40),
@@ -287,7 +290,11 @@ function cleanWhatsAppPhone(phone: string | null): string | null {
 }
 
 export default function FiadosPage() {
-  const [syncState, setSyncState] = useState<SyncEngineState>(getSyncEngineState);
+  const router = useRouter();
+  const { features, isLoaded } = useStoreConfig();
+  const [syncState, setSyncState] = useState<SyncEngineState>(
+    INITIAL_SYNC_ENGINE_STATE
+  );
   const [customers, setCustomers] = useState<LocalCreditCustomer[]>([]);
   const [summary, setSummary] = useState({
     totalOutstanding: 0,
@@ -393,8 +400,15 @@ export default function FiadosPage() {
   }, [localDexieCustomers]);
 
   useEffect(() => {
+    if (isLoaded && !features.fiados) {
+      router.replace("/caja");
+    }
+  }, [isLoaded, features.fiados, router]);
+
+  useEffect(() => {
+    if (!isLoaded || !features.fiados) return;
     void fetchCustomers();
-  }, [fetchCustomers]);
+  }, [isLoaded, features.fiados, fetchCustomers]);
 
   const fetchCustomerHistory = useCallback(async (customerId: string) => {
     setLoadingHistory(true);
@@ -419,12 +433,13 @@ export default function FiadosPage() {
   }, []);
 
   useEffect(() => {
+    if (!isLoaded || !features.fiados) return;
     if (selectedId) {
       void fetchCustomerHistory(selectedId);
     } else {
       setTransactions([]);
     }
-  }, [selectedId, fetchCustomerHistory]);
+  }, [isLoaded, features.fiados, selectedId, fetchCustomerHistory]);
 
   const filteredCustomers = useMemo(() => {
     const q = normalizeSearch(search);
@@ -661,7 +676,7 @@ export default function FiadosPage() {
         const name = String(rec[nameCol] ?? "").trim();
         if (!name) continue;
         parsed.push({
-          id: `file-${i}-${crypto.randomUUID().slice(0, 6)}`,
+          id: `file-${i}-${generateUUID().slice(0, 6)}`,
           name: name.slice(0, 120),
           initialBalance: amountCol ? parseIntegerCLP(rec[amountCol]) : 0,
           phone: phoneCol ? String(rec[phoneCol] ?? "").trim().slice(0, 40) : "",
@@ -742,6 +757,10 @@ export default function FiadosPage() {
     });
     return `https://wa.me/${cleanPhone}?text=${encodeURIComponent(text)}`;
   }, [selectedCustomer, localStore, transactions]);
+
+  if (isLoaded && !features.fiados) {
+    return null;
+  }
 
   return (
     <div className="mx-auto max-w-[1600px] space-y-5 p-4 sm:p-6">

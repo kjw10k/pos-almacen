@@ -32,7 +32,13 @@ import {
 } from "../types";
 import { normalizeText, parseIntField } from "../utils/inventory-utils";
 
-export function useInventoryData() {
+interface UseInventoryDataOptions {
+  defaultDepartments?: readonly string[];
+}
+
+export function useInventoryData(options?: UseInventoryDataOptions) {
+  const baseDepartments =
+    options?.defaultDepartments ?? DEFAULT_ALMACEN_DEPARTMENTS;
   const [syncState, setSyncState] = useState<SyncEngineState>(
     INITIAL_SYNC_ENGINE_STATE
   );
@@ -244,14 +250,14 @@ export function useInventoryData() {
 
   // Departamentos y familias existentes para autocompletado + detector de precios desfasados por familia
   const existingDepartments = useMemo(() => {
-    const set = new Set<string>(DEFAULT_ALMACEN_DEPARTMENTS);
+    const set = new Set<string>(baseDepartments);
     for (const p of products ?? []) {
       if (p.department && p.department.trim()) {
         set.add(p.department.trim());
       }
     }
     return Array.from(set).sort((a, b) => a.localeCompare(b, "es-CL"));
-  }, [products]);
+  }, [products, baseDepartments]);
 
   const existingFamilies = useMemo(() => {
     const set = new Set<string>();

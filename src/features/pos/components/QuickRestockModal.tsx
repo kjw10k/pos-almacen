@@ -11,6 +11,7 @@ interface QuickRestockModalProps {
   saving: boolean;
   error: string | null;
   onClearError: () => void;
+  quickPresets?: number[];
   inputRef: RefObject<HTMLInputElement | null>;
   onSubmit: (e: FormEvent) => Promise<void>;
   onClose: () => void;
@@ -23,6 +24,7 @@ export function QuickRestockModal({
   saving,
   error,
   onClearError,
+  quickPresets = [6, 12, 24],
   inputRef,
   onSubmit,
   onClose,
@@ -97,7 +99,7 @@ export function QuickRestockModal({
           />
 
           <div className="grid grid-cols-3 gap-2">
-            {[6, 12, 24].map((preset) => (
+            {quickPresets.map((preset) => (
               <button
                 key={preset}
                 type="button"

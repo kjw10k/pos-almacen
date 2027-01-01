@@ -99,3 +99,19 @@ Para el módulo de ingesta de facturas de proveedores mediante foto o PDF usando
 - [ ] ¿Las mutaciones de ventas o entradas de stock en Neon ocurren dentro de una única transacción SQL atómica con protección contra condiciones de carrera?
 - [ ] ¿Todos los precios/totales están en `INTEGER` (CLP sin decimales) y cuadra `neto + iva === total` al 19%?
 - [ ] ¿Cualquier flujo con IA/facturas pasa obligatoriamente por pantalla de revisión humana antes de tocar el stock?
+
+---
+
+## 7. Contrato para Agregar un Nuevo Rubro (Arquitectura Multi-Rubro)
+
+El sistema opera sobre un único código base extensible. Para incorporar un nuevo rubro (vertical) en el futuro sin reescribir Caja, Inventario ni el motor Offline-First (`Dexie.js`), sigue estrictamente estos **4 pasos**:
+
+1. **Registrar el `VerticalPreset` y sus schemas Zod en `src/config/verticals.ts`:**
+   * Agrega el nuevo slug al tipo `BusinessType` (compatible con el `CHECK` `^[a-z0-9_-]{2,32}$` en `stores.business_type`, sin requerir `ALTER TABLE`).
+   * Registra la entrada en `VERTICAL_PRESETS` definiendo `posLayout`, `defaultFeatures` (sobre los módulos reales existentes), `defaultModuleConfigs` *(sin duplicar `stores.monthly_invoice_limit`)*, `labels`, `defaultDepartments`, `defaultTheme` y los schemas Zod `productMetadataSchema` / `saleMetadataSchema` (objetos JSON planos `< 4 KB`, sin Base64/binarios).
+2. **Registrar layout alternativo de Caja en `POS_VIEW_REGISTRY` (solo si el rubro lo necesita):**
+   * Si el nuevo rubro requiere una interfaz distinta a `"scanner-list"` (ej. grilla táctil o mesas), agrega el identificador a `PosLayout`, crea su vista en `src/features/pos/views/` consumiendo el motor compartido `usePosEngine()` y regístrala en `POS_VIEW_REGISTRY` (`src/features/pos/registry.ts`). `src/app/caja/page.tsx` la despachará automáticamente vía `storeConfig.posLayout`.
+3. **Inyectar campos específicos de catálogo en `VerticalProductFields` (para atributos ligeros):**
+   * Registra los inputs propios del rubro dentro del slot `VerticalProductFields` (`src/features/inventory/components/VerticalProductFields.tsx`), leyendo y escribiendo sobre `product.metadata` sin modificar la estructura base de `ProductFormModal`.
+4. **Crear tablas SQL dedicadas con `store_id` únicamente para entidades relacionales complejas:**
+   * Usa `products.metadata` / `sales.metadata` solo para atributos ligeros de consulta puntual. Si el nuevo rubro requiere entidades relacionales propias (ej. recetas, lotes con vencimiento trazable o mesas/comandas), crea tablas dedicadas con `store_id uuid NOT NULL REFERENCES stores(id)` mediante una migración SQL aditiva idempotente (`drizzle/00XX_*.sql`) aplicada sobre `DATABASE_URL_UNPOOLED` (nunca `drizzle-kit generate` a ciegas).

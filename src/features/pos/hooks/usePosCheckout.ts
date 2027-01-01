@@ -26,6 +26,7 @@ import {
 } from "@/lib/offline/db";
 import { runSyncCycle, type SyncEngineState } from "@/lib/offline/sync-engine";
 import { printThermalTicket } from "@/lib/thermal-ticket";
+import { generateUUID } from "@/lib/uuid";
 import type { CartLine } from "../types";
 import { normalizeSearch } from "../utils/cart-utils";
 
@@ -210,7 +211,7 @@ export function usePosCheckout({
 
   const handleConfirmSale = useCallback(
     async (overrideCardType?: CardType | null, mpReceiptIssued = false) => {
-      // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F12)
+      // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F2)
       if (submittingRef.current || isSubmitting || cart.length === 0) return;
 
       if (totalGross <= 0) {
@@ -357,7 +358,7 @@ export function usePosCheckout({
 
     setCreatingQuickCustomer(true);
     try {
-      const clientId = crypto.randomUUID();
+      const clientId = generateUUID();
       let createdCustomer: LocalCreditCustomer | null = null;
 
       if (syncState.isOnline) {

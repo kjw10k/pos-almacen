@@ -14,6 +14,7 @@ interface BulkWeightModalProps {
   onChangeWeightInput: (value: string) => void;
   amountInput: string;
   onChangeAmountInput: (value: string) => void;
+  amountPresets?: number[];
   inputRef: RefObject<HTMLInputElement | null>;
   onConfirm: (
     product: LocalProduct,
@@ -31,6 +32,7 @@ export function BulkWeightModal({
   onChangeWeightInput,
   amountInput,
   onChangeAmountInput,
+  amountPresets = [500, 1000, 2000, 3000],
   inputRef,
   onConfirm,
   onClose,
@@ -169,7 +171,7 @@ export function BulkWeightModal({
               </div>
 
               <div className="grid grid-cols-4 gap-2">
-                {[500, 1000, 2000, 3000].map((amt) => (
+                {amountPresets.map((amt) => (
                   <button
                     key={amt}
                     type="button"
