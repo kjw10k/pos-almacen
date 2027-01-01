@@ -10,9 +10,15 @@ import {
   getContrastTextForHex,
   normalizeHexColor,
 } from "@/lib/logo-resize";
-import { getLocalStoreConfig, type LocalProduct } from "@/lib/offline/db";
+import { formatCLP } from "@/lib/currency";
+import {
+  getLocalStoreConfig,
+  recordDepositReturnOffline,
+  type LocalProduct,
+} from "@/lib/offline/db";
 import {
   INITIAL_SYNC_ENGINE_STATE,
+  runSyncCycle,
   subscribeSyncEngine,
   type SyncEngineState,
 } from "@/lib/offline/sync-engine";
@@ -143,6 +149,7 @@ export function usePosEngine({
     scannerFirst,
     completedSale: checkout.completedSale,
     mpPointModalOpen: point.mpPointModalOpen,
+    commonModalOpen: cart.commonModalOpen,
     restockModal: restock.restockModal,
     bulkModalProduct: cart.bulkModalProduct,
     cart: cart.cart,
@@ -151,7 +158,7 @@ export function usePosEngine({
     parsedMixedCash: checkout.parsedMixedCash,
     totalGross: cart.totalGross,
     searchQuery: catalog.searchQuery,
-    lastTouchedProductId: cart.lastTouchedProductId,
+    lastTouchedLineKey: cart.lastTouchedLineKey,
     canUseMercadoPagoPoint: point.canUseMercadoPagoPoint,
     canConfirmSale: checkout.canConfirmSale,
     isSubmitting: checkout.isSubmitting,
@@ -159,6 +166,8 @@ export function usePosEngine({
     searchInputRef: catalog.searchInputRef,
     cashInputRef: checkout.cashInputRef,
     mixedCashInputRef: checkout.mixedCashInputRef,
+    openCommonProductModal: cart.openCommonProductModal,
+    closeCommonProductModal: cart.closeCommonProductModal,
     setRestockModal: restock.setRestockModal,
     setBulkModalProduct: cart.setBulkModalProduct,
     setSearchQuery: catalog.setSearchQuery,
@@ -167,6 +176,34 @@ export function usePosEngine({
     handleCloseCompletedSaleModal: checkout.handleCloseCompletedSaleModal,
     updateCartQuantity: cart.updateCartQuantity,
   });
+
+  const handleReturnDeposit = useCallback(
+    async (input: {
+      description: string;
+      unitAmount: number;
+      quantity: number;
+    }) => {
+      try {
+        const saved = await recordDepositReturnOffline(input);
+        cart.closeCommonProductModal();
+        catalog.flashFeedback(
+          "success",
+          `Devolución registrada: -${formatCLP(saved.amount)} (${saved.description})`
+        );
+        if (syncState.isOnline) {
+          void runSyncCycle();
+        }
+      } catch (err) {
+        catalog.flashFeedback(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "No fue posible registrar la devolución de garantía."
+        );
+      }
+    },
+    [cart, catalog, syncState.isOnline]
+  );
 
   return {
     syncState,
@@ -179,6 +216,7 @@ export function usePosEngine({
     restock,
     checkout,
     point,
+    handleReturnDeposit,
   };
 }
 

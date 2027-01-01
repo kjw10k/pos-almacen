@@ -1,7 +1,13 @@
 import { and, desc, eq, gte, inArray, lt } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
-import { creditTransactions, products, saleItems, sales } from "@/db/schema";
+import {
+  cashMovements,
+  creditTransactions,
+  products,
+  saleItems,
+  sales,
+} from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
 
 export const dynamic = "force-dynamic";
@@ -58,6 +64,10 @@ export async function GET(request: NextRequest) {
       eq(creditTransactions.storeId, store.id),
       eq(creditTransactions.type, "payment"),
     ];
+    const cashMovConditions = [
+      eq(cashMovements.storeId, store.id),
+      eq(cashMovements.movementType, "deposit_return"),
+    ];
 
     if (fromParam || toParam) {
       let safeFrom =
@@ -84,6 +94,8 @@ export async function GET(request: NextRequest) {
         conditions.push(lt(sales.soldAt, endBounds.end));
         creditPayConditions.push(gte(creditTransactions.createdAt, startBounds.start));
         creditPayConditions.push(lt(creditTransactions.createdAt, endBounds.end));
+        cashMovConditions.push(gte(cashMovements.occurredAt, startBounds.start));
+        cashMovConditions.push(lt(cashMovements.occurredAt, endBounds.end));
       }
     } else if (dateParam && dateParam !== "all") {
       const clampedDate = dateParam > todayChile ? todayChile : dateParam;
@@ -93,10 +105,12 @@ export async function GET(request: NextRequest) {
         conditions.push(lt(sales.soldAt, bounds.end));
         creditPayConditions.push(gte(creditTransactions.createdAt, bounds.start));
         creditPayConditions.push(lt(creditTransactions.createdAt, bounds.end));
+        cashMovConditions.push(gte(cashMovements.occurredAt, bounds.start));
+        cashMovConditions.push(lt(cashMovements.occurredAt, bounds.end));
       }
     }
 
-    const [salesRows, creditPaymentRows] = await Promise.all([
+    const [salesRows, creditPaymentRows, cashMovementRows] = await Promise.all([
       db
         .select({
           id: sales.id,
@@ -133,6 +147,23 @@ export async function GET(request: NextRequest) {
         })
         .from(creditTransactions)
         .where(and(...creditPayConditions)),
+      db
+        .select({
+          id: cashMovements.id,
+          storeId: cashMovements.storeId,
+          clientMovementId: cashMovements.clientMovementId,
+          movementType: cashMovements.movementType,
+          paymentMethod: cashMovements.paymentMethod,
+          description: cashMovements.description,
+          quantity: cashMovements.quantity,
+          amount: cashMovements.amount,
+          occurredAt: cashMovements.occurredAt,
+          createdAt: cashMovements.createdAt,
+        })
+        .from(cashMovements)
+        .where(and(...cashMovConditions))
+        .orderBy(desc(cashMovements.occurredAt))
+        .limit(500),
     ]);
 
     let creditPaymentsCash = 0;
@@ -158,10 +189,12 @@ export async function GET(request: NextRequest) {
               id: saleItems.id,
               saleId: saleItems.saleId,
               productId: saleItems.productId,
+              itemType: saleItems.itemType,
               productNameSnapshot: saleItems.productNameSnapshot,
               barcodeSnapshot: saleItems.barcodeSnapshot,
               departmentSnapshot: saleItems.departmentSnapshot,
               unitCostNetSnapshot: saleItems.unitCostNetSnapshot,
+              commissionAmount: saleItems.commissionAmount,
               unitPriceGross: saleItems.unitPriceGross,
               quantity: saleItems.quantity,
               lineTotalGross: saleItems.lineTotalGross,
@@ -209,6 +242,23 @@ export async function GET(request: NextRequest) {
             creditPaymentsCash +
             creditPaymentsCardDebit +
             creditPaymentsCardCredit,
+        },
+        cashMovements: cashMovementRows.map((m) => ({
+          id: m.id,
+          storeId: m.storeId,
+          clientMovementId: m.clientMovementId,
+          movementType: "deposit_return" as const,
+          paymentMethod: "cash" as const,
+          description: m.description,
+          quantity: m.quantity,
+          amount: m.amount,
+          occurredAt: m.occurredAt.toISOString(),
+          createdAt: m.createdAt.toISOString(),
+        })),
+        depositReturnsSummary: {
+          count: cashMovementRows.length,
+          totalAmount: cashMovementRows.reduce((s, m) => s + m.amount, 0),
+          totalUnits: cashMovementRows.reduce((s, m) => s + m.quantity, 0),
         },
       },
       {

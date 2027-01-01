@@ -25,6 +25,10 @@ import {
   type LocalStoreInfo,
 } from "@/lib/offline/db";
 import { runSyncCycle, type SyncEngineState } from "@/lib/offline/sync-engine";
+import {
+  normalizeSaleItemType,
+  SALE_ITEM_DEFAULT_DEPARTMENTS,
+} from "@/lib/sale-item-types";
 import { printThermalTicket } from "@/lib/thermal-ticket";
 import { generateUUID } from "@/lib/uuid";
 import type { CartLine } from "../types";
@@ -211,7 +215,7 @@ export function usePosCheckout({
 
   const handleConfirmSale = useCallback(
     async (overrideCardType?: CardType | null, mpReceiptIssued = false) => {
-      // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F2)
+      // Bloqueo síncrono anti-doble cobro (doble clic rápido o doble F4)
       if (submittingRef.current || isSubmitting || cart.length === 0) return;
 
       if (totalGross <= 0) {
@@ -233,6 +237,16 @@ export function usePosCheckout({
             `Cantidad inválida para "${line.name}". Solo se permiten enteros positivos.`
           );
           return;
+        }
+        if (line.productId === null) {
+          if (!line.name.trim() || line.unitPriceGross < 1) {
+            flashFeedback(
+              "error",
+              `Datos inválidos para producto común "${line.name}".`
+            );
+            return;
+          }
+          continue;
         }
         const prod = productsById.get(line.productId);
         if (!prod || !prod.isActive) {
@@ -294,11 +308,37 @@ export function usePosCheckout({
             ? null
             : overrideCardType ?? cardType;
         const savedSale = await checkoutSaleOffline({
-          lines: cart.map((line) => ({
-            productId: line.productId,
-            quantity: line.quantity,
-            lineTotalGrossOverride: line.lineTotalGrossOverride,
-          })),
+          lines: cart.map((line) => {
+            if (line.productId === null) {
+              const normalizedType = normalizeSaleItemType(line.itemType, null);
+              const commonType =
+                normalizedType === "CATALOG" ? "AD_HOC" : normalizedType;
+              return {
+                productId: null,
+                quantity: line.quantity,
+                itemType: commonType,
+                name: line.name,
+                unitPriceGross: line.unitPriceGross,
+                unitCostNetSnapshot:
+                  commonType === "AD_HOC" ? (line.unitCostNet ?? null) : null,
+                commissionAmount:
+                  commonType === "SERVICE"
+                    ? Math.max(
+                        0,
+                        Math.round(
+                          (line.unitCommissionAmount ?? 0) * line.quantity
+                        )
+                      )
+                    : null,
+                departmentSnapshot: SALE_ITEM_DEFAULT_DEPARTMENTS[commonType],
+              };
+            }
+            return {
+              productId: line.productId,
+              quantity: line.quantity,
+              lineTotalGrossOverride: line.lineTotalGrossOverride,
+            };
+          }),
           paymentMethod,
           cardType: effectiveCardType,
           cashReceived: paymentMethod === "cash" ? parsedCashReceived : null,

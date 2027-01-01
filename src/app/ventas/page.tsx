@@ -24,13 +24,21 @@ import {
   type PaymentMethod,
 } from "@/lib/currency";
 import {
+  cacheCloudCashMovementsInDexie,
   cacheCloudSalesInDexie,
   posDb,
   SYNC_META_KEYS,
+  type CloudCashMovementCacheInput,
+  type LocalCashMovementOutbox,
   type LocalSaleOutbox,
   type LocalStoreInfo,
   type SaleConflictItem,
 } from "@/lib/offline/db";
+import {
+  normalizeSaleItemType,
+  SALE_ITEM_TYPE_LABELS,
+  type SaleItemType,
+} from "@/lib/sale-item-types";
 import {
   DEFAULT_STORE_INFO,
   printThermalTicket,
@@ -45,11 +53,13 @@ import {
 
 interface CloudSaleItem {
   id: number;
-  productId: number;
+  productId: number | null;
+  itemType?: SaleItemType;
   productNameSnapshot: string;
   barcodeSnapshot: string | null;
   departmentSnapshot?: string | null;
-  unitCostNetSnapshot: number;
+  unitCostNetSnapshot: number | null;
+  commissionAmount?: number | null;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
@@ -97,9 +107,11 @@ interface UnifiedSale {
   lastError: string | null;
   conflictItems: SaleConflictItem[] | null;
   items: Array<{
-    productId: number;
+    productId: number | null;
+    itemType?: SaleItemType;
     productNameSnapshot: string;
     barcodeSnapshot: string | null;
+    commissionAmount?: number | null;
     unitPriceGross: number;
     quantity: number;
     lineTotalGross: number;
@@ -115,9 +127,10 @@ function formatWeightKg(kg: number): string {
 }
 
 function resolveItemIsBulk(
-  item: { productId: number; quantity: number; isBulk?: boolean },
+  item: { productId: number | null; quantity: number; isBulk?: boolean },
   productIsBulkById: Map<number, boolean>
 ): boolean {
+  if (item.productId === null) return false;
   if (typeof item.isBulk === "boolean") return item.isBulk;
   const fromCatalog = productIsBulkById.get(item.productId);
   if (typeof fromCatalog === "boolean") return fromCatalog;
@@ -185,6 +198,9 @@ export default function VentasPage() {
   const [dateTo, setDateTo] = useState<string>(() => todayChile);
   const [dateRangeNotice, setDateRangeNotice] = useState<string | null>(null);
   const [cloudSales, setCloudSales] = useState<CloudSale[]>([]);
+  const [cloudCashMovements, setCloudCashMovements] = useState<
+    CloudCashMovementCacheInput[]
+  >([]);
   const [creditPaymentsSummary, setCreditPaymentsSummary] = useState<{
     count: number;
     cashTotal: number;
@@ -263,6 +279,13 @@ export default function VentasPage() {
     return posDb.products.toArray();
   }, []);
 
+  const localCashMovements = useLiveQuery(async () => {
+    return posDb.cashMovementsOutbox
+      .orderBy("occurredAt")
+      .reverse()
+      .toArray();
+  }, []);
+
   const productIsBulkById = useMemo(() => {
     const map = new Map<number, boolean>();
     for (const p of localProducts ?? []) {
@@ -295,6 +318,7 @@ export default function VentasPage() {
       }
       const data = (await res.json()) as {
         sales: CloudSale[];
+        cashMovements?: CloudCashMovementCacheInput[];
         creditPaymentsSummary?: {
           count: number;
           cashTotal: number;
@@ -306,6 +330,12 @@ export default function VentasPage() {
       };
       setCloudSales(data.sales);
       void cacheCloudSalesInDexie(data.sales).catch(() => {});
+      if (data.cashMovements) {
+        setCloudCashMovements(data.cashMovements);
+        void cacheCloudCashMovementsInDexie(data.cashMovements).catch(() => {});
+      } else {
+        setCloudCashMovements([]);
+      }
       if (data.creditPaymentsSummary) {
         setCreditPaymentsSummary(data.creditPaymentsSummary);
       }
@@ -390,7 +420,53 @@ export default function VentasPage() {
     );
   }, [cloudSales, localOutbox, dateFrom, dateTo]);
 
-  // Resumen financiero, tributario y cuadratura exacta de caja (Efectivo + Tarjetas Débito/Crédito)
+  // Fusión deduplicada de devoluciones de garantía (Neon + Dexie local)
+  const unifiedDepositReturns = useMemo(() => {
+    const byId = new Map<
+      string,
+      {
+        clientMovementId: string;
+        description: string;
+        quantity: number;
+        amount: number;
+        occurredAt: string;
+        syncStatus: LocalCashMovementOutbox["syncStatus"];
+      }
+    >();
+
+    for (const mov of cloudCashMovements) {
+      byId.set(mov.clientMovementId, {
+        clientMovementId: mov.clientMovementId,
+        description: mov.description,
+        quantity: mov.quantity,
+        amount: mov.amount,
+        occurredAt: mov.occurredAt,
+        syncStatus: "synced",
+      });
+    }
+
+    for (const mov of localCashMovements ?? []) {
+      const existing = byId.get(mov.clientMovementId);
+      if (existing && mov.syncStatus === "synced") continue;
+      byId.set(mov.clientMovementId, {
+        clientMovementId: mov.clientMovementId,
+        description: mov.description,
+        quantity: mov.quantity,
+        amount: mov.amount,
+        occurredAt: mov.occurredAt,
+        syncStatus: mov.syncStatus,
+      });
+    }
+
+    return Array.from(byId.values())
+      .filter((m) => {
+        const d = toChileDateString(m.occurredAt);
+        return d >= dateFrom && d <= dateTo;
+      })
+      .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+  }, [cloudCashMovements, localCashMovements, dateFrom, dateTo]);
+
+  // Resumen financiero, tributario y cuadratura exacta de caja (Efectivo + Tarjetas Débito/Crédito - Devoluciones)
   const summary = useMemo(() => {
     let totalGross = 0;
     let totalNet = 0;
@@ -431,6 +507,16 @@ export default function VentasPage() {
     totalDebit += creditPaymentsSummary.cardDebitTotal;
     totalCredit += creditPaymentsSummary.cardCreditTotal;
 
+    // Restar devoluciones de garantías entregadas en efectivo
+    let depositReturnsTotal = 0;
+    let depositReturnsUnits = 0;
+    for (const ret of unifiedDepositReturns) {
+      if (ret.syncStatus === "conflict") continue;
+      depositReturnsTotal += ret.amount;
+      depositReturnsUnits += ret.quantity;
+    }
+    totalCashInDrawer -= depositReturnsTotal;
+
     return {
       count: unifiedSales.length,
       totalGross,
@@ -443,8 +529,11 @@ export default function VentasPage() {
       totalDebit,
       totalCredit,
       totalFiadoSales,
+      depositReturnsTotal,
+      depositReturnsCount: unifiedDepositReturns.length,
+      depositReturnsUnits,
     };
-  }, [unifiedSales, creditPaymentsSummary]);
+  }, [unifiedSales, creditPaymentsSummary, unifiedDepositReturns]);
 
   async function handleRetryConflict(clientSaleId: string) {
     setRetryingId(clientSaleId);
@@ -589,10 +678,28 @@ export default function VentasPage() {
               <span className="font-bold text-slate-700">
                 💵 Efectivo en Caja
               </span>
-              <span className="text-sm font-black text-emerald-700 tabular-nums">
-                {formatCLP(summary.totalCashInDrawer)}
+              <span
+                className={`text-sm font-black tabular-nums ${
+                  summary.totalCashInDrawer < 0
+                    ? "text-rose-700"
+                    : "text-emerald-700"
+                }`}
+              >
+                {summary.totalCashInDrawer < 0
+                  ? `-${formatCLP(Math.abs(summary.totalCashInDrawer))}`
+                  : formatCLP(summary.totalCashInDrawer)}
               </span>
             </div>
+            {summary.depositReturnsTotal > 0 && (
+              <div className="flex items-center justify-between text-[11px] text-sky-900">
+                <span className="font-semibold">
+                  ♻️ Devoluciones garantías ({summary.depositReturnsUnits} un.)
+                </span>
+                <span className="font-extrabold tabular-nums">
+                  -{formatCLP(summary.depositReturnsTotal)}
+                </span>
+              </div>
+            )}
             {(summary.totalFiadoSales > 0 || creditPaymentsSummary.total > 0) && (
               <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 text-[11px]">
                 {summary.totalFiadoSales > 0 && (
@@ -630,6 +737,51 @@ export default function VentasPage() {
           </div>
         </div>
       </div>
+
+      {/* Devoluciones de Garantías / Envases en el período */}
+      {unifiedDepositReturns.length > 0 && (
+        <section className="overflow-hidden rounded-xl border border-sky-200 bg-sky-50/60 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 px-4 py-3">
+            <div className="text-sm font-black text-sky-950">
+              ♻️ Devoluciones de Garantías / Envases (
+              {unifiedDepositReturns.length})
+            </div>
+            <div className="text-xs font-extrabold text-sky-900 tabular-nums">
+              Total entregado en efectivo: -
+              {formatCLP(summary.depositReturnsTotal)} (
+              {summary.depositReturnsUnits} un.)
+            </div>
+          </div>
+          <div className="divide-y divide-sky-200/70 bg-white">
+            {unifiedDepositReturns.map((ret) => (
+              <div
+                key={ret.clientMovementId}
+                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+              >
+                <div className="flex items-center gap-2.5">
+                  <span className="rounded bg-sky-100 px-2 py-0.5 text-[10px] font-extrabold text-sky-900">
+                    Devolución
+                  </span>
+                  <span className="font-bold text-slate-900">
+                    {ret.description}
+                  </span>
+                  <span className="text-slate-500 tabular-nums">
+                    {ret.quantity} un. · {formatDateTimeCL(ret.occurredAt)}
+                  </span>
+                  {ret.syncStatus !== "synced" && (
+                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                      Pendiente sync
+                    </span>
+                  )}
+                </div>
+                <span className="text-sm font-black text-rose-700 tabular-nums">
+                  -{formatCLP(ret.amount)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Lista de ventas */}
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xs">
@@ -794,10 +946,34 @@ export default function VentasPage() {
                         <tbody className="divide-y divide-slate-200/70">
                           {resolvedItems.map((item, idx) => (
                             <tr
-                              key={`${sale.clientSaleId}-${item.productId}-${idx}`}
+                              key={`${sale.clientSaleId}-${item.productId ?? "common"}-${idx}`}
                             >
                               <td className="py-2 font-semibold text-slate-800">
                                 <span>{item.productNameSnapshot}</span>
+                                {item.productId === null && (() => {
+                                  const itemType = normalizeSaleItemType(
+                                    item.itemType,
+                                    item.productId
+                                  );
+                                  const badgeClass =
+                                    itemType === "DEPOSIT"
+                                      ? "bg-sky-100 text-sky-900"
+                                      : itemType === "SERVICE"
+                                        ? "bg-violet-100 text-violet-900"
+                                        : "bg-amber-100 text-amber-900";
+                                  return (
+                                    <span
+                                      className={`ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-extrabold ${badgeClass}`}
+                                    >
+                                      {SALE_ITEM_TYPE_LABELS[itemType]}
+                                      {itemType === "SERVICE" &&
+                                        typeof item.commissionAmount ===
+                                          "number" &&
+                                        item.commissionAmount > 0 &&
+                                        ` · Com. ${formatCLP(item.commissionAmount)}`}
+                                    </span>
+                                  );
+                                })()}
                                 {item.resolvedIsBulk && (
                                   <span className="ml-2 inline-flex items-center rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-extrabold text-emerald-900">
                                     ⚖️ Granel

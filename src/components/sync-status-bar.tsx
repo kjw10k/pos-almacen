@@ -252,6 +252,8 @@ export function SyncStatusBar() {
       pendingInvRows,
       syncingInvRows,
       conflictInvRows,
+      pendingCashMovCount,
+      conflictCashMovCount,
     ] = await Promise.all([
       posDb.salesOutbox.where("syncStatus").equals("pending").toArray(),
       posDb.salesOutbox.where("syncStatus").equals("syncing").toArray(),
@@ -259,6 +261,11 @@ export function SyncStatusBar() {
       posDb.inventoryOutbox.where("syncStatus").equals("pending").toArray(),
       posDb.inventoryOutbox.where("syncStatus").equals("syncing").toArray(),
       posDb.inventoryOutbox.where("syncStatus").equals("conflict").toArray(),
+      posDb.cashMovementsOutbox
+        .where("syncStatus")
+        .anyOf(["pending", "syncing"])
+        .count(),
+      posDb.cashMovementsOutbox.where("syncStatus").equals("conflict").count(),
     ]);
 
     conflictSalesRows.sort((a, b) => b.soldAt.localeCompare(a.soldAt));
@@ -275,6 +282,8 @@ export function SyncStatusBar() {
       conflictInventory: conflictInvRows,
       pendingInventoryCount: pendingInvRows.length + syncingInvRows.length,
       conflictInventoryCount: conflictInvRows.length,
+      pendingCashMovCount,
+      conflictCashMovCount,
     };
   }, []);
 
@@ -282,8 +291,12 @@ export function SyncStatusBar() {
   const conflictSalesCount = outboxSummary?.conflictSalesCount ?? 0;
   const pendingInventoryCount = outboxSummary?.pendingInventoryCount ?? 0;
   const conflictInventoryCount = outboxSummary?.conflictInventoryCount ?? 0;
-  const pendingCount = pendingSalesCount + pendingInventoryCount;
-  const conflictCount = conflictSalesCount + conflictInventoryCount;
+  const pendingCashMovCount = outboxSummary?.pendingCashMovCount ?? 0;
+  const conflictCashMovCount = outboxSummary?.conflictCashMovCount ?? 0;
+  const pendingCount =
+    pendingSalesCount + pendingInventoryCount + pendingCashMovCount;
+  const conflictCount =
+    conflictSalesCount + conflictInventoryCount + conflictCashMovCount;
   const conflictSales = outboxSummary?.conflictSales ?? [];
   const pendingSales = outboxSummary?.pendingSales ?? [];
   const pendingInventory = outboxSummary?.pendingInventory ?? [];
@@ -419,15 +432,15 @@ export function SyncStatusBar() {
   return (
     <>
       <header className="sticky top-0 z-40 border-b border-black/20 bg-pizarra text-white shadow-md">
-        <div className="mx-auto flex h-16 max-w-[1600px] items-center justify-between gap-3 px-4">
-          {/* Izquierda: Marca + Navegación principal */}
-          <div className="flex items-center gap-4">
+        <div className="mx-auto flex min-h-14 max-w-[1600px] items-center justify-between gap-2 px-3 sm:min-h-16 sm:gap-3 sm:px-4">
+          {/* Izquierda: Marca + Navegación escritorio */}
+          <div className="flex min-w-0 items-center gap-2 lg:gap-3">
             <Link
               href="/caja"
-              className="flex items-center gap-2.5 rounded-lg pr-2 transition-opacity hover:opacity-90"
+              className="flex min-w-0 items-center gap-2 rounded-lg pr-1 transition-opacity hover:opacity-90"
             >
               {storeLogoUrl ? (
-                <div className="flex h-9 w-9 items-center justify-center overflow-hidden rounded-lg bg-white p-0.5 shadow-sm">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white p-0.5 shadow-sm sm:h-9 sm:w-9">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
                   <img
                     src={storeLogoUrl}
@@ -437,26 +450,29 @@ export function SyncStatusBar() {
                 </div>
               ) : (
                 <div
-                  className="flex h-9 w-9 items-center justify-center rounded-lg shadow-sm"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg shadow-sm sm:h-9 sm:w-9"
                   style={{
                     backgroundColor: brandColor,
                     color: brandContrast,
                   }}
                 >
-                  <Store className="h-5 w-5 stroke-[2.4]" />
+                  <Store className="h-4 w-4 stroke-[2.4] sm:h-5 sm:w-5" />
                 </div>
               )}
-              <div className="hidden sm:block leading-tight">
-                <div className="text-sm font-bold tracking-tight text-white">
+              <div className="min-w-0 leading-tight">
+                <div className="max-w-[120px] truncate text-sm font-bold tracking-tight text-white sm:max-w-[170px]">
                   {storeName}
                 </div>
-                <div className="text-[11px] font-medium text-slate-300">
+                <div className="hidden text-[11px] font-medium text-slate-300 2xl:block">
                   POS {labels.storeSingular} • CLP IVA 19%
                 </div>
               </div>
             </Link>
 
-            <nav className="flex items-center gap-1" aria-label="Navegación principal">
+            <nav
+              className="hidden items-center gap-1 lg:flex"
+              aria-label="Navegación principal"
+            >
               {NAV_ITEMS.filter(
                 (item) => !item.feature || features[item.feature]
               ).map(({ href, labelKey, icon: Icon }) => {
@@ -477,14 +493,14 @@ export function SyncStatusBar() {
                           }
                         : undefined
                     }
-                    className={`flex items-center gap-2 rounded-lg px-3 py-2.5 text-[15px] font-bold transition-colors sm:px-4 ${
+                    className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-xs font-bold transition-colors xl:gap-2 xl:px-3.5 xl:text-sm ${
                       active
                         ? "shadow-sm"
                         : "text-slate-200 hover:bg-white/10 hover:text-white"
                     }`}
                   >
-                    <Icon className="h-5 w-5" />
-                    <span className="hidden md:inline">{label}</span>
+                    <Icon className="h-4 w-4 shrink-0 xl:h-5 xl:w-5" />
+                    <span>{label}</span>
                   </Link>
                 );
               })}
@@ -492,7 +508,7 @@ export function SyncStatusBar() {
           </div>
 
           {/* Derecha: Botón Point PDV/Manual + Semáforo Offline/Sync + Instalar PWA + Cambiar local */}
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
             {hasLinkedMpTerminal && (
               <div className="relative flex items-center">
                 <button
@@ -509,7 +525,7 @@ export function SyncStatusBar() {
                       ? "Cambiar terminal Mercado Pago Point a Modo Manual"
                       : "Cambiar terminal Mercado Pago Point a Modo PDV"
                   }
-                  className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                  className={`flex cursor-pointer items-center gap-1 rounded-full border px-2 py-1.5 text-xs font-bold transition-colors disabled:cursor-not-allowed disabled:opacity-50 sm:gap-1.5 sm:px-2.5 ${
                     isMpInPdvMode
                       ? "border-sky-400/60 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30"
                       : "border-amber-400/70 bg-amber-500/25 text-amber-100 hover:bg-amber-500/35"
@@ -523,11 +539,14 @@ export function SyncStatusBar() {
                     <Smartphone className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                   )}
                   <span className="whitespace-nowrap">
-                    {switchingMpMode
-                      ? "Cambiando..."
-                      : isMpInPdvMode
-                        ? "Point: PDV"
-                        : "Point: Manual"}
+                    {switchingMpMode ? (
+                      "..."
+                    ) : (
+                      <>
+                        <span className="hidden xl:inline">Point: </span>
+                        {isMpInPdvMode ? "PDV" : "Manual"}
+                      </>
+                    )}
                   </span>
                 </button>
 
@@ -551,13 +570,19 @@ export function SyncStatusBar() {
             <button
               type="button"
               onClick={() => setDrawerOpen(true)}
-              className={`flex cursor-pointer items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors sm:text-sm ${statusBadgeClass}`}
-              title="Abrir bandeja de sincronización y conflictos"
+              className={`flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-1.5 text-xs font-semibold transition-colors sm:gap-2 sm:px-3 ${statusBadgeClass}`}
+              title={statusLabel}
+              aria-label={statusLabel}
             >
               <StatusIcon
                 className={`h-4 w-4 shrink-0 ${spinIcon ? "animate-spin" : ""}`}
               />
-              <span className="max-w-[260px] truncate sm:max-w-[420px]">
+              {(conflictCount > 0 || pendingCount > 0) && (
+                <span className="font-black tabular-nums sm:hidden">
+                  {conflictCount > 0 ? conflictCount : pendingCount}
+                </span>
+              )}
+              <span className="hidden max-w-[150px] truncate sm:inline md:max-w-[200px] xl:max-w-[260px]">
                 {statusLabel}
               </span>
             </button>
@@ -566,7 +591,7 @@ export function SyncStatusBar() {
               <button
                 type="button"
                 onClick={handleInstallPwa}
-                className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-500/20 px-3 py-1.5 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/30 md:flex"
+                className="hidden cursor-pointer items-center gap-1.5 rounded-lg border border-sky-400/50 bg-sky-500/20 px-2.5 py-1.5 text-xs font-semibold text-sky-200 transition-colors hover:bg-sky-500/30 xl:flex"
               >
                 <Download className="h-3.5 w-3.5" />
                 Instalar POS
@@ -582,12 +607,52 @@ export function SyncStatusBar() {
               className="flex h-9 cursor-pointer items-center gap-1.5 rounded-lg border border-slate-600 px-2.5 text-xs font-semibold text-slate-200 transition-colors hover:bg-white/10 hover:text-white disabled:opacity-50"
             >
               <LogOut className="h-4 w-4 shrink-0" />
-              <span className="hidden xl:inline">
+              <span className="hidden 2xl:inline">
                 {loggingOut ? "Saliendo..." : "Cambiar local"}
               </span>
             </button>
           </div>
         </div>
+
+        {/* Barra de navegación compacta para ventanas < lg (móvil, tablet o pantalla dividida) */}
+        <nav
+          className="border-t border-white/10 bg-black/15 px-2 py-1.5 lg:hidden"
+          aria-label="Navegación principal móvil"
+        >
+          <div className="mx-auto flex max-w-[1600px] items-center gap-1 overflow-x-auto">
+            {NAV_ITEMS.filter(
+              (item) => !item.feature || features[item.feature]
+            ).map(({ href, labelKey, icon: Icon }) => {
+              const label = labels[labelKey];
+              const active =
+                pathname === href || pathname.startsWith(`${href}/`);
+              return (
+                <Link
+                  key={href}
+                  href={href}
+                  aria-current={active ? "page" : undefined}
+                  title={label}
+                  style={
+                    active
+                      ? {
+                          backgroundColor: brandColor,
+                          color: brandContrast,
+                        }
+                      : undefined
+                  }
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-bold transition-colors sm:px-3 ${
+                    active
+                      ? "shadow-sm"
+                      : "text-slate-200 hover:bg-white/10 hover:text-white"
+                  }`}
+                >
+                  <Icon className="h-4 w-4 shrink-0" />
+                  <span>{label}</span>
+                </Link>
+              );
+            })}
+          </div>
+        </nav>
       </header>
 
       {/* Drawer lateral: Bandeja de Sincronización y Conflictos */}

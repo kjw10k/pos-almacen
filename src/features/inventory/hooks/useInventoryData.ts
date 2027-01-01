@@ -144,6 +144,7 @@ export function useInventoryData(options?: UseInventoryDataOptions) {
         conflictCount += 1;
       }
       for (const item of sale.items) {
+        if (item.productId === null) continue;
         reservedByProduct.set(
           item.productId,
           (reservedByProduct.get(item.productId) ?? 0) + item.quantity

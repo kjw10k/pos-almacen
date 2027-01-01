@@ -20,6 +20,7 @@ import {
   updateStoreSettingsAction,
 } from "@/actions/store";
 import { MercadoPagoSettingsCard } from "@/components/mercadopago-settings-card";
+import { QuickCommonItemsSettingsCard } from "@/components/quick-common-items-settings-card";
 import { FeatureGate } from "@/components/store-config-provider";
 import { formatCLP } from "@/lib/currency";
 import {
@@ -752,6 +753,16 @@ export default function ConfiguracionPage() {
           </div>
         </div>
       </div>
+
+      {/* Accesos rápidos de Producto Común (Envases, Bolsas, Recargas) */}
+      <QuickCommonItemsSettingsCard
+        store={localStore ?? null}
+        isOnline={syncState.isOnline}
+        onUpdated={(nextStore) => {
+          void saveLocalStoreConfig(nextStore);
+          void pullCatalogDelta();
+        }}
+      />
 
       {/* Integración multi-tienda con Terminal Mercado Pago Point Smart (Modo PDV / Standalone) */}
       <FeatureGate feature="mercadoPagoPoint">

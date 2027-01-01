@@ -14,6 +14,7 @@ import {
   Scale,
   Search,
   Smartphone,
+  Tag,
   Trash2,
   UserPlus,
   Volume2,
@@ -30,7 +31,12 @@ import {
   type PaymentMethod,
 } from "@/lib/currency";
 import { runSyncCycle } from "@/lib/offline/sync-engine";
+import {
+  normalizeSaleItemType,
+  SALE_ITEM_TYPE_LABELS,
+} from "@/lib/sale-item-types";
 import { BulkWeightModal } from "../components/BulkWeightModal";
+import { CommonProductModal } from "../components/CommonProductModal";
 import { CompletedSaleModal } from "../components/CompletedSaleModal";
 import { QuickRestockModal } from "../components/QuickRestockModal";
 import type { PosEngine } from "../hooks/usePosEngine";
@@ -309,6 +315,22 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               )}
             </div>
 
+            <button
+              type="button"
+              onClick={cart.openCommonProductModal}
+              title="Agregar un producto común sin inventario (F2)"
+              className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-amber-300 bg-amber-50 px-3.5 text-sm font-extrabold text-amber-950 hover:border-amber-500 hover:bg-amber-100 active:bg-amber-200 sm:h-20 sm:px-4 sm:text-base"
+            >
+              <Tag className="h-5 w-5 shrink-0 text-amber-700" aria-hidden="true" />
+              <span className="hidden xl:inline">Común</span>
+              <span className="hidden rounded-md border border-amber-400/70 bg-white px-1.5 py-0.5 font-mono text-xs font-extrabold text-amber-900 sm:inline">
+                F2
+              </span>
+              <span className="sr-only xl:hidden">
+                Agregar producto común (F2)
+              </span>
+            </button>
+
             {features.barcodeCamera && (
               <button
                 type="button"
@@ -334,11 +356,14 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                 <kbd className={kbdClass}>F1</kbd> Buscar
               </span>
               <span>
+                <kbd className={kbdClass}>F2</kbd> Producto común
+              </span>
+              <span>
                 <kbd className={kbdClass}>+</kbd>{" "}
                 <kbd className={kbdClass}>-</kbd> Cantidad
               </span>
               <span>
-                <kbd className={kbdClass}>F2</kbd> Cobrar
+                <kbd className={kbdClass}>F4</kbd> Cobrar
               </span>
               <button
                 type="button"
@@ -466,17 +491,21 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           ) : (
             <ul className="space-y-3">
               {cart.cart.map((line) => {
-                const product = catalog.productsById.get(line.productId);
-                const isUnlimited = Boolean(
-                  product?.unlimitedStock ?? line.unlimitedStock
-                );
+                const isCommonLine = line.isCommon || line.productId === null;
+                const product =
+                  line.productId !== null
+                    ? catalog.productsById.get(line.productId)
+                    : undefined;
+                const isUnlimited = isCommonLine
+                  ? true
+                  : Boolean(product?.unlimitedStock ?? line.unlimitedStock);
                 const maxStock = product?.stock ?? line.quantity;
-                const touched = cart.lastTouchedProductId === line.productId;
+                const touched = cart.lastTouchedLineKey === line.lineKey;
                 const lineTotal = getCartLineTotal(line);
 
                 return (
                   <li
-                    key={line.productId}
+                    key={line.lineKey}
                     className={`flex flex-wrap items-center gap-x-5 gap-y-3 rounded-2xl border-2 bg-white p-4 transition-colors duration-300 ${
                       touched
                         ? "border-emerald-600 bg-emerald-50/60"
@@ -488,6 +517,25 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                         <p className="line-clamp-2 text-lg leading-snug font-bold text-ink">
                           {line.name}
                         </p>
+                        {isCommonLine && (() => {
+                          const itemType = normalizeSaleItemType(
+                            line.itemType,
+                            line.productId
+                          );
+                          const badgeClass =
+                            itemType === "DEPOSIT"
+                              ? "bg-sky-100 text-sky-900"
+                              : itemType === "SERVICE"
+                                ? "bg-violet-100 text-violet-900"
+                                : "bg-amber-100 text-amber-900";
+                          return (
+                            <span
+                              className={`rounded-md px-2 py-0.5 text-xs font-extrabold ${badgeClass}`}
+                            >
+                              {SALE_ITEM_TYPE_LABELS[itemType]}
+                            </span>
+                          );
+                        })()}
                         {line.isBulk && (
                           <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-xs font-extrabold text-emerald-900">
                             ⚖️ Granel
@@ -509,7 +557,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                             step="0.05"
                             min="0.001"
                             inputMode="decimal"
-                            name={`qty-${line.productId}`}
+                            name={`qty-${line.lineKey}`}
                             aria-label={`Peso en kg de ${line.name}`}
                             autoComplete="off"
                             value={line.quantity}
@@ -518,7 +566,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                                 e.target.value.replace(",", ".")
                               );
                               if (!Number.isNaN(val) && val > 0) {
-                                cart.updateCartQuantity(line.productId, val);
+                                cart.updateCartQuantity(line.lineKey, val);
                               }
                             }}
                             className="h-12 w-24 rounded-xl border-2 border-emerald-400 bg-white pr-7 pl-2 text-right text-lg font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
@@ -547,7 +595,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                           type="button"
                           onClick={() =>
                             cart.updateCartQuantity(
-                              line.productId,
+                              line.lineKey,
                               line.quantity - 1
                             )
                           }
@@ -561,14 +609,14 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                           min={1}
                           max={isUnlimited ? undefined : maxStock}
                           inputMode="numeric"
-                          name={`qty-${line.productId}`}
+                          name={`qty-${line.lineKey}`}
                           aria-label={`Cantidad de ${line.name}`}
                           autoComplete="off"
                           value={line.quantity}
                           onChange={(e) => {
                             const val = Number.parseInt(e.target.value, 10);
                             if (!Number.isNaN(val)) {
-                              cart.updateCartQuantity(line.productId, val);
+                              cart.updateCartQuantity(line.lineKey, val);
                             }
                           }}
                           className="h-12 w-16 rounded-xl border-2 border-slate-300 bg-white text-center text-xl font-black text-ink tabular-nums focus:border-royal focus:outline-none focus:ring-4 focus:ring-royal/15"
@@ -577,7 +625,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                           type="button"
                           onClick={() =>
                             cart.updateCartQuantity(
-                              line.productId,
+                              line.lineKey,
                               line.quantity + 1
                             )
                           }
@@ -595,7 +643,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
 
                     <button
                       type="button"
-                      onClick={() => cart.removeCartLine(line.productId)}
+                      onClick={() => cart.removeCartLine(line.lineKey)}
                       className="flex h-12 w-12 cursor-pointer items-center justify-center rounded-xl text-slate-600 hover:bg-red-50 hover:text-red-700"
                       aria-label={`Quitar ${line.name} del carrito`}
                     >
@@ -1122,7 +1170,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               </span>
               {!checkout.isSubmitting && (
                 <kbd className="hidden rounded bg-black/25 px-2 py-0.5 font-mono text-xs font-bold xl:inline">
-                  F2
+                  F4
                 </kbd>
               )}
             </button>
@@ -1218,6 +1266,15 @@ export function AlmacenPosView({ engine }: PosViewProps) {
           />
         </LazyModalErrorBoundary>
       )}
+
+      {/* Modal rápido de Producto Común / Devolución de Garantía (F2) */}
+      <CommonProductModal
+        open={cart.commonModalOpen}
+        quickItems={storeConfig.moduleConfigs.quickCommonItems}
+        onClose={cart.closeCommonProductModal}
+        onConfirm={cart.addCommonProductToCart}
+        onReturnDeposit={engine.handleReturnDeposit}
+      />
 
       {/* Escáner de código de barras con cámara trasera (funciona 100% offline sobre Dexie.js) */}
       {features.barcodeCamera && (

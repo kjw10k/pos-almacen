@@ -55,9 +55,18 @@ type SummaryRow = {
 };
 
 type ProfitSummaryRow = {
+  merchandise_sales_gross: string | number;
+  merchandise_covered_gross: string | number;
   total_cost_gross: string | number;
-  total_line_gross: string | number;
-  items_without_cost: string | number;
+  catalog_without_cost_count: string | number;
+  ad_hoc_without_cost_gross: string | number;
+  ad_hoc_without_cost_count: string | number;
+  deposit_sales_gross: string | number;
+  deposit_units_count: string | number;
+  deposit_lines_count: string | number;
+  service_sales_gross: string | number;
+  service_commission_total: string | number;
+  service_lines_count: string | number;
   total_items_count: string | number;
 };
 
@@ -70,7 +79,7 @@ type DepartmentRow = {
 };
 
 type TopProductRow = {
-  product_id: string | number;
+  product_id: string | number | null;
   product_name: string;
   department: string;
   is_bulk: boolean;
@@ -95,6 +104,12 @@ type CreditPaymentRow = {
   total_payments: string | number;
   cash_payments: string | number;
   card_payments: string | number;
+};
+
+type DepositReturnRow = {
+  total_amount: string | number;
+  total_units: string | number;
+  returns_count: string | number;
 };
 
 const WEEKDAY_LABELS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
@@ -144,6 +159,7 @@ export async function GET(request: NextRequest) {
       weekdayRes,
       hourRes,
       creditPayRes,
+      depositReturnsRes,
     ] = await Promise.all([
       db.execute<SummaryRow>(sql`
         SELECT
@@ -162,10 +178,19 @@ export async function GET(request: NextRequest) {
 
       db.execute<ProfitSummaryRow>(sql`
         SELECT
-          COALESCE(SUM(ROUND(si.unit_cost_net_snapshot * 1.19 * si.quantity)), 0)::bigint AS total_cost_gross,
-          COALESCE(SUM(si.line_total_gross), 0)::bigint AS total_line_gross,
-          COUNT(*) FILTER (WHERE si.unit_cost_net_snapshot <= 0)::int AS items_without_cost,
-          COUNT(*)::int AS total_items_count
+          COALESCE(SUM(CASE WHEN si.item_type IN ('CATALOG', 'AD_HOC') THEN si.line_total_gross ELSE 0 END), 0)::bigint AS merchandise_sales_gross,
+          COALESCE(SUM(CASE WHEN si.item_type = 'CATALOG' OR (si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NOT NULL) THEN si.line_total_gross ELSE 0 END), 0)::bigint AS merchandise_covered_gross,
+          COALESCE(SUM(CASE WHEN si.item_type = 'CATALOG' OR (si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NOT NULL) THEN ROUND(COALESCE(si.unit_cost_net_snapshot, 0) * 1.19 * si.quantity) ELSE 0 END), 0)::bigint AS total_cost_gross,
+          COUNT(*) FILTER (WHERE si.item_type = 'CATALOG' AND (si.unit_cost_net_snapshot IS NULL OR si.unit_cost_net_snapshot <= 0))::int AS catalog_without_cost_count,
+          COALESCE(SUM(CASE WHEN si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL THEN si.line_total_gross ELSE 0 END), 0)::bigint AS ad_hoc_without_cost_gross,
+          COUNT(*) FILTER (WHERE si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL)::int AS ad_hoc_without_cost_count,
+          COALESCE(SUM(CASE WHEN si.item_type = 'DEPOSIT' THEN si.line_total_gross ELSE 0 END), 0)::bigint AS deposit_sales_gross,
+          COALESCE(SUM(CASE WHEN si.item_type = 'DEPOSIT' THEN si.quantity ELSE 0 END), 0)::numeric(12, 3) AS deposit_units_count,
+          COUNT(*) FILTER (WHERE si.item_type = 'DEPOSIT')::int AS deposit_lines_count,
+          COALESCE(SUM(CASE WHEN si.item_type = 'SERVICE' THEN si.line_total_gross ELSE 0 END), 0)::bigint AS service_sales_gross,
+          COALESCE(SUM(CASE WHEN si.item_type = 'SERVICE' THEN COALESCE(si.commission_amount, 0) ELSE 0 END), 0)::bigint AS service_commission_total,
+          COUNT(*) FILTER (WHERE si.item_type = 'SERVICE')::int AS service_lines_count,
+          COUNT(*) FILTER (WHERE si.item_type IN ('CATALOG', 'AD_HOC'))::int AS total_items_count
         FROM sale_items si
         INNER JOIN sales s ON s.id = si.sale_id
         WHERE s.store_id = ${store.id}::uuid
@@ -179,10 +204,15 @@ export async function GET(request: NextRequest) {
           COALESCE(
             NULLIF(TRIM(si.department_snapshot), ''),
             NULLIF(TRIM(p.department), ''),
-            'Sin Departamento'
+            CASE WHEN si.product_id IS NULL THEN 'Productos Varios' ELSE 'Sin Departamento' END
           ) AS department,
           COALESCE(SUM(si.line_total_gross), 0)::bigint AS total_sales_gross,
-          COALESCE(SUM(ROUND(si.unit_cost_net_snapshot * 1.19 * si.quantity)), 0)::bigint AS total_cost_gross,
+          COALESCE(SUM(
+            CASE
+              WHEN si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL THEN si.line_total_gross
+              ELSE ROUND(COALESCE(si.unit_cost_net_snapshot, 0) * 1.19 * si.quantity)
+            END
+          ), 0)::bigint AS total_cost_gross,
           COALESCE(SUM(si.quantity), 0)::numeric(12, 3) AS units_sold,
           COUNT(DISTINCT s.id)::int AS tickets_count
         FROM sale_items si
@@ -190,6 +220,7 @@ export async function GET(request: NextRequest) {
         LEFT JOIN products p ON p.id = si.product_id
         WHERE s.store_id = ${store.id}::uuid
           AND s.status = 'completed'
+          AND si.item_type IN ('CATALOG', 'AD_HOC')
           AND s.sold_at >= ${rangeStart}
           AND s.sold_at < ${rangeEnd}
         GROUP BY 1
@@ -199,24 +230,33 @@ export async function GET(request: NextRequest) {
       db.execute<TopProductRow>(sql`
         SELECT
           si.product_id,
-          COALESCE(MAX(p.name), MAX(si.product_name_snapshot)) AS product_name,
+          CASE
+            WHEN si.product_id IS NULL THEN MAX(si.product_name_snapshot)
+            ELSE COALESCE(MAX(p.name), MAX(si.product_name_snapshot))
+          END AS product_name,
           COALESCE(
             NULLIF(TRIM(MAX(p.department)), ''),
             NULLIF(TRIM(MAX(si.department_snapshot)), ''),
-            'Sin Departamento'
+            CASE WHEN si.product_id IS NULL THEN 'Productos Varios' ELSE 'Sin Departamento' END
           ) AS department,
           COALESCE(BOOL_OR(p.is_bulk), false) AS is_bulk,
           COALESCE(SUM(si.quantity), 0)::numeric(12, 3) AS units_sold,
           COALESCE(SUM(si.line_total_gross), 0)::bigint AS total_sales_gross,
-          COALESCE(SUM(ROUND(si.unit_cost_net_snapshot * 1.19 * si.quantity)), 0)::bigint AS total_cost_gross
+          COALESCE(SUM(
+            CASE
+              WHEN si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL THEN si.line_total_gross
+              ELSE ROUND(COALESCE(si.unit_cost_net_snapshot, 0) * 1.19 * si.quantity)
+            END
+          ), 0)::bigint AS total_cost_gross
         FROM sale_items si
         INNER JOIN sales s ON s.id = si.sale_id
         LEFT JOIN products p ON p.id = si.product_id
         WHERE s.store_id = ${store.id}::uuid
           AND s.status = 'completed'
+          AND si.item_type IN ('CATALOG', 'AD_HOC')
           AND s.sold_at >= ${rangeStart}
           AND s.sold_at < ${rangeEnd}
-        GROUP BY si.product_id
+        GROUP BY si.product_id, CASE WHEN si.product_id IS NULL THEN LOWER(TRIM(si.product_name_snapshot)) ELSE '' END
         ORDER BY total_sales_gross DESC
         LIMIT 20
       `),
@@ -260,21 +300,48 @@ export async function GET(request: NextRequest) {
           AND created_at >= ${rangeStart}
           AND created_at < ${rangeEnd}
       `),
+
+      db.execute<DepositReturnRow>(sql`
+        SELECT
+          COALESCE(SUM(amount), 0)::bigint AS total_amount,
+          COALESCE(SUM(quantity), 0)::bigint AS total_units,
+          COUNT(*)::int AS returns_count
+        FROM cash_movements
+        WHERE store_id = ${store.id}::uuid
+          AND movement_type = 'deposit_return'
+          AND occurred_at >= ${rangeStart}
+          AND occurred_at < ${rangeEnd}
+      `),
     ]);
 
     const summary = summaryRes.rows[0];
     const profitRow = profitRes.rows[0];
     const creditPay = creditPayRes.rows[0];
+    const depositReturnRow = depositReturnsRes.rows[0];
 
     const salesCount = Number(summary?.sales_count ?? 0);
     const totalSalesGross = Number(summary?.total_sales_gross ?? 0);
     const totalSalesNet = Number(summary?.total_sales_net ?? 0);
+    const merchandiseSalesGross = Number(
+      profitRow?.merchandise_sales_gross ?? 0
+    );
+    const merchandiseCoveredGross = Number(
+      profitRow?.merchandise_covered_gross ?? 0
+    );
     const totalCostGross = Number(profitRow?.total_cost_gross ?? 0);
-    const estimatedProfit = totalSalesGross - totalCostGross;
+    const serviceCommissionTotal = Number(
+      profitRow?.service_commission_total ?? 0
+    );
+    const merchandiseProfit = merchandiseCoveredGross - totalCostGross;
+    const estimatedProfit = merchandiseProfit + serviceCommissionTotal;
     const profitMarginPercent =
-      totalSalesGross > 0
-        ? Math.round((estimatedProfit / totalSalesGross) * 1000) / 10
+      merchandiseCoveredGross > 0
+        ? Math.round((merchandiseProfit / merchandiseCoveredGross) * 1000) / 10
         : 0;
+    const profitCoveragePercent =
+      merchandiseSalesGross > 0
+        ? Math.round((merchandiseCoveredGross / merchandiseSalesGross) * 100)
+        : 100;
     const averageTicket =
       salesCount > 0 ? Math.round(totalSalesGross / salesCount) : 0;
 
@@ -288,8 +355,8 @@ export async function GET(request: NextRequest) {
         unitsSold: Math.round(Number(r.units_sold) * 1000) / 1000,
         ticketsCount: Number(r.tickets_count),
         percentage:
-          totalSalesGross > 0
-            ? Math.round((salesGross / totalSalesGross) * 1000) / 10
+          merchandiseSalesGross > 0
+            ? Math.round((salesGross / merchandiseSalesGross) * 1000) / 10
             : 0,
       };
     });
@@ -297,8 +364,13 @@ export async function GET(request: NextRequest) {
     const topProducts = topProductsRes.rows.map((r) => {
       const salesGross = Number(r.total_sales_gross);
       const costGross = Number(r.total_cost_gross);
+      const parsedId = r.product_id === null ? null : Number(r.product_id);
       return {
-        productId: Number(r.product_id),
+        productId: parsedId,
+        productKey:
+          parsedId === null
+            ? `common:${r.product_name.trim().toLowerCase()}`
+            : `prod:${parsedId}`,
         name: r.product_name,
         department: r.department,
         isBulk: Boolean(r.is_bulk),
@@ -366,6 +438,9 @@ export async function GET(request: NextRequest) {
         kpis: {
           totalSalesGross,
           totalSalesNet,
+          merchandiseSalesGross,
+          merchandiseCoveredGross,
+          profitCoveragePercent,
           totalCostGross,
           estimatedProfit,
           profitMarginPercent,
@@ -375,7 +450,27 @@ export async function GET(request: NextRequest) {
           cardSalesTotal: Number(summary?.card_sales_total ?? 0),
           creditSalesTotal: Number(summary?.credit_sales_total ?? 0),
           creditPaymentsTotal: Number(creditPay?.total_payments ?? 0),
-          itemsWithoutCost: Number(profitRow?.items_without_cost ?? 0),
+          itemsWithoutCost: Number(profitRow?.catalog_without_cost_count ?? 0),
+          adHocWithoutCostGross: Number(
+            profitRow?.ad_hoc_without_cost_gross ?? 0
+          ),
+          adHocWithoutCostCount: Number(
+            profitRow?.ad_hoc_without_cost_count ?? 0
+          ),
+          depositSalesGross: Number(profitRow?.deposit_sales_gross ?? 0),
+          depositUnitsCount:
+            Math.round(Number(profitRow?.deposit_units_count ?? 0) * 1000) /
+            1000,
+          depositLinesCount: Number(profitRow?.deposit_lines_count ?? 0),
+          depositReturnsGross: Number(depositReturnRow?.total_amount ?? 0),
+          depositReturnsUnitsCount: Number(depositReturnRow?.total_units ?? 0),
+          depositReturnsCount: Number(depositReturnRow?.returns_count ?? 0),
+          depositNetBalanceGross:
+            Number(profitRow?.deposit_sales_gross ?? 0) -
+            Number(depositReturnRow?.total_amount ?? 0),
+          serviceSalesGross: Number(profitRow?.service_sales_gross ?? 0),
+          serviceCommissionTotal,
+          serviceLinesCount: Number(profitRow?.service_lines_count ?? 0),
           totalItemsCount: Number(profitRow?.total_items_count ?? 0),
         },
         byDepartment,

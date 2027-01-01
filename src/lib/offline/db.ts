@@ -13,6 +13,12 @@ import {
   type PaymentMethod,
   type PricingMode,
 } from "@/lib/currency";
+import {
+  normalizeSaleItemType,
+  SALE_ITEM_DEFAULT_DEPARTMENTS,
+  type CommonSaleItemType,
+  type SaleItemType,
+} from "@/lib/sale-item-types";
 import { generateUUID } from "@/lib/uuid";
 
 export interface LocalProduct {
@@ -114,11 +120,13 @@ export interface LocalQueuedInvoice {
 }
 
 export interface LocalSaleItem {
-  productId: number;
+  productId: number | null;
+  itemType?: SaleItemType;
   productNameSnapshot: string;
   barcodeSnapshot: string | null;
   departmentSnapshot?: string | null;
-  unitCostNetSnapshot: number;
+  unitCostNetSnapshot: number | null;
+  commissionAmount?: number | null;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
@@ -160,6 +168,35 @@ export interface SaleConflictItem {
 }
 
 export type OutboxSyncStatus = "pending" | "syncing" | "synced" | "conflict";
+
+export interface LocalCashMovementOutbox {
+  clientMovementId: string;
+  serverMovementId: number | null;
+  storeId: string;
+  movementType: "deposit_return";
+  paymentMethod: "cash";
+  description: string;
+  quantity: number;
+  amount: number;
+  occurredAt: string;
+  syncedAt: string | null;
+  syncStatus: OutboxSyncStatus;
+  retryCount: number;
+  lastError: string | null;
+}
+
+export interface CloudCashMovementCacheInput {
+  id: number;
+  storeId?: string;
+  clientMovementId: string;
+  movementType: "deposit_return";
+  paymentMethod: "cash";
+  description: string;
+  quantity: number;
+  amount: number;
+  occurredAt: string;
+  createdAt?: string;
+}
 
 export interface LocalSaleOutbox {
   clientSaleId: string;
@@ -247,6 +284,7 @@ export interface PendingOfflineOperationsSummary {
   conflictSales: number;
   pendingInventory: number;
   conflictInventory: number;
+  pendingCashMovements: number;
   queuedInvoices: number;
   total: number;
 }
@@ -409,6 +447,7 @@ export async function getPendingOfflineOperationsSummary(): Promise<PendingOffli
     conflictSales,
     pendingInventory,
     conflictInventory,
+    pendingCashMovements,
     queuedInvoices,
   ] = await Promise.all([
     posDb.salesOutbox.where("syncStatus").anyOf(["pending", "syncing"]).count(),
@@ -418,6 +457,10 @@ export async function getPendingOfflineOperationsSummary(): Promise<PendingOffli
       .anyOf(["pending", "syncing"])
       .count(),
     posDb.inventoryOutbox.where("syncStatus").equals("conflict").count(),
+    posDb.cashMovementsOutbox
+      .where("syncStatus")
+      .anyOf(["pending", "syncing", "conflict"])
+      .count(),
     posDb.queuedInvoices.count(),
   ]);
 
@@ -426,12 +469,14 @@ export async function getPendingOfflineOperationsSummary(): Promise<PendingOffli
     conflictSales,
     pendingInventory,
     conflictInventory,
+    pendingCashMovements,
     queuedInvoices,
     total:
       pendingSales +
       conflictSales +
       pendingInventory +
       conflictInventory +
+      pendingCashMovements +
       queuedInvoices,
   };
 }
@@ -475,6 +520,7 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
         posDb.storeConfig,
         posDb.creditCustomers,
         posDb.creditTransactions,
+        posDb.cashMovementsOutbox,
       ],
       async () => {
         await Promise.all([
@@ -486,6 +532,7 @@ export async function wipeLocalStoreDataOnLogout(): Promise<void> {
           posDb.storeConfig.clear(),
           posDb.creditCustomers.clear(),
           posDb.creditTransactions.clear(),
+          posDb.cashMovementsOutbox.clear(),
         ]);
       }
     );
@@ -541,6 +588,7 @@ class PosLocalDB extends Dexie {
   storeConfig!: EntityTable<LocalStoreInfo, "id">;
   creditCustomers!: EntityTable<LocalCreditCustomer, "id">;
   creditTransactions!: EntityTable<LocalCreditTransaction, "id">;
+  cashMovementsOutbox!: EntityTable<LocalCashMovementOutbox, "clientMovementId">;
   public readonly boundStoreId: string | null;
 
   constructor(storeId: string | null) {
@@ -585,6 +633,19 @@ class PosLocalDB extends Dexie {
       storeConfig: "id",
       creditCustomers: "id, name, isActive, updatedAt",
       creditTransactions: "id, customerId, type, createdAt",
+    });
+
+    this.version(5).stores({
+      products: "id, barcode, name, department, isActive, updatedAt, clientProductId",
+      salesOutbox: "clientSaleId, syncStatus, soldAt",
+      inventoryOutbox:
+        "clientMutationId, syncStatus, createdAt, mutationType, productId, clientProductId",
+      queuedInvoices: "id, createdAt",
+      syncMeta: "key",
+      storeConfig: "id",
+      creditCustomers: "id, name, isActive, updatedAt",
+      creditTransactions: "id, customerId, type, createdAt",
+      cashMovementsOutbox: "clientMovementId, syncStatus, occurredAt",
     });
   }
 }
@@ -642,10 +703,17 @@ export const SYNC_META_KEYS = {
 } as const;
 
 export interface CartCheckoutLine {
-  productId: number;
+  productId: number | null;
   quantity: number;
   /** Subtotal exacto en CLP cuando el cajero ingresó monto en pesos para un producto a granel (ej. $1.000 de pan) */
   lineTotalGrossOverride?: number;
+  /** Datos contables y descriptivos cuando productId === null (Producto Común / Envase / Servicio) */
+  itemType?: SaleItemType;
+  name?: string;
+  unitPriceGross?: number;
+  unitCostNetSnapshot?: number | null;
+  commissionAmount?: number | null;
+  departmentSnapshot?: string | null;
 }
 
 export interface OfflineCheckoutParams {
@@ -672,16 +740,78 @@ export async function checkoutSaleOffline(
     throw new Error("El carrito está vacío.");
   }
 
-  // Agrupar por productId para validar stock/cantidad real acumulada
+  // Agrupar productos de catálogo por productId para validar stock/cantidad real acumulada
+  // y separar líneas de Producto Común (productId === null) sin tocar stock
   const aggByProduct = new Map<
     number,
     { quantity: number; lineTotalOverride: number | null }
   >();
+  const commonLines: Array<{
+    itemType: CommonSaleItemType;
+    name: string;
+    unitPriceGross: number;
+    unitCostNetSnapshot: number | null;
+    commissionAmount: number | null;
+    quantity: number;
+    departmentSnapshot: string;
+  }> = [];
+
   for (const line of params.lines) {
     const cleanQty = Math.round(line.quantity * 1000) / 1000;
     if (!Number.isFinite(cleanQty) || cleanQty <= 0) {
       throw new Error("Todas las cantidades deben ser mayores a 0.");
     }
+
+    if (line.productId === null) {
+      const normalizedType = normalizeSaleItemType(line.itemType, null);
+      const commonType: CommonSaleItemType =
+        normalizedType === "CATALOG" ? "AD_HOC" : normalizedType;
+      const cleanName = (line.name ?? "").trim().slice(0, 200);
+      if (!cleanName) {
+        throw new Error(
+          "Todos los productos comunes deben tener una descripción."
+        );
+      }
+      if (!Number.isInteger(cleanQty) || cleanQty <= 0) {
+        throw new Error(
+          `"${cleanName}" requiere una cantidad entera mayor a 0.`
+        );
+      }
+      const cleanUnitPrice =
+        typeof line.unitPriceGross === "number" &&
+        Number.isFinite(line.unitPriceGross)
+          ? Math.round(line.unitPriceGross)
+          : 0;
+      if (cleanUnitPrice < 1) {
+        throw new Error(
+          `El precio de "${cleanName}" debe ser al menos $1 CLP.`
+        );
+      }
+      const cleanCostNet =
+        commonType === "AD_HOC" &&
+        typeof line.unitCostNetSnapshot === "number" &&
+        Number.isFinite(line.unitCostNetSnapshot) &&
+        line.unitCostNetSnapshot >= 0
+          ? Math.round(line.unitCostNetSnapshot)
+          : null;
+      const cleanCommission =
+        commonType === "SERVICE"
+          ? Math.max(0, Math.round(line.commissionAmount ?? 0))
+          : null;
+      commonLines.push({
+        itemType: commonType,
+        name: cleanName,
+        unitPriceGross: cleanUnitPrice,
+        unitCostNetSnapshot: cleanCostNet,
+        commissionAmount: cleanCommission,
+        quantity: cleanQty,
+        departmentSnapshot:
+          line.departmentSnapshot?.trim().slice(0, 80) ||
+          SALE_ITEM_DEFAULT_DEPARTMENTS[commonType],
+      });
+      continue;
+    }
+
     const existing = aggByProduct.get(line.productId);
     const hasOverride =
       typeof line.lineTotalGrossOverride === "number" &&
@@ -781,10 +911,12 @@ export async function checkoutSaleOffline(
 
         resolvedItems.push({
           productId: product.id,
+          itemType: "CATALOG",
           productNameSnapshot: product.name,
           barcodeSnapshot: product.barcode,
           departmentSnapshot: product.department ?? null,
           unitCostNetSnapshot: product.costNet,
+          commissionAmount: null,
           unitPriceGross: product.salePriceGross,
           quantity: qty,
           lineTotalGross,
@@ -798,6 +930,31 @@ export async function checkoutSaleOffline(
             stock: Math.max(0, product.stock - stockDelta),
           });
         }
+      }
+
+      for (const common of commonLines) {
+        const lineTotalGross = Math.round(
+          common.unitPriceGross * common.quantity
+        );
+        if (lineTotalGross <= 0) {
+          throw new Error(
+            `El monto para "${common.name}" debe ser al menos $1 CLP.`
+          );
+        }
+        totalAmount += lineTotalGross;
+        resolvedItems.push({
+          productId: null,
+          itemType: common.itemType,
+          productNameSnapshot: common.name,
+          barcodeSnapshot: null,
+          departmentSnapshot: common.departmentSnapshot,
+          unitCostNetSnapshot: common.unitCostNetSnapshot,
+          commissionAmount: common.commissionAmount,
+          unitPriceGross: common.unitPriceGross,
+          quantity: common.quantity,
+          lineTotalGross,
+          isBulk: false,
+        });
       }
 
       if (totalAmount <= 0) {
@@ -1341,11 +1498,13 @@ export interface CloudSaleCacheInput {
   syncedAt: string;
   metadata?: Record<string, unknown>;
   items: Array<{
-    productId: number;
+    productId: number | null;
+    itemType?: SaleItemType;
     productNameSnapshot: string;
     barcodeSnapshot: string | null;
     departmentSnapshot?: string | null;
-    unitCostNetSnapshot: number;
+    unitCostNetSnapshot: number | null;
+    commissionAmount?: number | null;
     unitPriceGross: number;
     quantity: number;
     lineTotalGross: number;
@@ -1409,10 +1568,12 @@ export async function cacheCloudSalesInDexie(
         metadata: sale.metadata ?? existing?.metadata ?? {},
         items: sale.items.map((item) => ({
           productId: item.productId,
+          itemType: normalizeSaleItemType(item.itemType, item.productId),
           productNameSnapshot: item.productNameSnapshot,
           barcodeSnapshot: item.barcodeSnapshot,
           departmentSnapshot: item.departmentSnapshot ?? null,
-          unitCostNetSnapshot: item.unitCostNetSnapshot,
+          unitCostNetSnapshot: item.unitCostNetSnapshot ?? null,
+          commissionAmount: item.commissionAmount ?? null,
           unitPriceGross: item.unitPriceGross,
           quantity: item.quantity,
           lineTotalGross: item.lineTotalGross,
@@ -1749,4 +1910,92 @@ export async function importCatalogProductsOffline(params: {
       };
     }
   );
+}
+
+/**
+ * Registra una devolución de garantía / envase en efectivo 100% offline en Dexie.js
+ * y la encola en `cashMovementsOutbox` para sincronizar idempotentemente hacia Neon.
+ */
+export async function recordDepositReturnOffline(input: {
+  description: string;
+  unitAmount: number;
+  quantity: number;
+}): Promise<LocalCashMovementOutbox> {
+  const cleanDescription = input.description.trim().slice(0, 160);
+  if (!cleanDescription) {
+    throw new Error("Ingresa una descripción para la devolución.");
+  }
+  const cleanQty = Math.round(input.quantity);
+  if (!Number.isInteger(cleanQty) || cleanQty < 1) {
+    throw new Error("La cantidad a devolver debe ser un entero mayor a 0.");
+  }
+  const cleanUnitAmount = Math.round(input.unitAmount);
+  if (!Number.isInteger(cleanUnitAmount) || cleanUnitAmount < 1) {
+    throw new Error("El monto unitario a devolver debe ser al menos $1 CLP.");
+  }
+
+  const totalAmount = cleanUnitAmount * cleanQty;
+  const storeId = await resolveLocalStoreId();
+  const record: LocalCashMovementOutbox = {
+    clientMovementId: generateUUID(),
+    serverMovementId: null,
+    storeId,
+    movementType: "deposit_return",
+    paymentMethod: "cash",
+    description: cleanDescription,
+    quantity: cleanQty,
+    amount: totalAmount,
+    occurredAt: new Date().toISOString(),
+    syncedAt: null,
+    syncStatus: "pending",
+    retryCount: 0,
+    lastError: null,
+  };
+
+  await posDb.cashMovementsOutbox.add(record);
+  return record;
+}
+
+/**
+ * Caché pasivo en Dexie.js de devoluciones de garantías ya confirmadas en Neon,
+ * sin sobrescribir jamás filas locales pendientes, en sincronización o en conflicto.
+ */
+export async function cacheCloudCashMovementsInDexie(
+  rows: CloudCashMovementCacheInput[]
+): Promise<void> {
+  if (rows.length === 0) return;
+  const fallbackStoreId = await resolveLocalStoreId();
+
+  await posDb.transaction("rw", posDb.cashMovementsOutbox, async () => {
+    const ids = rows.map((r) => r.clientMovementId);
+    const existingRows = await posDb.cashMovementsOutbox.bulkGet(ids);
+    const toPut: LocalCashMovementOutbox[] = [];
+
+    for (let i = 0; i < rows.length; i += 1) {
+      const row = rows[i];
+      const existing = existingRows[i];
+      if (existing && existing.syncStatus !== "synced") {
+        continue;
+      }
+      toPut.push({
+        clientMovementId: row.clientMovementId,
+        serverMovementId: row.id,
+        storeId: row.storeId ?? existing?.storeId ?? fallbackStoreId,
+        movementType: "deposit_return",
+        paymentMethod: "cash",
+        description: row.description,
+        quantity: row.quantity,
+        amount: row.amount,
+        occurredAt: row.occurredAt,
+        syncedAt: row.createdAt ?? row.occurredAt,
+        syncStatus: "synced",
+        retryCount: 0,
+        lastError: null,
+      });
+    }
+
+    if (toPut.length > 0) {
+      await posDb.cashMovementsOutbox.bulkPut(toPut);
+    }
+  });
 }

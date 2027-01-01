@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  DEFAULT_QUICK_COMMON_ITEMS,
+  type QuickCommonItemPreset,
+} from "@/lib/sale-item-types";
 
 export const BUSINESS_TYPE_REGEX = /^[a-z0-9_-]{2,32}$/;
 
@@ -164,6 +168,21 @@ export const uiOverridesSchema = z.object({
 
 export type StoreUiOverrides = z.infer<typeof uiOverridesSchema>;
 
+export const quickCommonItemPresetSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  label: z.string().trim().min(1).max(60),
+  description: z.string().trim().min(1).max(120),
+  itemType: z.enum(["AD_HOC", "DEPOSIT", "SERVICE"]),
+  fixedPriceGross: z.number().int().min(1).max(10_000_000).nullable(),
+  defaultCommissionPercent: z
+    .number()
+    .int()
+    .min(0)
+    .max(100)
+    .nullable()
+    .optional(),
+});
+
 /**
  * Parámetros modulares por tienda.
  * REGLA DE NO DUPLICIDAD: `stores.monthly_invoice_limit` es la única fuente de verdad
@@ -181,6 +200,7 @@ export const moduleConfigsSchema = z.object({
     .min(1)
     .max(6)
     .optional(),
+  quickCommonItems: z.array(quickCommonItemPresetSchema).max(16).optional(),
 });
 
 export type StoreModuleConfigs = z.infer<typeof moduleConfigsSchema>;
@@ -189,6 +209,7 @@ export interface ResolvedModuleConfigs {
   defaultTargetMarginPercent: number;
   quickRestockPresets: number[];
   bulkAmountPresets: number[];
+  quickCommonItems: QuickCommonItemPreset[];
 }
 
 export interface StoreTheme {
@@ -286,6 +307,7 @@ export const VERTICAL_PRESETS: Record<BusinessType, VerticalPreset> = {
       defaultTargetMarginPercent: 30,
       quickRestockPresets: [6, 12, 24],
       bulkAmountPresets: [500, 1000, 2000, 3000],
+      quickCommonItems: [...DEFAULT_QUICK_COMMON_ITEMS],
     },
     labels: {
       storeSingular: "Almacén",
@@ -439,6 +461,10 @@ export function resolveStoreConfig(
     bulkAmountPresets:
       rawModCfg.bulkAmountPresets ??
       preset.defaultModuleConfigs.bulkAmountPresets,
+    quickCommonItems:
+      rawModCfg.quickCommonItems ?? [
+        ...preset.defaultModuleConfigs.quickCommonItems,
+      ],
   };
 
   const parsedUi = uiOverridesSchema.safeParse(store?.uiOverrides ?? {});

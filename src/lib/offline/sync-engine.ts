@@ -1,6 +1,7 @@
 "use client";
 
 import { normalizePaymentFields } from "@/lib/currency";
+import { normalizeSaleItemType } from "@/lib/sale-item-types";
 import { generateUUID } from "@/lib/uuid";
 import {
   clearActiveLocalStoreSession,
@@ -608,7 +609,7 @@ async function pushPendingSalesFIFO(): Promise<{
     if (!sale || sale.syncStatus !== "pending") continue;
 
     // Si algún ítem todavía tiene ID temporal negativo, la creación del producto falló y requiere resolver conflicto primero
-    if (sale.items.some((item) => item.productId <= 0)) {
+    if (sale.items.some((item) => item.productId !== null && item.productId <= 0)) {
       await posDb.salesOutbox.update(sale.clientSaleId, {
         syncStatus: "conflict",
         retryCount: sale.retryCount + 1,
@@ -650,7 +651,24 @@ async function pushPendingSalesFIFO(): Promise<{
           totalAmount: sale.totalAmount,
           taxRate: sale.taxRate,
           metadata: sale.metadata ?? {},
-          items: sale.items,
+          items: sale.items.map((item) => {
+            const itemType = normalizeSaleItemType(
+              item.itemType,
+              item.productId
+            );
+            return {
+              ...item,
+              itemType,
+              unitCostNetSnapshot:
+                itemType === "CATALOG"
+                  ? (item.unitCostNetSnapshot ?? 0)
+                  : itemType === "AD_HOC"
+                    ? (item.unitCostNetSnapshot ?? null)
+                    : null,
+              commissionAmount:
+                itemType === "SERVICE" ? (item.commissionAmount ?? 0) : null,
+            };
+          }),
         }),
       });
 
@@ -732,6 +750,116 @@ async function pushPendingSalesFIFO(): Promise<{
         syncStatus: "pending",
         retryCount: sale.retryCount + 1,
         lastError: "Sin conexión al intentar sincronizar. Se reintentará automáticamente.",
+      });
+      return { networkFailed: true, pushedCount };
+    }
+  }
+
+  return { networkFailed: false, pushedCount };
+}
+
+/**
+ * 2b° PASO: Push FIFO de egresos de caja pendientes (devoluciones de garantía/envases) hacia Neon.
+ */
+async function pushPendingCashMovementsFIFO(): Promise<{
+  networkFailed: boolean;
+  pushedCount: number;
+}> {
+  const stuckSyncing = await posDb.cashMovementsOutbox
+    .where("syncStatus")
+    .equals("syncing")
+    .toArray();
+  if (stuckSyncing.length > 0) {
+    await posDb.cashMovementsOutbox.bulkPut(
+      stuckSyncing.map((m) => ({ ...m, syncStatus: "pending" as const }))
+    );
+  }
+
+  const pending = await posDb.cashMovementsOutbox
+    .where("syncStatus")
+    .equals("pending")
+    .sortBy("occurredAt");
+
+  let pushedCount = 0;
+
+  for (const stub of pending) {
+    const mov = await posDb.cashMovementsOutbox.get(stub.clientMovementId);
+    if (!mov || mov.syncStatus !== "pending") continue;
+
+    await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+      syncStatus: "syncing",
+      lastError: null,
+    });
+
+    try {
+      const response = await fetch("/api/sync/cash-movements", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({
+          clientMovementId: mov.clientMovementId,
+          movementType: mov.movementType,
+          paymentMethod: mov.paymentMethod,
+          description: mov.description,
+          quantity: mov.quantity,
+          amount: mov.amount,
+          occurredAt: mov.occurredAt,
+        }),
+      });
+
+      if (response.ok) {
+        const data = (await response.json()) as {
+          serverMovementId: number;
+          syncedAt: string;
+        };
+        await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+          syncStatus: "synced",
+          serverMovementId: data.serverMovementId,
+          syncedAt: data.syncedAt,
+          lastError: null,
+        });
+        pushedCount += 1;
+        continue;
+      }
+
+      if (response.status === 401) {
+        await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+          syncStatus: "pending",
+        });
+        handleUnauthorizedSession();
+        return { networkFailed: true, pushedCount };
+      }
+
+      if (
+        response.status === 400 ||
+        response.status === 409 ||
+        response.status === 422
+      ) {
+        const errBody = (await response.json().catch(() => null)) as {
+          error?: string;
+        } | null;
+        await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+          syncStatus: "conflict",
+          retryCount: mov.retryCount + 1,
+          lastError:
+            errBody?.error ||
+            `Error al sincronizar devolución (HTTP ${response.status}).`,
+        });
+        continue;
+      }
+
+      await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+        syncStatus: "pending",
+        retryCount: mov.retryCount + 1,
+        lastError: `Error temporal del servidor (HTTP ${response.status}). Se reintentará automáticamente.`,
+      });
+      return { networkFailed: true, pushedCount };
+    } catch {
+      await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+        syncStatus: "pending",
+        retryCount: mov.retryCount + 1,
+        lastError:
+          "Sin conexión al sincronizar devolución. Se reintentará automáticamente.",
       });
       return { networkFailed: true, pushedCount };
     }
@@ -959,6 +1087,18 @@ export async function runSyncCycle(
           isOnline: false,
           isSyncing: false,
           lastError: "Conexión interrumpida durante la sincronización.",
+        });
+        scheduleNextBackoff();
+        return false;
+      }
+
+      const cashMovResult = await pushPendingCashMovementsFIFO();
+      if (cashMovResult.networkFailed) {
+        consecutiveFailures += 1;
+        emitState({
+          isOnline: false,
+          isSyncing: false,
+          lastError: "Conexión interrumpida al sincronizar devoluciones.",
         });
         scheduleNextBackoff();
         return false;

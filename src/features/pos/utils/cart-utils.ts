@@ -1,4 +1,6 @@
 import { getDraftCartStorageKey } from "@/lib/offline/db";
+import { normalizeSaleItemType } from "@/lib/sale-item-types";
+import { generateUUID } from "@/lib/uuid";
 import type { CartLine } from "../types";
 
 export const SOUND_STORAGE_KEY = "pos_scan_sound";
@@ -25,6 +27,7 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
 
     const validLines: CartLine[] = [];
     const seenProductIds = new Set<number>();
+    const seenLineKeys = new Set<string>();
 
     for (const entry of parsed) {
       if (typeof entry !== "object" || entry === null) continue;
@@ -34,18 +37,15 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
       const name = item.name;
       const unitPriceGross = item.unitPriceGross;
       const quantity = item.quantity;
-      const isBulk = typeof item.isBulk === "boolean" ? item.isBulk : false;
-      const unlimitedStock =
-        typeof item.unlimitedStock === "boolean" ? item.unlimitedStock : false;
+      const isCommon = item.isCommon === true || productId === null;
+      const isBulk =
+        !isCommon && typeof item.isBulk === "boolean" ? item.isBulk : false;
+      const unlimitedStock = isCommon
+        ? true
+        : typeof item.unlimitedStock === "boolean"
+          ? item.unlimitedStock
+          : false;
 
-      if (
-        typeof productId !== "number" ||
-        !Number.isInteger(productId) ||
-        productId === 0 ||
-        seenProductIds.has(productId)
-      ) {
-        continue;
-      }
       if (typeof name !== "string" || name.trim().length === 0) continue;
       if (
         typeof unitPriceGross !== "number" ||
@@ -68,6 +68,57 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
         : quantity;
       if (normalizedQty <= 0) continue;
 
+      if (isCommon) {
+        const rawKey =
+          typeof item.lineKey === "string" && item.lineKey.trim().length > 0
+            ? item.lineKey.trim()
+            : `common:${generateUUID()}`;
+        if (seenLineKeys.has(rawKey)) continue;
+        const itemType = normalizeSaleItemType(item.itemType, null);
+        const unitCostNet =
+          itemType === "AD_HOC" &&
+          typeof item.unitCostNet === "number" &&
+          Number.isInteger(item.unitCostNet) &&
+          item.unitCostNet >= 0
+            ? item.unitCostNet
+            : null;
+        const unitCommissionAmount =
+          itemType === "SERVICE" &&
+          typeof item.unitCommissionAmount === "number" &&
+          Number.isInteger(item.unitCommissionAmount) &&
+          item.unitCommissionAmount >= 0
+            ? item.unitCommissionAmount
+            : null;
+        seenLineKeys.add(rawKey);
+        validLines.push({
+          lineKey: rawKey,
+          productId: null,
+          itemType,
+          name: name.trim(),
+          barcode: null,
+          unitPriceGross,
+          unitCostNet,
+          unitCommissionAmount,
+          quantity: normalizedQty,
+          isBulk: false,
+          unlimitedStock: true,
+          isCommon: true,
+        });
+        continue;
+      }
+
+      if (
+        typeof productId !== "number" ||
+        !Number.isInteger(productId) ||
+        productId === 0 ||
+        seenProductIds.has(productId)
+      ) {
+        continue;
+      }
+
+      const lineKey = `prod:${productId}`;
+      if (seenLineKeys.has(lineKey)) continue;
+
       const rawOverride = item.lineTotalGrossOverride;
       const lineTotalGrossOverride =
         isBulk &&
@@ -78,14 +129,18 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
           : undefined;
 
       seenProductIds.add(productId);
+      seenLineKeys.add(lineKey);
       validLines.push({
+        lineKey,
         productId,
+        itemType: "CATALOG",
         name,
         barcode: typeof item.barcode === "string" ? item.barcode : null,
         unitPriceGross,
         quantity: normalizedQty,
         isBulk,
         unlimitedStock,
+        isCommon: false,
         ...(lineTotalGrossOverride !== undefined
           ? { lineTotalGrossOverride }
           : {}),

@@ -1031,7 +1031,9 @@ async function applyAccountingSafeDelete(
     ]);
 
     const protectedSet = new Set<number>([
-      ...withSales.map((r) => r.productId),
+      ...withSales
+        .map((r) => r.productId)
+        .filter((id): id is number => id !== null),
       ...withMovements.map((r) => r.productId),
       ...withInvoices.map((r) => r.productId),
     ]);

@@ -9,6 +9,7 @@ interface UsePosKeyboardShortcutsParams {
   scannerFirst: boolean;
   completedSale: LocalSaleOutbox | null;
   mpPointModalOpen: boolean;
+  commonModalOpen: boolean;
   restockModal: RestockModalState | null;
   bulkModalProduct: LocalProduct | null;
   cart: CartLine[];
@@ -17,7 +18,7 @@ interface UsePosKeyboardShortcutsParams {
   parsedMixedCash: number;
   totalGross: number;
   searchQuery: string;
-  lastTouchedProductId: number | null;
+  lastTouchedLineKey: string | null;
   canUseMercadoPagoPoint: boolean;
   canConfirmSale: boolean;
   isSubmitting: boolean;
@@ -25,6 +26,8 @@ interface UsePosKeyboardShortcutsParams {
   searchInputRef: RefObject<HTMLInputElement | null>;
   cashInputRef: RefObject<HTMLInputElement | null>;
   mixedCashInputRef: RefObject<HTMLInputElement | null>;
+  openCommonProductModal: () => void;
+  closeCommonProductModal: () => void;
   setRestockModal: (state: RestockModalState | null) => void;
   setBulkModalProduct: (product: LocalProduct | null) => void;
   setSearchQuery: (query: string) => void;
@@ -34,16 +37,18 @@ interface UsePosKeyboardShortcutsParams {
     mpReceiptIssued?: boolean
   ) => Promise<void>;
   handleCloseCompletedSaleModal: () => void;
-  updateCartQuantity: (productId: number, nextQuantity: number) => void;
+  updateCartQuantity: (lineKey: string, nextQuantity: number) => void;
 }
 
 /**
- * Atajos de teclado de caja rápida: F1 (buscar), F2 (cobrar), +, -, Escape y Enter (post-venta).
+ * Atajos de teclado de caja rápida: F1 (buscar), F2 (producto común), F4 (cobrar), +, -, Escape y Enter (post-venta).
+ * F3 y F12 quedan libres.
  */
 export function usePosKeyboardShortcuts({
   scannerFirst,
   completedSale,
   mpPointModalOpen,
+  commonModalOpen,
   restockModal,
   bulkModalProduct,
   cart,
@@ -52,7 +57,7 @@ export function usePosKeyboardShortcuts({
   parsedMixedCash,
   totalGross,
   searchQuery,
-  lastTouchedProductId,
+  lastTouchedLineKey,
   canUseMercadoPagoPoint,
   canConfirmSale,
   isSubmitting,
@@ -60,6 +65,8 @@ export function usePosKeyboardShortcuts({
   searchInputRef,
   cashInputRef,
   mixedCashInputRef,
+  openCommonProductModal,
+  closeCommonProductModal,
   setRestockModal,
   setBulkModalProduct,
   setSearchQuery,
@@ -82,6 +89,14 @@ export function usePosKeyboardShortcuts({
         return;
       }
 
+      if (commonModalOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeCommonProductModal();
+        }
+        return;
+      }
+
       if (restockModal) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -100,14 +115,26 @@ export function usePosKeyboardShortcuts({
         return;
       }
 
-      if (scannerFirst && e.key === "F1") {
+      if (
+        scannerFirst &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.key === "F1"
+      ) {
         e.preventDefault();
         searchInputRef.current?.focus();
         searchInputRef.current?.select();
         return;
       }
 
-      if (e.key === "F2") {
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "F2") {
+        e.preventDefault();
+        openCommonProductModal();
+        return;
+      }
+
+      if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "F4") {
         e.preventDefault();
         if (e.repeat || submittingRef.current || isSubmitting) return;
         if (cart.length === 0 || totalGross <= 0) return;
@@ -148,14 +175,14 @@ export function usePosKeyboardShortcuts({
         !isSearchWithText &&
         (e.key === "+" || e.key === "-")
       ) {
-        const targetId =
-          lastTouchedProductId ?? cart[cart.length - 1]?.productId ?? null;
-        if (targetId !== null) {
-          const line = cart.find((l) => l.productId === targetId);
+        const targetKey =
+          lastTouchedLineKey ?? cart[cart.length - 1]?.lineKey ?? null;
+        if (targetKey !== null) {
+          const line = cart.find((l) => l.lineKey === targetKey);
           if (line) {
             e.preventDefault();
             updateCartQuantity(
-              targetId,
+              targetKey,
               e.key === "+" ? line.quantity + 1 : line.quantity - 1
             );
           }
@@ -169,6 +196,7 @@ export function usePosKeyboardShortcuts({
     scannerFirst,
     completedSale,
     mpPointModalOpen,
+    commonModalOpen,
     restockModal,
     bulkModalProduct,
     cart,
@@ -177,7 +205,7 @@ export function usePosKeyboardShortcuts({
     parsedMixedCash,
     totalGross,
     searchQuery,
-    lastTouchedProductId,
+    lastTouchedLineKey,
     canUseMercadoPagoPoint,
     canConfirmSale,
     isSubmitting,
@@ -185,6 +213,8 @@ export function usePosKeyboardShortcuts({
     searchInputRef,
     cashInputRef,
     mixedCashInputRef,
+    openCommonProductModal,
+    closeCommonProductModal,
     setRestockModal,
     setBulkModalProduct,
     setSearchQuery,

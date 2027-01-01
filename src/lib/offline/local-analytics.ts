@@ -1,6 +1,10 @@
 "use client";
 
 import { normalizePaymentFields } from "@/lib/currency";
+import {
+  normalizeSaleItemType,
+  SALE_ITEM_DEFAULT_DEPARTMENTS,
+} from "@/lib/sale-item-types";
 import { posDb, type LocalProduct } from "./db";
 
 export interface AnalyticsData {
@@ -8,6 +12,9 @@ export interface AnalyticsData {
   kpis: {
     totalSalesGross: number;
     totalSalesNet: number;
+    merchandiseSalesGross: number;
+    merchandiseCoveredGross: number;
+    profitCoveragePercent: number;
     totalCostGross: number;
     estimatedProfit: number;
     profitMarginPercent: number;
@@ -18,6 +25,18 @@ export interface AnalyticsData {
     creditSalesTotal: number;
     creditPaymentsTotal: number;
     itemsWithoutCost: number;
+    adHocWithoutCostGross: number;
+    adHocWithoutCostCount: number;
+    depositSalesGross: number;
+    depositUnitsCount: number;
+    depositLinesCount: number;
+    depositReturnsGross: number;
+    depositReturnsUnitsCount: number;
+    depositReturnsCount: number;
+    depositNetBalanceGross: number;
+    serviceSalesGross: number;
+    serviceCommissionTotal: number;
+    serviceLinesCount: number;
     totalItemsCount: number;
   };
   byDepartment: Array<{
@@ -29,7 +48,8 @@ export interface AnalyticsData {
     percentage: number;
   }>;
   topProducts: Array<{
-    productId: number;
+    productId: number | null;
+    productKey?: string;
     name: string;
     department: string;
     isBulk: boolean;
@@ -107,11 +127,13 @@ export async function computeLocalAnalytics(
   fromDate: string,
   toDate: string
 ): Promise<AnalyticsData> {
-  const [allSales, allProducts, allCreditTx] = await Promise.all([
-    posDb.salesOutbox.toArray(),
-    posDb.products.toArray(),
-    posDb.creditTransactions.toArray(),
-  ]);
+  const [allSales, allProducts, allCreditTx, allCashMovements] =
+    await Promise.all([
+      posDb.salesOutbox.toArray(),
+      posDb.products.toArray(),
+      posDb.creditTransactions.toArray(),
+      posDb.cashMovementsOutbox.toArray(),
+    ]);
 
   const productsById = new Map<number, LocalProduct>();
   for (const p of allProducts) {
@@ -121,11 +143,21 @@ export async function computeLocalAnalytics(
   let salesCount = 0;
   let totalSalesGross = 0;
   let totalSalesNet = 0;
+  let merchandiseSalesGross = 0;
+  let merchandiseCoveredGross = 0;
   let totalCostGross = 0;
   let cashSalesTotal = 0;
   let cardSalesTotal = 0;
   let creditSalesTotal = 0;
   let itemsWithoutCost = 0;
+  let adHocWithoutCostGross = 0;
+  let adHocWithoutCostCount = 0;
+  let depositSalesGross = 0;
+  let depositUnitsCount = 0;
+  let depositLinesCount = 0;
+  let serviceSalesGross = 0;
+  let serviceCommissionTotal = 0;
+  let serviceLinesCount = 0;
   let totalItemsCount = 0;
 
   const deptAcc = new Map<
@@ -139,9 +171,10 @@ export async function computeLocalAnalytics(
   >();
 
   const prodAcc = new Map<
-    number,
+    string,
     {
-      productId: number;
+      productId: number | null;
+      productKey: string;
       name: string;
       department: string;
       isBulk: boolean;
@@ -194,20 +227,57 @@ export async function computeLocalAnalytics(
     }
 
     for (const item of sale.items) {
-      const catalogProduct = productsById.get(item.productId);
-      const lineCostGross = Math.round(
-        item.unitCostNetSnapshot * 1.19 * item.quantity
-      );
-      totalCostGross += lineCostGross;
-      totalItemsCount += 1;
-      if (item.unitCostNetSnapshot <= 0) {
-        itemsWithoutCost += 1;
+      const itemType = normalizeSaleItemType(item.itemType, item.productId);
+
+      if (itemType === "DEPOSIT") {
+        depositSalesGross += item.lineTotalGross;
+        depositUnitsCount += item.quantity;
+        depositLinesCount += 1;
+        continue;
       }
+
+      if (itemType === "SERVICE") {
+        serviceSalesGross += item.lineTotalGross;
+        serviceCommissionTotal += Math.max(0, item.commissionAmount ?? 0);
+        serviceLinesCount += 1;
+        continue;
+      }
+
+      const catalogProduct =
+        item.productId !== null ? productsById.get(item.productId) : undefined;
+      const isAdHocUnknownCost =
+        itemType === "AD_HOC" && item.unitCostNetSnapshot === null;
+      const lineCostGross = isAdHocUnknownCost
+        ? 0
+        : Math.round((item.unitCostNetSnapshot ?? 0) * 1.19 * item.quantity);
+
+      merchandiseSalesGross += item.lineTotalGross;
+      totalItemsCount += 1;
+
+      if (isAdHocUnknownCost) {
+        adHocWithoutCostGross += item.lineTotalGross;
+        adHocWithoutCostCount += 1;
+      } else {
+        merchandiseCoveredGross += item.lineTotalGross;
+        totalCostGross += lineCostGross;
+        if (
+          itemType === "CATALOG" &&
+          (item.unitCostNetSnapshot === null || item.unitCostNetSnapshot <= 0)
+        ) {
+          itemsWithoutCost += 1;
+        }
+      }
+
+      const effectiveDeptCostForProfit = isAdHocUnknownCost
+        ? item.lineTotalGross
+        : lineCostGross;
 
       const itemDept =
         item.departmentSnapshot?.trim() ||
         catalogProduct?.department?.trim() ||
-        "Sin Departamento";
+        (itemType === "AD_HOC"
+          ? SALE_ITEM_DEFAULT_DEPARTMENTS.AD_HOC
+          : "Sin Departamento");
 
       const dept = deptAcc.get(itemDept) ?? {
         totalSalesGross: 0,
@@ -216,7 +286,7 @@ export async function computeLocalAnalytics(
         ticketIds: new Set<string>(),
       };
       dept.totalSalesGross += item.lineTotalGross;
-      dept.totalCostGross += lineCostGross;
+      dept.totalCostGross += effectiveDeptCostForProfit;
       dept.unitsSold += item.quantity;
       dept.ticketIds.add(sale.clientSaleId);
       deptAcc.set(itemDept, dept);
@@ -224,17 +294,30 @@ export async function computeLocalAnalytics(
       const prodDept =
         catalogProduct?.department?.trim() ||
         item.departmentSnapshot?.trim() ||
-        "Sin Departamento";
-      const prodName = catalogProduct?.name || item.productNameSnapshot;
+        (itemType === "AD_HOC"
+          ? SALE_ITEM_DEFAULT_DEPARTMENTS.AD_HOC
+          : "Sin Departamento");
+      const prodName =
+        item.productId === null
+          ? item.productNameSnapshot
+          : catalogProduct?.name || item.productNameSnapshot;
       const isBulk =
-        typeof item.isBulk === "boolean"
-          ? item.isBulk
-          : typeof catalogProduct?.isBulk === "boolean"
-            ? catalogProduct.isBulk
-            : !Number.isInteger(item.quantity);
+        item.productId === null
+          ? false
+          : typeof item.isBulk === "boolean"
+            ? item.isBulk
+            : typeof catalogProduct?.isBulk === "boolean"
+              ? catalogProduct.isBulk
+              : !Number.isInteger(item.quantity);
 
-      const prod = prodAcc.get(item.productId) ?? {
+      const prodKey =
+        item.productId !== null
+          ? `prod:${item.productId}`
+          : `common:${item.productNameSnapshot.trim().toLowerCase()}`;
+
+      const prod = prodAcc.get(prodKey) ?? {
         productId: item.productId,
+        productKey: prodKey,
         name: prodName,
         department: prodDept,
         isBulk,
@@ -245,8 +328,8 @@ export async function computeLocalAnalytics(
       prod.isBulk = prod.isBulk || isBulk;
       prod.unitsSold += item.quantity;
       prod.totalSalesGross += item.lineTotalGross;
-      prod.totalCostGross += lineCostGross;
-      prodAcc.set(item.productId, prod);
+      prod.totalCostGross += effectiveDeptCostForProfit;
+      prodAcc.set(prodKey, prod);
     }
   }
 
@@ -258,11 +341,30 @@ export async function computeLocalAnalytics(
     creditPaymentsTotal += tx.amount;
   }
 
-  const estimatedProfit = totalSalesGross - totalCostGross;
+  let depositReturnsGross = 0;
+  let depositReturnsUnitsCount = 0;
+  let depositReturnsCount = 0;
+  for (const mov of allCashMovements) {
+    if (mov.syncStatus === "conflict") continue;
+    if (mov.movementType !== "deposit_return") continue;
+    const movDate = toChileDateString(mov.occurredAt);
+    if (!movDate || movDate < fromDate || movDate > toDate) continue;
+    depositReturnsGross += mov.amount;
+    depositReturnsUnitsCount += mov.quantity;
+    depositReturnsCount += 1;
+  }
+  const depositNetBalanceGross = depositSalesGross - depositReturnsGross;
+
+  const merchandiseProfit = merchandiseCoveredGross - totalCostGross;
+  const estimatedProfit = merchandiseProfit + serviceCommissionTotal;
   const profitMarginPercent =
-    totalSalesGross > 0
-      ? Math.round((estimatedProfit / totalSalesGross) * 1000) / 10
+    merchandiseCoveredGross > 0
+      ? Math.round((merchandiseProfit / merchandiseCoveredGross) * 1000) / 10
       : 0;
+  const profitCoveragePercent =
+    merchandiseSalesGross > 0
+      ? Math.round((merchandiseCoveredGross / merchandiseSalesGross) * 100)
+      : 100;
   const averageTicket =
     salesCount > 0 ? Math.round(totalSalesGross / salesCount) : 0;
 
@@ -274,8 +376,8 @@ export async function computeLocalAnalytics(
       unitsSold: Math.round(acc.unitsSold * 1000) / 1000,
       ticketsCount: acc.ticketIds.size,
       percentage:
-        totalSalesGross > 0
-          ? Math.round((acc.totalSalesGross / totalSalesGross) * 1000) / 10
+        merchandiseSalesGross > 0
+          ? Math.round((acc.totalSalesGross / merchandiseSalesGross) * 1000) / 10
           : 0,
     }))
     .sort((a, b) => b.totalSalesGross - a.totalSalesGross);
@@ -283,6 +385,7 @@ export async function computeLocalAnalytics(
   const topProducts = Array.from(prodAcc.values())
     .map((acc) => ({
       productId: acc.productId,
+      productKey: acc.productKey,
       name: acc.name,
       department: acc.department,
       isBulk: acc.isBulk,
@@ -327,6 +430,9 @@ export async function computeLocalAnalytics(
     kpis: {
       totalSalesGross,
       totalSalesNet,
+      merchandiseSalesGross,
+      merchandiseCoveredGross,
+      profitCoveragePercent,
       totalCostGross,
       estimatedProfit,
       profitMarginPercent,
@@ -337,6 +443,18 @@ export async function computeLocalAnalytics(
       creditSalesTotal,
       creditPaymentsTotal,
       itemsWithoutCost,
+      adHocWithoutCostGross,
+      adHocWithoutCostCount,
+      depositSalesGross,
+      depositUnitsCount: Math.round(depositUnitsCount * 1000) / 1000,
+      depositLinesCount,
+      depositReturnsGross,
+      depositReturnsUnitsCount,
+      depositReturnsCount,
+      depositNetBalanceGross,
+      serviceSalesGross,
+      serviceCommissionTotal,
+      serviceLinesCount,
       totalItemsCount,
     },
     byDepartment,

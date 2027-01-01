@@ -236,13 +236,16 @@ export const saleItems = pgTable(
     saleId: bigint("sale_id", { mode: "number" })
       .notNull()
       .references(() => sales.id, { onDelete: "cascade" }),
-    productId: bigint("product_id", { mode: "number" })
-      .notNull()
-      .references(() => products.id, { onDelete: "restrict" }),
+    productId: bigint("product_id", { mode: "number" }).references(
+      () => products.id,
+      { onDelete: "restrict" }
+    ),
+    itemType: text("item_type").notNull().default("CATALOG"),
     productNameSnapshot: text("product_name_snapshot").notNull(),
     barcodeSnapshot: text("barcode_snapshot"),
     departmentSnapshot: text("department_snapshot"),
-    unitCostNetSnapshot: integer("unit_cost_net_snapshot").notNull(),
+    unitCostNetSnapshot: integer("unit_cost_net_snapshot"),
+    commissionAmount: integer("commission_amount"),
     unitPriceGross: integer("unit_price_gross").notNull(),
     quantity: numeric("quantity", { precision: 10, scale: 3 }).notNull(),
     lineTotalGross: integer("line_total_gross").notNull(),
@@ -250,9 +253,18 @@ export const saleItems = pgTable(
   (table) => [
     index("idx_sale_items_sale_id").on(table.saleId),
     index("idx_sale_items_product_id").on(table.productId),
+    index("idx_sale_items_item_type").on(table.itemType),
+    check(
+      "chk_sale_items_item_type",
+      sql`${table.itemType} IN ('CATALOG', 'AD_HOC', 'DEPOSIT', 'SERVICE')`
+    ),
     check(
       "chk_sale_items_cost_non_negative",
-      sql`${table.unitCostNetSnapshot} >= 0`
+      sql`${table.unitCostNetSnapshot} IS NULL OR ${table.unitCostNetSnapshot} >= 0`
+    ),
+    check(
+      "chk_sale_items_commission_non_negative",
+      sql`${table.commissionAmount} IS NULL OR ${table.commissionAmount} >= 0`
     ),
     check(
       "chk_sale_items_price_non_negative",
@@ -638,6 +650,51 @@ export const creditTransactions = pgTable(
   ]
 );
 
+// 14. Movimientos de Egreso de Caja (Devoluciones de garantías / envases retornables, independientes de sales)
+export const cashMovements = pgTable(
+  "cash_movements",
+  {
+    id: bigint("id", { mode: "number" })
+      .generatedAlwaysAsIdentity()
+      .primaryKey(),
+    storeId: uuid("store_id")
+      .notNull()
+      .references(() => stores.id, { onDelete: "restrict" }),
+    clientMovementId: uuid("client_movement_id").notNull(),
+    movementType: text("movement_type").notNull(),
+    paymentMethod: text("payment_method").notNull().default("cash"),
+    description: text("description").notNull(),
+    quantity: integer("quantity").notNull().default(1),
+    amount: integer("amount").notNull(),
+    occurredAt: timestamp("occurred_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    unique("uq_cash_movements_store_client_id").on(
+      table.storeId,
+      table.clientMovementId
+    ),
+    index("idx_cash_movements_store_occurred_at").on(
+      table.storeId,
+      table.occurredAt
+    ),
+    check(
+      "chk_cash_movements_type",
+      sql`${table.movementType} IN ('deposit_return')`
+    ),
+    check(
+      "chk_cash_movements_payment_method",
+      sql`${table.paymentMethod} IN ('cash')`
+    ),
+    check("chk_cash_movements_quantity_positive", sql`${table.quantity} > 0`),
+    check("chk_cash_movements_amount_positive", sql`${table.amount} > 0`),
+  ]
+);
+
 export type StoreRow = typeof stores.$inferSelect;
 export type ProductRow = typeof products.$inferSelect;
 export type SaleRow = typeof sales.$inferSelect;
@@ -653,3 +710,4 @@ export type AuthRateLimitRow = typeof authRateLimits.$inferSelect;
 export type InvoiceAiScanRow = typeof invoiceAiScans.$inferSelect;
 export type CreditCustomerRow = typeof creditCustomers.$inferSelect;
 export type CreditTransactionRow = typeof creditTransactions.$inferSelect;
+export type CashMovementRow = typeof cashMovements.$inferSelect;

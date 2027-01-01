@@ -61,17 +61,25 @@ export const safeLogoUrlSchema = z
 
 export const paymentMethodSchema = z.enum(["cash", "card", "mixed", "credit"]);
 export const cardTypeSchema = z.enum(["debit", "credit"]);
+export const saleItemTypeSchema = z.enum([
+  "CATALOG",
+  "AD_HOC",
+  "DEPOSIT",
+  "SERVICE",
+]);
 
 export const syncSaleItemSchema = z
   .object({
-    productId: z.number().int().positive(),
+    productId: z.number().int().positive().nullable(),
+    itemType: saleItemTypeSchema.optional().default("CATALOG"),
     productNameSnapshot: requiredSanitizedText(
       200,
       "El nombre del producto es obligatorio"
     ),
     barcodeSnapshot: optionalSanitizedText(80),
     departmentSnapshot: optionalSanitizedText(80),
-    unitCostNetSnapshot: z.number().int().min(0),
+    unitCostNetSnapshot: z.number().int().min(0).nullable(),
+    commissionAmount: z.number().int().min(0).nullable().optional().default(null),
     unitPriceGross: z.number().int().positive("Precio unitario debe ser positivo"),
     quantity: z
       .number()
@@ -728,3 +736,23 @@ export const importCreditCustomersSchema = z.object({
 export type ImportCreditCustomersInput = z.infer<
   typeof importCreditCustomersSchema
 >;
+
+export const syncCashMovementSchema = z.object({
+  clientMovementId: z.string().uuid(),
+  movementType: z.literal("deposit_return"),
+  paymentMethod: z.literal("cash").default("cash"),
+  description: requiredSanitizedText(160, "La descripción es obligatoria"),
+  quantity: z
+    .number()
+    .int("La cantidad debe ser entera")
+    .positive("La cantidad debe ser mayor a 0")
+    .max(10000, "Cantidad fuera de rango"),
+  amount: z
+    .number()
+    .int("El monto debe ser entero CLP")
+    .positive("El monto a devolver debe ser mayor a $0 CLP")
+    .max(10_000_000, "Monto fuera de rango"),
+  occurredAt: z.string().datetime({ offset: true }),
+});
+
+export type SyncCashMovementInput = z.infer<typeof syncCashMovementSchema>;

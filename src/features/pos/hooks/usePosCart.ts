@@ -16,6 +16,8 @@ import {
   type LocalProduct,
   type LocalStoreInfo,
 } from "@/lib/offline/db";
+import { generateUUID } from "@/lib/uuid";
+import type { CommonProductConfirmInput } from "../components/CommonProductModal";
 import type { CartLine } from "../types";
 import {
   formatWeightKg,
@@ -42,9 +44,10 @@ export function usePosCart({
   onRequestRestock,
 }: UsePosCartParams) {
   const [cart, setCart] = useState<CartLine[]>([]);
-  const [lastTouchedProductId, setLastTouchedProductId] = useState<
-    number | null
-  >(null);
+  const [lastTouchedLineKey, setLastTouchedLineKey] = useState<string | null>(
+    null
+  );
+  const [commonModalOpen, setCommonModalOpen] = useState(false);
   const [draftStoreId, setDraftStoreId] = useState<string | null>(null);
   const [bulkModalProduct, setBulkModalProduct] = useState<LocalProduct | null>(
     null
@@ -105,7 +108,9 @@ export function usePosCart({
   const cartQtyByProduct = useMemo(() => {
     const map = new Map<number, number>();
     for (const line of cart) {
-      map.set(line.productId, line.quantity);
+      if (line.productId !== null) {
+        map.set(line.productId, line.quantity);
+      }
     }
     return map;
   }, [cart]);
@@ -125,19 +130,84 @@ export function usePosCart({
     return cart.some((line) => {
       if (!Number.isFinite(line.quantity) || line.quantity <= 0) return true;
       if (!line.isBulk && !Number.isInteger(line.quantity)) return true;
+      if (!Number.isInteger(line.unitPriceGross) || line.unitPriceGross <= 0) {
+        return true;
+      }
+      if (getCartLineTotal(line) <= 0) return true;
+      if (line.productId === null) {
+        return line.name.trim().length === 0;
+      }
       const prod = productsById.get(line.productId);
       if (!prod || !prod.isActive) return true;
       if (!prod.unlimitedStock) {
         const required = line.isBulk ? Math.ceil(line.quantity) : line.quantity;
         if (required > prod.stock) return true;
       }
-      if (!Number.isInteger(line.unitPriceGross) || line.unitPriceGross <= 0) {
-        return true;
-      }
-      if (getCartLineTotal(line) <= 0) return true;
       return false;
     });
   }, [cart, productsById]);
+
+  const openCommonProductModal = useCallback(() => {
+    setSuggestOpen(false);
+    setCommonModalOpen(true);
+  }, [setSuggestOpen]);
+
+  const closeCommonProductModal = useCallback(() => {
+    setCommonModalOpen(false);
+    searchInputRef.current?.focus();
+  }, [searchInputRef]);
+
+  const addCommonProductToCart = useCallback(
+    (input: CommonProductConfirmInput) => {
+      const cleanName = input.name.trim().slice(0, 120);
+      const cleanPrice = Math.round(input.unitPriceGross);
+      const cleanQty = Math.round(input.quantity);
+
+      if (!cleanName) {
+        flashFeedback("error", "Ingresa un nombre o descripción.");
+        return;
+      }
+      if (!Number.isInteger(cleanPrice) || cleanPrice < 1) {
+        flashFeedback("error", "El precio debe ser al menos $1 CLP.");
+        return;
+      }
+      if (!Number.isInteger(cleanQty) || cleanQty < 1) {
+        flashFeedback("error", "La cantidad debe ser un entero mayor a 0.");
+        return;
+      }
+
+      const lineKey = `common:${generateUUID()}`;
+      setCart((prev) => [
+        ...prev,
+        {
+          lineKey,
+          productId: null,
+          itemType: input.itemType,
+          name: cleanName,
+          barcode: null,
+          unitPriceGross: cleanPrice,
+          unitCostNet:
+            input.itemType === "AD_HOC" ? input.unitCostNet : null,
+          unitCommissionAmount:
+            input.itemType === "SERVICE"
+              ? Math.max(0, Math.round(input.unitCommissionAmount ?? 0))
+              : null,
+          quantity: cleanQty,
+          isBulk: false,
+          unlimitedStock: true,
+          isCommon: true,
+        },
+      ]);
+      setLastTouchedLineKey(lineKey);
+      setCommonModalOpen(false);
+      flashFeedback(
+        "success",
+        `+${cleanQty} ${cleanName} (${formatCLP(cleanPrice * cleanQty)})`
+      );
+      searchInputRef.current?.focus();
+    },
+    [flashFeedback, searchInputRef]
+  );
 
   const openBulkWeightModal = useCallback(
     (product: LocalProduct, existingLine?: CartLine) => {
@@ -196,9 +266,11 @@ export function usePosCart({
         return;
       }
 
+      const lineKey = `prod:${product.id}`;
       setCart((prev) => {
-        const exists = prev.find((l) => l.productId === product.id);
+        const exists = prev.find((l) => l.lineKey === lineKey);
         const nextLine: CartLine = {
+          lineKey,
           productId: product.id,
           name: product.name,
           barcode: product.barcode,
@@ -206,15 +278,16 @@ export function usePosCart({
           quantity: cleanKg,
           isBulk: true,
           unlimitedStock: Boolean(product.unlimitedStock),
+          isCommon: false,
           lineTotalGrossOverride: exactAmountOverride,
         };
         if (exists) {
-          return prev.map((l) => (l.productId === product.id ? nextLine : l));
+          return prev.map((l) => (l.lineKey === lineKey ? nextLine : l));
         }
         return [...prev, nextLine];
       });
 
-      setLastTouchedProductId(product.id);
+      setLastTouchedLineKey(lineKey);
       setBulkModalProduct(null);
       flashFeedback(
         "success",
@@ -245,17 +318,19 @@ export function usePosCart({
         return;
       }
 
+      const lineKey = `prod:${product.id}`;
       setCart((prev) => {
-        const exists = prev.find((l) => l.productId === product.id);
+        const exists = prev.find((l) => l.lineKey === lineKey);
         if (exists) {
           return prev.map((l) =>
-            l.productId === product.id
+            l.lineKey === lineKey
               ? {
                   ...l,
                   name: product.name,
                   unitPriceGross: product.salePriceGross,
                   unlimitedStock: isUnlimited,
                   isBulk: false,
+                  isCommon: false,
                   quantity: l.quantity + 1,
                 }
               : l
@@ -264,6 +339,7 @@ export function usePosCart({
         return [
           ...prev,
           {
+            lineKey,
             productId: product.id,
             name: product.name,
             barcode: product.barcode,
@@ -271,11 +347,12 @@ export function usePosCart({
             quantity: 1,
             isBulk: false,
             unlimitedStock: isUnlimited,
+            isCommon: false,
           },
         ];
       });
 
-      setLastTouchedProductId(product.id);
+      setLastTouchedLineKey(lineKey);
       setSuggestOpen(false);
       flashFeedback(
         "success",
@@ -294,13 +371,34 @@ export function usePosCart({
   );
 
   const updateCartQuantity = useCallback(
-    (productId: number, nextQuantity: number) => {
-      const product = productsById.get(productId);
+    (lineKey: string, nextQuantity: number) => {
+      if (!Number.isFinite(nextQuantity)) return;
+
+      const currentLine = cart.find((l) => l.lineKey === lineKey);
+      if (!currentLine) return;
+
+      if (currentLine.productId === null) {
+        if (!Number.isInteger(nextQuantity)) {
+          flashFeedback("error", "Solo cantidades enteras para este ítem.");
+          return;
+        }
+        if (nextQuantity <= 0) {
+          setCart((prev) => prev.filter((l) => l.lineKey !== lineKey));
+          return;
+        }
+        setCart((prev) =>
+          prev.map((l) =>
+            l.lineKey === lineKey ? { ...l, quantity: nextQuantity } : l
+          )
+        );
+        setLastTouchedLineKey(lineKey);
+        return;
+      }
+
+      const product = productsById.get(currentLine.productId);
       const isBulk = Boolean(product?.isBulk);
       const isUnlimited = Boolean(product?.unlimitedStock);
       const maxStock = product?.stock ?? 0;
-
-      if (!Number.isFinite(nextQuantity)) return;
 
       if (!isBulk && !Number.isInteger(nextQuantity)) {
         flashFeedback("error", "Solo cantidades enteras para este producto.");
@@ -308,7 +406,7 @@ export function usePosCart({
       }
 
       if (nextQuantity <= 0) {
-        setCart((prev) => prev.filter((l) => l.productId !== productId));
+        setCart((prev) => prev.filter((l) => l.lineKey !== lineKey));
         return;
       }
 
@@ -333,7 +431,7 @@ export function usePosCart({
 
       setCart((prev) =>
         prev.map((l) =>
-          l.productId === productId
+          l.lineKey === lineKey
             ? {
                 ...l,
                 quantity: normalizedQty,
@@ -342,14 +440,14 @@ export function usePosCart({
             : l
         )
       );
-      setLastTouchedProductId(productId);
+      setLastTouchedLineKey(lineKey);
     },
-    [productsById, flashFeedback]
+    [cart, productsById, flashFeedback]
   );
 
   const removeCartLine = useCallback(
-    (productId: number) => {
-      setCart((prev) => prev.filter((l) => l.productId !== productId));
+    (lineKey: string) => {
+      setCart((prev) => prev.filter((l) => l.lineKey !== lineKey));
       searchInputRef.current?.focus();
     },
     [searchInputRef]
@@ -357,11 +455,12 @@ export function usePosCart({
 
   const applyRestockedLine = useCallback(
     (product: LocalProduct, desiredNextCartQty: number) => {
+      const lineKey = `prod:${product.id}`;
       setCart((prev) => {
-        const exists = prev.find((l) => l.productId === product.id);
+        const exists = prev.find((l) => l.lineKey === lineKey);
         if (exists) {
           return prev.map((l) =>
-            l.productId === product.id
+            l.lineKey === lineKey
               ? {
                   ...l,
                   name: product.name,
@@ -375,6 +474,7 @@ export function usePosCart({
         return [
           ...prev,
           {
+            lineKey,
             productId: product.id,
             name: product.name,
             barcode: product.barcode,
@@ -382,10 +482,11 @@ export function usePosCart({
             quantity: desiredNextCartQty,
             isBulk: false,
             unlimitedStock: false,
+            isCommon: false,
           },
         ];
       });
-      setLastTouchedProductId(product.id);
+      setLastTouchedLineKey(lineKey);
     },
     []
   );
@@ -393,14 +494,14 @@ export function usePosCart({
   const clearCart = useCallback(() => {
     clearDraftCartStorage(draftStoreId);
     setCart([]);
-    setLastTouchedProductId(null);
+    setLastTouchedLineKey(null);
   }, [draftStoreId]);
 
   const resetCartAfterSale = useCallback(
     (fallbackStoreId?: string) => {
       clearDraftCartStorage(draftStoreId ?? fallbackStoreId);
       setCart([]);
-      setLastTouchedProductId(null);
+      setLastTouchedLineKey(null);
     },
     [draftStoreId]
   );
@@ -413,7 +514,11 @@ export function usePosCart({
 
   return {
     cart,
-    lastTouchedProductId,
+    lastTouchedLineKey,
+    commonModalOpen,
+    openCommonProductModal,
+    closeCommonProductModal,
+    addCommonProductToCart,
     draftStoreId,
     cartQtyByProduct,
     totalGross,

@@ -12,6 +12,10 @@ import {
 import { getActiveStore } from "@/db/store";
 import type { SaleConflictItem } from "@/lib/offline/db";
 import {
+  normalizeSaleItemType,
+  SALE_ITEM_DEFAULT_DEPARTMENTS,
+} from "@/lib/sale-item-types";
+import {
   FeatureDisabledError,
   featureDisabledResponse,
   requireFeature,
@@ -110,11 +114,16 @@ export async function POST(request: NextRequest) {
       }
 
       // 2. Resolver cada ítem contra Neon:
+      //    - Ítems de Producto Común (productId === null): no consultan catálogo ni descuentan stock
       //    - Primero por product_id dentro del store_id activo
       //    - Fallback por código de barras o nombre si el product_id cambió tras una
       //      reimportación CSV, quedó inactivo o ya existe un producto activo con unlimited_stock = true
       const rawProductIds = Array.from(
-        new Set(payload.items.map((i) => i.productId))
+        new Set(
+          payload.items
+            .map((i) => i.productId)
+            .filter((id): id is number => id !== null)
+        )
       ).sort((a, b) => a - b);
 
       const directRows =
@@ -143,6 +152,7 @@ export async function POST(request: NextRequest) {
 
       // Verificar si algún ítem requiere resolución por fallback (faltante, inactivo o stock insuficiente sin unlimited_stock)
       const needsFallbackLookup = payload.items.some((item) => {
+        if (item.productId === null) return false;
         const direct = directMap.get(item.productId);
         if (!direct) return true;
         if (!direct.isActive) return true;
@@ -208,13 +218,22 @@ export async function POST(request: NextRequest) {
 
       const resolvedItemsWithProduct: Array<{
         item: (typeof payload.items)[number];
-        resolvedProductId: number;
+        resolvedProductId: number | null;
         resolvedProduct: ResolvedProductRow | undefined;
       }> = [];
 
       const targetMap = new Map<number, ResolvedProductRow>();
 
       for (const item of payload.items) {
+        if (item.productId === null) {
+          resolvedItemsWithProduct.push({
+            item,
+            resolvedProductId: null,
+            resolvedProduct: undefined,
+          });
+          continue;
+        }
+
         const direct = directMap.get(item.productId);
         let chosen: ResolvedProductRow | undefined = direct;
 
@@ -265,6 +284,7 @@ export async function POST(request: NextRequest) {
       >();
 
       for (const entry of resolvedItemsWithProduct) {
+        if (entry.resolvedProductId === null) continue;
         const current = qtyByProduct.get(entry.resolvedProductId);
         if (current) {
           current.qty += entry.item.quantity;
@@ -272,7 +292,7 @@ export async function POST(request: NextRequest) {
           qtyByProduct.set(entry.resolvedProductId, {
             qty: entry.item.quantity,
             fallbackName: entry.item.productNameSnapshot,
-            unitCostNet: entry.item.unitCostNetSnapshot,
+            unitCostNet: entry.item.unitCostNetSnapshot ?? 0,
           });
         }
       }
@@ -457,20 +477,42 @@ export async function POST(request: NextRequest) {
 
       // 5. Insertar detalle histórico de venta (sale_items) usando el productId resuelto en Neon
       await tx.insert(saleItems).values(
-        resolvedItemsWithProduct.map(({ item, resolvedProductId, resolvedProduct }) => ({
-          saleId: insertedSale.id,
-          productId: resolvedProductId,
-          productNameSnapshot: item.productNameSnapshot,
-          barcodeSnapshot: item.barcodeSnapshot,
-          departmentSnapshot:
+        resolvedItemsWithProduct.map(({ item, resolvedProductId, resolvedProduct }) => {
+          const effectiveItemType = normalizeSaleItemType(
+            item.itemType,
+            resolvedProductId
+          );
+          const effectiveCostNet =
+            effectiveItemType === "CATALOG"
+              ? (item.unitCostNetSnapshot ?? 0)
+              : effectiveItemType === "AD_HOC"
+                ? item.unitCostNetSnapshot
+                : null;
+          const effectiveCommission =
+            effectiveItemType === "SERVICE"
+              ? (item.commissionAmount ?? 0)
+              : null;
+          const effectiveDepartment =
             item.departmentSnapshot ??
             resolvedProduct?.department ??
-            null,
-          unitCostNetSnapshot: item.unitCostNetSnapshot,
-          unitPriceGross: item.unitPriceGross,
-          quantity: item.quantity.toFixed(3),
-          lineTotalGross: item.lineTotalGross,
-        }))
+            (effectiveItemType !== "CATALOG"
+              ? SALE_ITEM_DEFAULT_DEPARTMENTS[effectiveItemType]
+              : null);
+
+          return {
+            saleId: insertedSale.id,
+            productId: resolvedProductId,
+            itemType: effectiveItemType,
+            productNameSnapshot: item.productNameSnapshot,
+            barcodeSnapshot: item.barcodeSnapshot,
+            departmentSnapshot: effectiveDepartment,
+            unitCostNetSnapshot: effectiveCostNet,
+            commissionAmount: effectiveCommission,
+            unitPriceGross: item.unitPriceGross,
+            quantity: item.quantity.toFixed(3),
+            lineTotalGross: item.lineTotalGross,
+          };
+        })
       );
 
       // 5b. Si es venta Fiada, sumar la deuda al cliente y registrar movimiento 'charge' en credit_transactions

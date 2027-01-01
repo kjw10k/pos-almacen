@@ -2,10 +2,13 @@
 
 import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+import { quickCommonItemPresetSchema } from "@/config/verticals";
 import { db } from "@/db";
 import { stores } from "@/db/schema";
 import { getActiveStore, invalidateActiveStoreCache } from "@/db/store";
 import type { LocalStoreInfo } from "@/lib/offline/db";
+import type { QuickCommonItemPreset } from "@/lib/sale-item-types";
 import { serializeStoreForClient } from "@/lib/tenant";
 import {
   updateStoreSettingsSchema,
@@ -79,6 +82,57 @@ export async function updateStoreSettingsAction(
       ok: false,
       error:
         "No fue posible guardar la configuración. Verifica tu conexión a internet.",
+    };
+  }
+}
+
+const quickCommonItemsListSchema = z
+  .array(quickCommonItemPresetSchema)
+  .max(16, "Máximo 16 accesos rápidos por local.");
+
+export async function updateQuickCommonItemsAction(
+  items: QuickCommonItemPreset[]
+): Promise<StoreActionResult> {
+  const parsed = quickCommonItemsListSchema.safeParse(items);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error:
+        parsed.error.issues[0]?.message ??
+        "Revisa los datos de los accesos rápidos.",
+    };
+  }
+
+  try {
+    const active = await getActiveStore();
+    const nextModuleConfigs = {
+      ...(active.moduleConfigs ?? {}),
+      quickCommonItems: parsed.data,
+    };
+
+    const [updated] = await db
+      .update(stores)
+      .set({
+        moduleConfigs: nextModuleConfigs,
+      })
+      .where(eq(stores.id, active.id))
+      .returning();
+
+    if (!updated) {
+      return { ok: false, error: "No se encontró el almacén activo." };
+    }
+
+    invalidateActiveStoreCache();
+    revalidatePath("/configuracion");
+    revalidatePath("/caja");
+
+    return { ok: true, data: serializeStoreForClient(updated) };
+  } catch (err) {
+    console.error("[updateQuickCommonItemsAction] Error:", err);
+    return {
+      ok: false,
+      error:
+        "No fue posible guardar los accesos rápidos. Verifica tu conexión a internet.",
     };
   }
 }
