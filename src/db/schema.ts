@@ -245,7 +245,6 @@ export const saleItems = pgTable(
     barcodeSnapshot: text("barcode_snapshot"),
     departmentSnapshot: text("department_snapshot"),
     unitCostNetSnapshot: integer("unit_cost_net_snapshot"),
-    commissionAmount: integer("commission_amount"),
     unitPriceGross: integer("unit_price_gross").notNull(),
     quantity: numeric("quantity", { precision: 10, scale: 3 }).notNull(),
     lineTotalGross: integer("line_total_gross").notNull(),
@@ -256,15 +255,11 @@ export const saleItems = pgTable(
     index("idx_sale_items_item_type").on(table.itemType),
     check(
       "chk_sale_items_item_type",
-      sql`${table.itemType} IN ('CATALOG', 'AD_HOC', 'DEPOSIT', 'SERVICE')`
+      sql`${table.itemType} IN ('CATALOG', 'AD_HOC', 'DEPOSIT')`
     ),
     check(
       "chk_sale_items_cost_non_negative",
       sql`${table.unitCostNetSnapshot} IS NULL OR ${table.unitCostNetSnapshot} >= 0`
-    ),
-    check(
-      "chk_sale_items_commission_non_negative",
-      sql`${table.commissionAmount} IS NULL OR ${table.commissionAmount} >= 0`
     ),
     check(
       "chk_sale_items_price_non_negative",
@@ -684,7 +679,7 @@ export const cashMovements = pgTable(
     ),
     check(
       "chk_cash_movements_type",
-      sql`${table.movementType} IN ('deposit_return')`
+      sql`${table.movementType} IN ('deposit_return', 'cash_in', 'cash_out')`
     ),
     check(
       "chk_cash_movements_payment_method",

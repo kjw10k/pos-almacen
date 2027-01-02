@@ -9,6 +9,7 @@ import {
   sales,
 } from "@/db/schema";
 import { getActiveStore, StoreAuthError } from "@/db/store";
+import type { CashMovementType } from "@/lib/sale-item-types";
 
 export const dynamic = "force-dynamic";
 
@@ -64,10 +65,7 @@ export async function GET(request: NextRequest) {
       eq(creditTransactions.storeId, store.id),
       eq(creditTransactions.type, "payment"),
     ];
-    const cashMovConditions = [
-      eq(cashMovements.storeId, store.id),
-      eq(cashMovements.movementType, "deposit_return"),
-    ];
+    const cashMovConditions = [eq(cashMovements.storeId, store.id)];
 
     if (fromParam || toParam) {
       let safeFrom =
@@ -194,7 +192,6 @@ export async function GET(request: NextRequest) {
               barcodeSnapshot: saleItems.barcodeSnapshot,
               departmentSnapshot: saleItems.departmentSnapshot,
               unitCostNetSnapshot: saleItems.unitCostNetSnapshot,
-              commissionAmount: saleItems.commissionAmount,
               unitPriceGross: saleItems.unitPriceGross,
               quantity: saleItems.quantity,
               lineTotalGross: saleItems.lineTotalGross,
@@ -247,7 +244,10 @@ export async function GET(request: NextRequest) {
           id: m.id,
           storeId: m.storeId,
           clientMovementId: m.clientMovementId,
-          movementType: "deposit_return" as const,
+          movementType: (m.movementType === "cash_in" ||
+          m.movementType === "cash_out"
+            ? m.movementType
+            : "deposit_return") as CashMovementType,
           paymentMethod: "cash" as const,
           description: m.description,
           quantity: m.quantity,
@@ -256,9 +256,29 @@ export async function GET(request: NextRequest) {
           createdAt: m.createdAt.toISOString(),
         })),
         depositReturnsSummary: {
-          count: cashMovementRows.length,
-          totalAmount: cashMovementRows.reduce((s, m) => s + m.amount, 0),
-          totalUnits: cashMovementRows.reduce((s, m) => s + m.quantity, 0),
+          count: cashMovementRows.filter(
+            (m) => m.movementType === "deposit_return"
+          ).length,
+          totalAmount: cashMovementRows
+            .filter((m) => m.movementType === "deposit_return")
+            .reduce((s, m) => s + m.amount, 0),
+          totalUnits: cashMovementRows
+            .filter((m) => m.movementType === "deposit_return")
+            .reduce((s, m) => s + m.quantity, 0),
+        },
+        cashMovementsSummary: {
+          cashInCount: cashMovementRows.filter(
+            (m) => m.movementType === "cash_in"
+          ).length,
+          cashInTotal: cashMovementRows
+            .filter((m) => m.movementType === "cash_in")
+            .reduce((s, m) => s + m.amount, 0),
+          cashOutCount: cashMovementRows.filter(
+            (m) => m.movementType === "cash_out"
+          ).length,
+          cashOutTotal: cashMovementRows
+            .filter((m) => m.movementType === "cash_out")
+            .reduce((s, m) => s + m.amount, 0),
         },
       },
       {

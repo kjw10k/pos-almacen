@@ -14,8 +14,11 @@ import {
   type PricingMode,
 } from "@/lib/currency";
 import {
+  MAX_COMMON_ITEM_PRICE_CLP,
+  MAX_COMMON_ITEM_QTY,
   normalizeSaleItemType,
   SALE_ITEM_DEFAULT_DEPARTMENTS,
+  type CashMovementType,
   type CommonSaleItemType,
   type SaleItemType,
 } from "@/lib/sale-item-types";
@@ -126,7 +129,6 @@ export interface LocalSaleItem {
   barcodeSnapshot: string | null;
   departmentSnapshot?: string | null;
   unitCostNetSnapshot: number | null;
-  commissionAmount?: number | null;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
@@ -173,7 +175,7 @@ export interface LocalCashMovementOutbox {
   clientMovementId: string;
   serverMovementId: number | null;
   storeId: string;
-  movementType: "deposit_return";
+  movementType: CashMovementType;
   paymentMethod: "cash";
   description: string;
   quantity: number;
@@ -189,7 +191,7 @@ export interface CloudCashMovementCacheInput {
   id: number;
   storeId?: string;
   clientMovementId: string;
-  movementType: "deposit_return";
+  movementType: CashMovementType;
   paymentMethod: "cash";
   description: string;
   quantity: number;
@@ -707,12 +709,11 @@ export interface CartCheckoutLine {
   quantity: number;
   /** Subtotal exacto en CLP cuando el cajero ingresó monto en pesos para un producto a granel (ej. $1.000 de pan) */
   lineTotalGrossOverride?: number;
-  /** Datos contables y descriptivos cuando productId === null (Producto Común / Envase / Servicio) */
+  /** Datos contables y descriptivos cuando productId === null (Producto Común / Envase) */
   itemType?: SaleItemType;
   name?: string;
   unitPriceGross?: number;
   unitCostNetSnapshot?: number | null;
-  commissionAmount?: number | null;
   departmentSnapshot?: string | null;
 }
 
@@ -751,7 +752,6 @@ export async function checkoutSaleOffline(
     name: string;
     unitPriceGross: number;
     unitCostNetSnapshot: number | null;
-    commissionAmount: number | null;
     quantity: number;
     departmentSnapshot: string;
   }> = [];
@@ -772,9 +772,9 @@ export async function checkoutSaleOffline(
           "Todos los productos comunes deben tener una descripción."
         );
       }
-      if (!Number.isInteger(cleanQty) || cleanQty <= 0) {
+      if (!Number.isInteger(cleanQty) || cleanQty <= 0 || cleanQty > MAX_COMMON_ITEM_QTY) {
         throw new Error(
-          `"${cleanName}" requiere una cantidad entera mayor a 0.`
+          `"${cleanName}" requiere una cantidad entera entre 1 y ${MAX_COMMON_ITEM_QTY.toLocaleString("es-CL")}.`
         );
       }
       const cleanUnitPrice =
@@ -782,9 +782,14 @@ export async function checkoutSaleOffline(
         Number.isFinite(line.unitPriceGross)
           ? Math.round(line.unitPriceGross)
           : 0;
-      if (cleanUnitPrice < 1) {
+      if (cleanUnitPrice < 1 || cleanUnitPrice > MAX_COMMON_ITEM_PRICE_CLP) {
         throw new Error(
-          `El precio de "${cleanName}" debe ser al menos $1 CLP.`
+          `El precio de "${cleanName}" debe estar entre $1 y $${MAX_COMMON_ITEM_PRICE_CLP.toLocaleString("es-CL")} CLP.`
+        );
+      }
+      if (cleanUnitPrice * cleanQty > MAX_COMMON_ITEM_PRICE_CLP) {
+        throw new Error(
+          `El subtotal de "${cleanName}" excede el máximo permitido ($${MAX_COMMON_ITEM_PRICE_CLP.toLocaleString("es-CL")} CLP).`
         );
       }
       const cleanCostNet =
@@ -794,16 +799,11 @@ export async function checkoutSaleOffline(
         line.unitCostNetSnapshot >= 0
           ? Math.round(line.unitCostNetSnapshot)
           : null;
-      const cleanCommission =
-        commonType === "SERVICE"
-          ? Math.max(0, Math.round(line.commissionAmount ?? 0))
-          : null;
       commonLines.push({
         itemType: commonType,
         name: cleanName,
         unitPriceGross: cleanUnitPrice,
         unitCostNetSnapshot: cleanCostNet,
-        commissionAmount: cleanCommission,
         quantity: cleanQty,
         departmentSnapshot:
           line.departmentSnapshot?.trim().slice(0, 80) ||
@@ -916,7 +916,6 @@ export async function checkoutSaleOffline(
           barcodeSnapshot: product.barcode,
           departmentSnapshot: product.department ?? null,
           unitCostNetSnapshot: product.costNet,
-          commissionAmount: null,
           unitPriceGross: product.salePriceGross,
           quantity: qty,
           lineTotalGross,
@@ -949,7 +948,6 @@ export async function checkoutSaleOffline(
           barcodeSnapshot: null,
           departmentSnapshot: common.departmentSnapshot,
           unitCostNetSnapshot: common.unitCostNetSnapshot,
-          commissionAmount: common.commissionAmount,
           unitPriceGross: common.unitPriceGross,
           quantity: common.quantity,
           lineTotalGross,
@@ -960,6 +958,11 @@ export async function checkoutSaleOffline(
       if (totalAmount <= 0) {
         throw new Error(
           "No es posible registrar una venta con total $0 CLP."
+        );
+      }
+      if (totalAmount > 2_000_000_000) {
+        throw new Error(
+          "El total de la venta excede el monto máximo permitido."
         );
       }
 
@@ -1504,7 +1507,6 @@ export interface CloudSaleCacheInput {
     barcodeSnapshot: string | null;
     departmentSnapshot?: string | null;
     unitCostNetSnapshot: number | null;
-    commissionAmount?: number | null;
     unitPriceGross: number;
     quantity: number;
     lineTotalGross: number;
@@ -1573,7 +1575,6 @@ export async function cacheCloudSalesInDexie(
           barcodeSnapshot: item.barcodeSnapshot,
           departmentSnapshot: item.departmentSnapshot ?? null,
           unitCostNetSnapshot: item.unitCostNetSnapshot ?? null,
-          commissionAmount: item.commissionAmount ?? null,
           unitPriceGross: item.unitPriceGross,
           quantity: item.quantity,
           lineTotalGross: item.lineTotalGross,
@@ -1926,15 +1927,20 @@ export async function recordDepositReturnOffline(input: {
     throw new Error("Ingresa una descripción para la devolución.");
   }
   const cleanQty = Math.round(input.quantity);
-  if (!Number.isInteger(cleanQty) || cleanQty < 1) {
-    throw new Error("La cantidad a devolver debe ser un entero mayor a 0.");
+  if (!Number.isInteger(cleanQty) || cleanQty < 1 || cleanQty > MAX_COMMON_ITEM_QTY) {
+    throw new Error(
+      `La cantidad a devolver debe ser un entero entre 1 y ${MAX_COMMON_ITEM_QTY.toLocaleString("es-CL")}.`
+    );
   }
   const cleanUnitAmount = Math.round(input.unitAmount);
-  if (!Number.isInteger(cleanUnitAmount) || cleanUnitAmount < 1) {
-    throw new Error("El monto unitario a devolver debe ser al menos $1 CLP.");
+  if (!Number.isInteger(cleanUnitAmount) || cleanUnitAmount < 1 || cleanUnitAmount > 10_000_000) {
+    throw new Error("El monto unitario a devolver debe estar entre $1 y $10.000.000 CLP.");
   }
 
   const totalAmount = cleanUnitAmount * cleanQty;
+  if (totalAmount > 10_000_000) {
+    throw new Error("El monto total de devolución no puede superar $10.000.000 CLP.");
+  }
   const storeId = await resolveLocalStoreId();
   const record: LocalCashMovementOutbox = {
     clientMovementId: generateUUID(),
@@ -1957,7 +1963,50 @@ export async function recordDepositReturnOffline(input: {
 }
 
 /**
- * Caché pasivo en Dexie.js de devoluciones de garantías ya confirmadas en Neon,
+ * Registra una entrada (`cash_in`) o salida (`cash_out`) directa de efectivo en Caja
+ * 100% offline en Dexie.js con contexto obligatorio y sincronización idempotente hacia Neon.
+ */
+export async function recordCashMovementOffline(input: {
+  movementType: "cash_in" | "cash_out";
+  description: string;
+  amount: number;
+}): Promise<LocalCashMovementOutbox> {
+  const cleanDescription = input.description.trim().slice(0, 160);
+  if (!cleanDescription) {
+    throw new Error("Ingresa un contexto o motivo para el movimiento de caja.");
+  }
+  const cleanAmount = Math.round(input.amount);
+  if (
+    !Number.isInteger(cleanAmount) ||
+    cleanAmount < 1 ||
+    cleanAmount > 10_000_000
+  ) {
+    throw new Error("El monto debe estar entre $1 y $10.000.000 CLP.");
+  }
+
+  const storeId = await resolveLocalStoreId();
+  const record: LocalCashMovementOutbox = {
+    clientMovementId: generateUUID(),
+    serverMovementId: null,
+    storeId,
+    movementType: input.movementType,
+    paymentMethod: "cash",
+    description: cleanDescription,
+    quantity: 1,
+    amount: cleanAmount,
+    occurredAt: new Date().toISOString(),
+    syncedAt: null,
+    syncStatus: "pending",
+    retryCount: 0,
+    lastError: null,
+  };
+
+  await posDb.cashMovementsOutbox.add(record);
+  return record;
+}
+
+/**
+ * Caché pasivo en Dexie.js de movimientos de caja (devoluciones, entradas y salidas) ya confirmados en Neon,
  * sin sobrescribir jamás filas locales pendientes, en sincronización o en conflicto.
  */
 export async function cacheCloudCashMovementsInDexie(
@@ -1981,7 +2030,7 @@ export async function cacheCloudCashMovementsInDexie(
         clientMovementId: row.clientMovementId,
         serverMovementId: row.id,
         storeId: row.storeId ?? existing?.storeId ?? fallbackStoreId,
-        movementType: "deposit_return",
+        movementType: row.movementType,
         paymentMethod: "cash",
         description: row.description,
         quantity: row.quantity,

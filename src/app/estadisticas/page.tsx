@@ -169,8 +169,10 @@ export default function EstadisticasPage() {
           | null;
         if (!res.ok || !body || !("kpis" in body)) {
           setError(
-            (body && "error" in body && body.error) ||
-              "No fue posible cargar las estadísticas."
+            res.status === 401
+              ? "Tu sesión expiró. Vuelve a iniciar sesión para ver las estadísticas."
+              : (body && "error" in body && body.error) ||
+                  "No fue posible cargar las estadísticas."
           );
           setIsOfflineFallback(false);
           return;
@@ -291,6 +293,14 @@ export default function EstadisticasPage() {
     );
   }, [top10Products, topSortBy]);
 
+  const hasNoData =
+    data !== null &&
+    data.kpis.salesCount === 0 &&
+    data.kpis.depositReturnsCount === 0 &&
+    data.kpis.cashInCount === 0 &&
+    data.kpis.cashOutCount === 0 &&
+    data.kpis.creditPaymentsTotal === 0;
+
   if (isLoaded && !features.analyticsAdvanced) {
     return null;
   }
@@ -410,6 +420,18 @@ export default function EstadisticasPage() {
             Calculando métricas comerciales...
           </p>
         </div>
+      ) : data && hasNoData ? (
+        <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white px-6 py-16 text-center shadow-2xs">
+          <BarChart3 className="h-10 w-10 text-slate-300" />
+          <h2 className="mt-3 text-lg font-black text-slate-800">
+            No hay datos disponibles para este período
+          </h2>
+          <p className="mt-1 max-w-md text-sm text-slate-500">
+            Aún no se registran ventas ni movimientos de caja en las fechas
+            seleccionadas. Registra una venta en Caja o prueba con otro rango de
+            fechas.
+          </p>
+        </div>
       ) : data ? (
         <>
           {/* 4 TARJETAS KPI RESUMEN */}
@@ -417,8 +439,7 @@ export default function EstadisticasPage() {
             <div className="rounded-2xl border-2 border-slate-200 bg-white p-5 shadow-2xs">
               <div className="flex items-center justify-between">
                 <span className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
-                  {data.kpis.depositSalesGross > 0 ||
-                  data.kpis.serviceSalesGross > 0
+                  {data.kpis.depositSalesGross > 0
                     ? "Ventas de Mercadería (c/IVA)"
                     : "Ventas Totales (c/IVA)"}
                 </span>
@@ -428,15 +449,13 @@ export default function EstadisticasPage() {
               </div>
               <div className="mt-2 text-4xl font-black tracking-tight text-slate-950 tabular-nums">
                 {formatCLP(
-                  data.kpis.depositSalesGross > 0 ||
-                    data.kpis.serviceSalesGross > 0
+                  data.kpis.depositSalesGross > 0
                     ? data.kpis.merchandiseSalesGross
                     : data.kpis.totalSalesGross
                 )}
               </div>
               <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs font-semibold text-slate-500 tabular-nums">
-                {(data.kpis.depositSalesGross > 0 ||
-                  data.kpis.serviceSalesGross > 0) && (
+                {data.kpis.depositSalesGross > 0 && (
                   <span className="font-bold text-slate-700">
                     Total caja: {formatCLP(data.kpis.totalSalesGross)}
                   </span>
@@ -475,11 +494,6 @@ export default function EstadisticasPage() {
                 <span className="font-medium text-emerald-900/75 tabular-nums">
                   Costo c/IVA: {formatCLP(data.kpis.totalCostGross)}
                 </span>
-                {data.kpis.serviceCommissionTotal > 0 && (
-                  <span className="rounded-full bg-violet-100 px-2 py-0.5 text-violet-900 tabular-nums">
-                    + {formatCLP(data.kpis.serviceCommissionTotal)} comisiones
-                  </span>
-                )}
               </div>
               {data.kpis.itemsWithoutCost > 0 && (
                 <p className="mt-1 text-[11px] font-semibold text-amber-800">
@@ -527,93 +541,106 @@ export default function EstadisticasPage() {
             </div>
           </div>
 
-          {/* OTROS MOVIMIENTOS DE CAJA (Envases retornables y Recargas/Servicios) */}
+          {/* OTROS MOVIMIENTOS DE CAJA (Envases retornables y Entradas/Salidas de Efectivo) */}
           {(data.kpis.depositSalesGross > 0 ||
             data.kpis.depositReturnsGross > 0 ||
-            data.kpis.serviceSalesGross > 0) && (
-            <section className="rounded-2xl border-2 border-slate-200 bg-white p-5 shadow-2xs">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-base font-black text-slate-900">
-                    Otros Movimientos de Caja (Fuera de Mercadería)
-                  </h2>
-                  <p className="text-xs text-slate-500">
-                    Se contabilizan en el arqueo de caja sin distorsionar el
-                    margen de tus productos.
-                  </p>
-                </div>
-                <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-extrabold text-slate-700 tabular-nums">
-                  Saldo neto otros mov.:{" "}
-                  {data.kpis.depositNetBalanceGross +
-                    data.kpis.serviceSalesGross <
-                  0
-                    ? `-${formatCLP(Math.abs(data.kpis.depositNetBalanceGross + data.kpis.serviceSalesGross))}`
-                    : formatCLP(
-                        data.kpis.depositNetBalanceGross +
-                          data.kpis.serviceSalesGross
-                      )}
-                </span>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-                <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold uppercase tracking-wide text-sky-900">
-                      Envases Retornables (Garantía)
-                    </span>
-                    <span className="rounded-full bg-sky-200/80 px-2 py-0.5 text-[11px] font-black text-sky-950 tabular-nums">
-                      Saldo retenido
-                    </span>
+            data.kpis.cashInTotal > 0 ||
+            data.kpis.cashOutTotal > 0) && (() => {
+            const otherMovementsNet =
+              data.kpis.depositNetBalanceGross + data.kpis.cashMovementsNet;
+            return (
+              <section className="rounded-2xl border-2 border-slate-200 bg-white p-5 shadow-2xs">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <h2 className="text-base font-black text-slate-900">
+                      Otros Movimientos de Caja (Fuera de Mercadería)
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      Se contabilizan en el arqueo de caja sin distorsionar el
+                      margen de tus productos.
+                    </p>
                   </div>
-                  <div className="mt-1.5 text-2xl font-black text-sky-950 tabular-nums">
-                    {data.kpis.depositNetBalanceGross < 0
-                      ? `-${formatCLP(Math.abs(data.kpis.depositNetBalanceGross))}`
-                      : formatCLP(data.kpis.depositNetBalanceGross)}
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs font-bold tabular-nums">
-                    <span className="text-emerald-800">
-                      Cobrados: +{formatCLP(data.kpis.depositSalesGross)} (
-                      {data.kpis.depositUnitsCount} un.)
-                    </span>
-                    <span className="text-rose-700">
-                      Devueltos: -{formatCLP(data.kpis.depositReturnsGross)} (
-                      {data.kpis.depositReturnsUnitsCount} un.)
-                    </span>
-                  </div>
-                  <p className="mt-1 text-[11px] font-semibold text-sky-900/80">
-                    No suma a ventas de mercadería ni a ganancia ($0 utilidad;
-                    pasivo en garantía).
-                  </p>
+                  <span className="rounded-full bg-slate-100 px-3 py-1 text-xs font-extrabold text-slate-700 tabular-nums">
+                    Saldo neto otros mov.:{" "}
+                    {otherMovementsNet < 0
+                      ? `-${formatCLP(Math.abs(otherMovementsNet))}`
+                      : formatCLP(otherMovementsNet)}
+                  </span>
                 </div>
 
-                <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-4">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-extrabold uppercase tracking-wide text-violet-900">
-                      Recargas y Servicios
-                    </span>
-                    <span className="rounded-full bg-violet-200/80 px-2 py-0.5 text-[11px] font-black text-violet-950 tabular-nums">
-                      {data.kpis.serviceLinesCount}{" "}
-                      {data.kpis.serviceLinesCount === 1
-                        ? "operación"
-                        : "operaciones"}
-                    </span>
+                <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                  <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wide text-sky-900">
+                        Envases Retornables (Garantía)
+                      </span>
+                      <span className="rounded-full bg-sky-200/80 px-2 py-0.5 text-[11px] font-black text-sky-950 tabular-nums">
+                        Saldo retenido
+                      </span>
+                    </div>
+                    <div className="mt-1.5 text-2xl font-black text-sky-950 tabular-nums">
+                      {data.kpis.depositNetBalanceGross < 0
+                        ? `-${formatCLP(Math.abs(data.kpis.depositNetBalanceGross))}`
+                        : formatCLP(data.kpis.depositNetBalanceGross)}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs font-bold tabular-nums">
+                      <span className="text-emerald-800">
+                        Cobrados: +{formatCLP(data.kpis.depositSalesGross)} (
+                        {data.kpis.depositUnitsCount} un.)
+                      </span>
+                      <span className="text-rose-700">
+                        Devueltos: -{formatCLP(data.kpis.depositReturnsGross)} (
+                        {data.kpis.depositReturnsUnitsCount} un.)
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] font-semibold text-sky-900/80">
+                      No suma a ventas de mercadería ni a ganancia ($0 utilidad;
+                      pasivo en garantía).
+                    </p>
                   </div>
-                  <div className="mt-1.5 flex flex-wrap items-baseline gap-3 tabular-nums">
-                    <span className="text-2xl font-black text-violet-950">
-                      {formatCLP(data.kpis.serviceSalesGross)}
-                    </span>
-                    <span className="rounded-lg bg-emerald-100 px-2 py-0.5 text-xs font-black text-emerald-900">
-                      Comisión: {formatCLP(data.kpis.serviceCommissionTotal)}
-                    </span>
+
+                  <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-extrabold uppercase tracking-wide text-violet-900">
+                        Entradas y Salidas de Efectivo
+                      </span>
+                      <span className="rounded-full bg-violet-200/80 px-2 py-0.5 text-[11px] font-black text-violet-950 tabular-nums">
+                        {data.kpis.cashInCount + data.kpis.cashOutCount}{" "}
+                        {data.kpis.cashInCount + data.kpis.cashOutCount === 1
+                          ? "movimiento"
+                          : "movimientos"}
+                      </span>
+                    </div>
+                    <div
+                      className={`mt-1.5 text-2xl font-black tabular-nums ${
+                        data.kpis.cashMovementsNet < 0
+                          ? "text-rose-700"
+                          : "text-violet-950"
+                      }`}
+                    >
+                      {data.kpis.cashMovementsNet < 0
+                        ? `-${formatCLP(Math.abs(data.kpis.cashMovementsNet))}`
+                        : formatCLP(data.kpis.cashMovementsNet)}
+                    </div>
+                    <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-1 text-xs font-bold tabular-nums">
+                      <span className="text-emerald-800">
+                        Entradas: +{formatCLP(data.kpis.cashInTotal)} (
+                        {data.kpis.cashInCount})
+                      </span>
+                      <span className="text-rose-700">
+                        Salidas: -{formatCLP(data.kpis.cashOutTotal)} (
+                        {data.kpis.cashOutCount})
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] font-semibold text-violet-900/80">
+                      Movimientos directos de caja (no afectan ventas ni
+                      ganancia).
+                    </p>
                   </div>
-                  <p className="mt-1 text-[11px] font-semibold text-violet-900/80">
-                    Recaudación total en caja. Solo la comisión generada se suma
-                    a tu ganancia estimada.
-                  </p>
                 </div>
-              </div>
-            </section>
-          )}
+              </section>
+            );
+          })()}
 
           {/* FILA 1: Departamentos + Top 10 Productos */}
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-12">

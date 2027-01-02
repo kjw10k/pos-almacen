@@ -13,6 +13,7 @@ import {
 import { formatCLP } from "@/lib/currency";
 import {
   getLocalStoreConfig,
+  recordCashMovementOffline,
   recordDepositReturnOffline,
   type LocalProduct,
 } from "@/lib/offline/db";
@@ -42,6 +43,7 @@ export function usePosEngine({
   const [syncState, setSyncState] = useState<SyncEngineState>(
     INITIAL_SYNC_ENGINE_STATE
   );
+  const [cashMovementModalOpen, setCashMovementModalOpen] = useState(false);
 
   useEffect(() => {
     return subscribeSyncEngine(setSyncState);
@@ -145,11 +147,42 @@ export function usePosEngine({
     }
   }, [storeConfig.features.fiados, currentPaymentMethod, selectPaymentMethod]);
 
+  // Si el módulo Producto Común se desactiva mientras el modal está abierto, cerrarlo
+  const { commonModalOpen, closeCommonProductModal } = cart;
+  useEffect(() => {
+    if (!storeConfig.features.commonProducts && commonModalOpen) {
+      closeCommonProductModal();
+    }
+  }, [
+    storeConfig.features.commonProducts,
+    commonModalOpen,
+    closeCommonProductModal,
+  ]);
+
+  const openCashMovementModal = useCallback(() => {
+    catalog.setSuggestOpen(false);
+    setCashMovementModalOpen(true);
+  }, [catalog]);
+
+  const closeCashMovementModal = useCallback(() => {
+    setCashMovementModalOpen(false);
+    catalog.searchInputRef.current?.focus();
+  }, [catalog.searchInputRef]);
+
+  useEffect(() => {
+    if (!storeConfig.features.cashMovements && cashMovementModalOpen) {
+      setCashMovementModalOpen(false);
+    }
+  }, [storeConfig.features.cashMovements, cashMovementModalOpen]);
+
   usePosKeyboardShortcuts({
     scannerFirst,
     completedSale: checkout.completedSale,
     mpPointModalOpen: point.mpPointModalOpen,
+    commonProductsEnabled: storeConfig.features.commonProducts,
     commonModalOpen: cart.commonModalOpen,
+    cashMovementsEnabled: storeConfig.features.cashMovements,
+    cashMovementModalOpen,
     restockModal: restock.restockModal,
     bulkModalProduct: cart.bulkModalProduct,
     cart: cart.cart,
@@ -168,6 +201,8 @@ export function usePosEngine({
     mixedCashInputRef: checkout.mixedCashInputRef,
     openCommonProductModal: cart.openCommonProductModal,
     closeCommonProductModal: cart.closeCommonProductModal,
+    openCashMovementModal,
+    closeCashMovementModal,
     setRestockModal: restock.setRestockModal,
     setBulkModalProduct: cart.setBulkModalProduct,
     setSearchQuery: catalog.setSearchQuery,
@@ -183,6 +218,7 @@ export function usePosEngine({
       unitAmount: number;
       quantity: number;
     }) => {
+      if (!storeConfig.features.commonProducts) return;
       try {
         const saved = await recordDepositReturnOffline(input);
         cart.closeCommonProductModal();
@@ -202,7 +238,46 @@ export function usePosEngine({
         );
       }
     },
-    [cart, catalog, syncState.isOnline]
+    [cart, catalog, storeConfig.features.commonProducts, syncState.isOnline]
+  );
+
+  const handleRecordCashMovement = useCallback(
+    async (input: {
+      movementType: "cash_in" | "cash_out";
+      description: string;
+      amount: number;
+    }) => {
+      if (!storeConfig.features.cashMovements) return;
+      try {
+        const saved = await recordCashMovementOffline(input);
+        closeCashMovementModal();
+        const sign = saved.movementType === "cash_in" ? "+" : "-";
+        const label =
+          saved.movementType === "cash_in"
+            ? "Entrada de caja"
+            : "Salida de caja";
+        catalog.flashFeedback(
+          "success",
+          `${label}: ${sign}${formatCLP(saved.amount)} (${saved.description})`
+        );
+        if (syncState.isOnline) {
+          void runSyncCycle();
+        }
+      } catch (err) {
+        catalog.flashFeedback(
+          "error",
+          err instanceof Error
+            ? err.message
+            : "No fue posible registrar el movimiento de efectivo."
+        );
+      }
+    },
+    [
+      catalog,
+      closeCashMovementModal,
+      storeConfig.features.cashMovements,
+      syncState.isOnline,
+    ]
   );
 
   return {
@@ -216,7 +291,11 @@ export function usePosEngine({
     restock,
     checkout,
     point,
+    cashMovementModalOpen,
+    openCashMovementModal,
+    closeCashMovementModal,
     handleReturnDeposit,
+    handleRecordCashMovement,
   };
 }
 

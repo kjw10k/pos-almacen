@@ -2,7 +2,13 @@ import { and, eq } from "drizzle-orm";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { cashMovements } from "@/db/schema";
-import { requireTenant, StoreAuthError } from "@/lib/tenant";
+import {
+  FeatureDisabledError,
+  featureDisabledResponse,
+  requireFeature,
+  requireTenant,
+  StoreAuthError,
+} from "@/lib/tenant";
 import { syncCashMovementSchema } from "@/lib/validations";
 
 export const dynamic = "force-dynamic";
@@ -39,7 +45,13 @@ export async function POST(request: NextRequest) {
   const payload = parsed.data;
 
   try {
-    const { store } = await requireTenant();
+    const tenant = await requireTenant();
+    if (payload.movementType === "deposit_return") {
+      requireFeature(tenant, "commonProducts");
+    } else {
+      requireFeature(tenant, "cashMovements");
+    }
+    const { store } = tenant;
 
     const result = await db.transaction(async (tx) => {
       const [existing] = await tx
@@ -98,6 +110,10 @@ export async function POST(request: NextRequest) {
         { error: err.message },
         { status: 401, headers: { "Cache-Control": "no-store" } }
       );
+    }
+
+    if (err instanceof FeatureDisabledError) {
+      return featureDisabledResponse(err);
     }
 
     if (isUniqueViolation(err)) {

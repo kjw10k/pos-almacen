@@ -89,6 +89,16 @@ export async function POST(request: NextRequest) {
       requireFeature(tenant, "fiados");
     }
 
+    if (
+      payload.items.some(
+        (item) =>
+          item.productId === null ||
+          (item.itemType !== undefined && item.itemType !== "CATALOG")
+      )
+    ) {
+      requireFeature(tenant, "commonProducts");
+    }
+
     const result = await db.transaction(async (tx) => {
       // 1. Verificación de idempotencia por (store_id, client_sale_id)
       const [existingSale] = await tx
@@ -488,10 +498,6 @@ export async function POST(request: NextRequest) {
               : effectiveItemType === "AD_HOC"
                 ? item.unitCostNetSnapshot
                 : null;
-          const effectiveCommission =
-            effectiveItemType === "SERVICE"
-              ? (item.commissionAmount ?? 0)
-              : null;
           const effectiveDepartment =
             item.departmentSnapshot ??
             resolvedProduct?.department ??
@@ -507,7 +513,6 @@ export async function POST(request: NextRequest) {
             barcodeSnapshot: item.barcodeSnapshot,
             departmentSnapshot: effectiveDepartment,
             unitCostNetSnapshot: effectiveCostNet,
-            commissionAmount: effectiveCommission,
             unitPriceGross: item.unitPriceGross,
             quantity: item.quantity.toFixed(3),
             lineTotalGross: item.lineTotalGross,

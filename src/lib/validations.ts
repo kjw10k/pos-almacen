@@ -65,7 +65,6 @@ export const saleItemTypeSchema = z.enum([
   "CATALOG",
   "AD_HOC",
   "DEPOSIT",
-  "SERVICE",
 ]);
 
 export const syncSaleItemSchema = z
@@ -78,15 +77,14 @@ export const syncSaleItemSchema = z
     ),
     barcodeSnapshot: optionalSanitizedText(80),
     departmentSnapshot: optionalSanitizedText(80),
-    unitCostNetSnapshot: z.number().int().min(0).nullable(),
-    commissionAmount: z.number().int().min(0).nullable().optional().default(null),
-    unitPriceGross: z.number().int().positive("Precio unitario debe ser positivo"),
+    unitCostNetSnapshot: z.number().int().min(0).max(2_000_000_000, "Costo fuera de rango").nullable(),
+    unitPriceGross: z.number().int().positive("Precio unitario debe ser positivo").max(2_000_000_000, "Precio unitario fuera de rango"),
     quantity: z
       .number()
       .positive("La cantidad debe ser mayor a 0")
       .max(100000, "Cantidad fuera de rango")
       .transform((v) => Math.round(v * 1000) / 1000),
-    lineTotalGross: z.number().int().positive(),
+    lineTotalGross: z.number().int().positive().max(2_000_000_000, "Subtotal fuera de rango"),
   })
   .refine(
     (item) => {
@@ -110,18 +108,22 @@ export const syncSalePayloadSchema = z
     soldAt: z.string().datetime({ offset: true }),
     paymentMethod: paymentMethodSchema,
     cardType: cardTypeSchema.nullable().default(null),
-    cashAmount: z.number().int().min(0),
-    cardAmount: z.number().int().min(0),
-    creditAmount: z.number().int().min(0).default(0),
+    cashAmount: z.number().int().min(0).max(2_000_000_000),
+    cardAmount: z.number().int().min(0).max(2_000_000_000),
+    creditAmount: z.number().int().min(0).max(2_000_000_000).default(0),
     creditCustomerId: z.string().uuid().nullable().optional().default(null),
     creditCustomerNameSnapshot: optionalSanitizedText(120),
     creditCustomerPhoneSnapshot: optionalSanitizedText(40),
     creditCustomerNotesSnapshot: optionalSanitizedText(240),
-    cashReceived: z.number().int().min(0).nullable(),
-    changeGiven: z.number().int().min(0).nullable(),
-    netAmount: z.number().int().min(0),
-    taxAmount: z.number().int().min(0),
-    totalAmount: z.number().int().positive("El total de la venta debe ser mayor a $0 CLP"),
+    cashReceived: z.number().int().min(0).max(2_000_000_000).nullable(),
+    changeGiven: z.number().int().min(0).max(2_000_000_000).nullable(),
+    netAmount: z.number().int().min(0).max(2_000_000_000),
+    taxAmount: z.number().int().min(0).max(2_000_000_000),
+    totalAmount: z
+      .number()
+      .int()
+      .positive("El total de la venta debe ser mayor a $0 CLP")
+      .max(2_000_000_000, "Total fuera de rango"),
     taxRate: z.literal(19),
     metadata: lightweightMetadataSchema.optional(),
     items: z.array(syncSaleItemSchema).min(1, "La venta debe tener al menos 1 producto"),
@@ -739,7 +741,7 @@ export type ImportCreditCustomersInput = z.infer<
 
 export const syncCashMovementSchema = z.object({
   clientMovementId: z.string().uuid(),
-  movementType: z.literal("deposit_return"),
+  movementType: z.enum(["deposit_return", "cash_in", "cash_out"]),
   paymentMethod: z.literal("cash").default("cash"),
   description: requiredSanitizedText(160, "La descripción es obligatoria"),
   quantity: z

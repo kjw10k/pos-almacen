@@ -8,7 +8,6 @@ import {
   Plus,
   Recycle,
   RotateCcw,
-  Smartphone,
   Tag,
   X,
 } from "lucide-react";
@@ -16,17 +15,17 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { formatCLP } from "@/lib/currency";
 import {
   DEFAULT_QUICK_COMMON_ITEMS,
-  type CommonSaleItemType,
+  MAX_COMMON_ITEM_PRICE_CLP,
+  MAX_COMMON_ITEM_QTY,
   type QuickCommonItemPreset,
 } from "@/lib/sale-item-types";
 
 export interface CommonProductConfirmInput {
   name: string;
-  itemType: CommonSaleItemType;
+  itemType: "AD_HOC" | "DEPOSIT";
   unitPriceGross: number;
   quantity: number;
   unitCostNet: number | null;
-  unitCommissionAmount: number | null;
 }
 
 export interface DepositReturnInput {
@@ -44,25 +43,11 @@ interface CommonProductModalProps {
 }
 
 const ITEM_TYPE_OPTIONS: ReadonlyArray<{
-  id: CommonSaleItemType;
+  id: "AD_HOC" | "DEPOSIT";
   label: string;
-  hint: string;
 }> = [
-  {
-    id: "AD_HOC",
-    label: "Producto vario",
-    hint: "Suma a ventas de mercadería",
-  },
-  {
-    id: "DEPOSIT",
-    label: "Envase",
-    hint: "Garantía en caja ($0 ganancia)",
-  },
-  {
-    id: "SERVICE",
-    label: "Recarga / Servicio",
-    hint: "Solo la comisión suma a ganancia",
-  },
+  { id: "AD_HOC", label: "Producto vario" },
+  { id: "DEPOSIT", label: "Envase" },
 ];
 
 export function CommonProductModal({
@@ -75,16 +60,12 @@ export function CommonProductModal({
   const [modalMode, setModalMode] = useState<"charge" | "return_deposit">(
     "charge"
   );
-  const [itemType, setItemType] = useState<CommonSaleItemType>("AD_HOC");
+  const [itemType, setItemType] = useState<"AD_HOC" | "DEPOSIT">("AD_HOC");
   const [name, setName] = useState("");
   const [priceInput, setPriceInput] = useState("");
   const [quantityInput, setQuantityInput] = useState("1");
   const [showOptionalCost, setShowOptionalCost] = useState(false);
   const [costInput, setCostInput] = useState("");
-  const [commissionInput, setCommissionInput] = useState("");
-  const [autoCommissionPercent, setAutoCommissionPercent] = useState<
-    number | null
-  >(null);
   const [returningDeposit, setReturningDeposit] = useState(false);
 
   const nameInputRef = useRef<HTMLInputElement>(null);
@@ -99,8 +80,6 @@ export function CommonProductModal({
     setQuantityInput("1");
     setShowOptionalCost(false);
     setCostInput("");
-    setCommissionInput("");
-    setAutoCommissionPercent(null);
     setReturningDeposit(false);
     const timer = window.setTimeout(() => {
       nameInputRef.current?.focus();
@@ -121,79 +100,56 @@ export function CommonProductModal({
     showOptionalCost && costInput.trim().length > 0
       ? Number.parseInt(costInput.replace(/[^\d]/g, ""), 10)
       : null;
-  const parsedCommission =
-    itemType === "SERVICE"
-      ? Number.parseInt(commissionInput.replace(/[^\d]/g, ""), 10) || 0
-      : null;
 
   const subtotal = parsedPrice * parsedQty;
+  const maxSubtotalLimit =
+    modalMode === "return_deposit" ? 10_000_000 : MAX_COMMON_ITEM_PRICE_CLP;
+
+  let validationError: string | null = null;
+  if (parsedPrice > MAX_COMMON_ITEM_PRICE_CLP) {
+    validationError = `El monto unitario máximo permitido es ${formatCLP(MAX_COMMON_ITEM_PRICE_CLP)}.`;
+  } else if (parsedQty > MAX_COMMON_ITEM_QTY) {
+    validationError = `La cantidad máxima por línea es ${MAX_COMMON_ITEM_QTY.toLocaleString("es-CL")}.`;
+  } else if (subtotal > maxSubtotalLimit) {
+    validationError = `El total máximo permitido es ${formatCLP(maxSubtotalLimit)}.`;
+  }
+
   const effectiveName =
-    name.trim() ||
-    (itemType === "AD_HOC"
-      ? "Varios"
-      : itemType === "DEPOSIT"
-        ? "Envase retornable"
-        : "Servicio");
-  const canSubmit = parsedPrice >= 1 && parsedQty >= 1;
+    name.trim() || (itemType === "DEPOSIT" ? "Envase retornable" : "Varios");
+  const canSubmit = parsedPrice >= 1 && parsedQty >= 1 && !validationError;
 
   function handlePresetClick(preset: QuickCommonItemPreset) {
+    const presetType: "AD_HOC" | "DEPOSIT" =
+      preset.itemType === "DEPOSIT" ? "DEPOSIT" : "AD_HOC";
+
     if (preset.fixedPriceGross !== null) {
       onConfirm({
         name: preset.description,
-        itemType: preset.itemType,
+        itemType: presetType,
         unitPriceGross: preset.fixedPriceGross,
         quantity: 1,
         unitCostNet: null,
-        unitCommissionAmount:
-          preset.itemType === "SERVICE"
-            ? Math.round(
-                (preset.fixedPriceGross *
-                  (preset.defaultCommissionPercent ?? 0)) /
-                  100
-              )
-            : null,
       });
       return;
     }
 
-    setItemType(preset.itemType);
+    setItemType(presetType);
     setName(preset.description);
     setPriceInput("");
     setQuantityInput("1");
     setShowOptionalCost(false);
     setCostInput("");
-    const pct = preset.defaultCommissionPercent ?? null;
-    setAutoCommissionPercent(pct);
-    setCommissionInput("");
     window.setTimeout(() => {
       priceInputRef.current?.focus();
       priceInputRef.current?.select();
     }, 15);
   }
 
-  function handlePriceChange(rawValue: string) {
-    const digits = rawValue.replace(/[^\d]/g, "");
-    setPriceInput(digits);
-    if (itemType === "SERVICE" && autoCommissionPercent !== null) {
-      const nextPrice = Number.parseInt(digits, 10) || 0;
-      if (nextPrice > 0) {
-        const estimated = Math.round((nextPrice * autoCommissionPercent) / 100);
-        setCommissionInput(String(estimated));
-      } else {
-        setCommissionInput("");
-      }
-    }
-  }
-
-  function handleSelectType(nextType: CommonSaleItemType) {
+  function handleSelectType(nextType: "AD_HOC" | "DEPOSIT") {
     setItemType(nextType);
-    setAutoCommissionPercent(null);
     if (nextType !== "AD_HOC") {
       setShowOptionalCost(false);
       setCostInput("");
-    }
-    if (nextType !== "SERVICE") {
-      setCommissionInput("");
     }
   }
 
@@ -228,8 +184,6 @@ export function CommonProductModal({
         parsedCostNet >= 0
           ? parsedCostNet
           : null,
-      unitCommissionAmount:
-        itemType === "SERVICE" ? Math.max(0, parsedCommission ?? 0) : null,
     });
   }
 
@@ -256,11 +210,10 @@ export function CommonProductModal({
                 id="common-product-modal-title"
                 className="text-lg font-black text-slate-900"
               >
-                Producto Común / Rápido
+                Producto Común y Envases
               </h2>
               <p className="text-xs font-medium text-slate-600">
-                Envases, recargas o productos sin inventario (clasificados en
-                estadísticas)
+                Productos varios y envases retornables (sin inventario)
               </p>
             </div>
           </div>
@@ -386,6 +339,7 @@ export function CommonProductModal({
                       id="return-deposit-price"
                       type="text"
                       inputMode="numeric"
+                      maxLength={8}
                       required
                       autoComplete="off"
                       value={priceInput}
@@ -420,6 +374,7 @@ export function CommonProductModal({
                       id="return-deposit-qty"
                       type="text"
                       inputMode="numeric"
+                      maxLength={5}
                       autoComplete="off"
                       value={quantityInput}
                       onChange={(e) =>
@@ -438,6 +393,12 @@ export function CommonProductModal({
                   </div>
                 </div>
               </div>
+
+              {validationError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800">
+                  {validationError}
+                </div>
+              )}
 
               <div className="flex items-center justify-between rounded-xl border border-sky-300 bg-sky-50/70 px-4 py-3">
                 <span className="text-xs font-bold uppercase tracking-wide text-sky-900">
@@ -471,301 +432,259 @@ export function CommonProductModal({
           ) : (
             <>
               {/* Sección superior: Accesos rápidos preconfigurados */}
-          {quickItems.length > 0 && (
-            <div>
-              <div className="mb-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                Accesos rápidos (1 clic)
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {quickItems.map((preset) => {
-                  const pillStyle =
-                    preset.itemType === "DEPOSIT"
-                      ? "border-sky-300 bg-sky-50 text-sky-950 hover:bg-sky-100"
-                      : preset.itemType === "SERVICE"
-                        ? "border-violet-300 bg-violet-50 text-violet-950 hover:bg-violet-100"
-                        : "border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100";
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      onClick={() => handlePresetClick(preset)}
-                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-extrabold transition-colors ${pillStyle}`}
-                    >
-                      {preset.itemType === "DEPOSIT" ? (
-                        <Recycle className="h-3.5 w-3.5" aria-hidden="true" />
-                      ) : preset.itemType === "SERVICE" ? (
-                        <Smartphone
-                          className="h-3.5 w-3.5"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <Tag className="h-3.5 w-3.5" aria-hidden="true" />
-                      )}
-                      <span>{preset.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          <div className="border-t border-slate-100 pt-3">
-            {/* Selector compacto de tipo contable */}
-            <div className="mb-3 grid grid-cols-3 gap-1.5">
-              {ITEM_TYPE_OPTIONS.map((opt) => {
-                const active = itemType === opt.id;
-                const activeClasses =
-                  opt.id === "DEPOSIT"
-                    ? "border-sky-600 bg-sky-600 text-white"
-                    : opt.id === "SERVICE"
-                      ? "border-violet-600 bg-violet-600 text-white"
-                      : "border-amber-600 bg-amber-500 text-slate-950";
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => handleSelectType(opt.id)}
-                    className={`cursor-pointer rounded-xl border-2 px-2.5 py-2 text-center text-xs font-black transition-colors ${
-                      active
-                        ? activeClasses
-                        : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="space-y-3">
-              <div>
-                <label
-                  htmlFor="common-product-name"
-                  className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
-                >
-                  Descripción / Nombre{" "}
-                  <span className="font-semibold normal-case text-slate-400">
-                    (opcional, por defecto &ldquo;
-                    {itemType === "AD_HOC"
-                      ? "Varios"
-                      : itemType === "DEPOSIT"
-                        ? "Envase retornable"
-                        : "Servicio"}
-                    &rdquo;)
-                  </span>
-                </label>
-                <input
-                  ref={nameInputRef}
-                  id="common-product-name"
-                  type="text"
-                  maxLength={120}
-                  autoComplete="off"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={
-                    itemType === "DEPOSIT"
-                      ? "Ej. Envase retornable 2L"
-                      : itemType === "SERVICE"
-                        ? "Ej. Recarga de cuenta..."
-                        : "Ej. Pan suelto, Hielo, Varios..."
-                  }
-                  className="w-full rounded-xl border-2 border-slate-300 bg-slate-50 px-4 py-2.5 text-base font-bold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
-                />
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              {quickItems.length > 0 && (
                 <div>
-                  <label
-                    htmlFor="common-product-price"
-                    className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
-                  >
-                    Precio unitario (CLP) *
-                  </label>
-                  <div className="relative">
-                    <span className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-base font-black text-slate-500">
-                      $
-                    </span>
-                    <input
-                      ref={priceInputRef}
-                      id="common-product-price"
-                      type="text"
-                      inputMode="numeric"
-                      required
-                      autoComplete="off"
-                      value={priceInput}
-                      onChange={(e) => handlePriceChange(e.target.value)}
-                      placeholder="1000"
-                      className="w-full rounded-xl border-2 border-slate-300 bg-slate-50 py-2.5 pr-3.5 pl-8 text-right text-xl font-black text-slate-900 tabular-nums focus:border-amber-500 focus:bg-white focus:outline-none"
-                    />
+                  <div className="mb-1.5 text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                    Accesos rápidos (1 clic)
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {quickItems.map((preset) => {
+                      const pillStyle =
+                        preset.itemType === "DEPOSIT"
+                          ? "border-sky-300 bg-sky-50 text-sky-950 hover:bg-sky-100"
+                          : "border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100";
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => handlePresetClick(preset)}
+                          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-extrabold transition-colors ${pillStyle}`}
+                        >
+                          {preset.itemType === "DEPOSIT" ? (
+                            <Recycle
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                          ) : (
+                            <Tag className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>{preset.label}</span>
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
+              )}
 
-                <div>
-                  <label
-                    htmlFor="common-product-qty"
-                    className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
-                  >
-                    Cantidad
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setQuantityInput(String(Math.max(1, parsedQty - 1)))
-                      }
-                      className="flex h-[48px] w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
-                      aria-label="Disminuir cantidad"
-                    >
-                      <Minus className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                    <input
-                      id="common-product-qty"
-                      type="text"
-                      inputMode="numeric"
-                      autoComplete="off"
-                      value={quantityInput}
-                      onChange={(e) =>
-                        setQuantityInput(e.target.value.replace(/[^\d]/g, ""))
-                      }
-                      className="h-[48px] w-full rounded-xl border-2 border-slate-300 bg-slate-50 px-2 text-center text-xl font-black text-slate-900 tabular-nums focus:border-amber-500 focus:bg-white focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setQuantityInput(String(parsedQty + 1))}
-                      className="flex h-[48px] w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
-                      aria-label="Aumentar cantidad"
-                    >
-                      <Plus className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
+              <div className="border-t border-slate-100 pt-3">
+                {/* Selector compacto de tipo contable */}
+                <div className="mb-3 grid grid-cols-2 gap-1.5">
+                  {ITEM_TYPE_OPTIONS.map((opt) => {
+                    const active = itemType === opt.id;
+                    const activeClasses =
+                      opt.id === "DEPOSIT"
+                        ? "border-sky-600 bg-sky-600 text-white"
+                        : "border-amber-600 bg-amber-500 text-slate-950";
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => handleSelectType(opt.id)}
+                        className={`cursor-pointer rounded-xl border-2 px-2.5 py-2 text-center text-xs font-black transition-colors ${
+                          active
+                            ? activeClasses
+                            : "border-slate-200 bg-white text-slate-700 hover:border-slate-400"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
                 </div>
-              </div>
 
-              {/* Campo contextual según tipo contable */}
-              {itemType === "SERVICE" && (
-                <div className="rounded-xl border border-violet-200 bg-violet-50/70 p-3">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="space-y-3">
+                  <div>
                     <label
-                      htmlFor="common-product-commission"
-                      className="text-xs font-extrabold uppercase tracking-wide text-violet-900"
+                      htmlFor="common-product-name"
+                      className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
                     >
-                      Comisión unitaria ganada (CLP)
-                    </label>
-                    {autoCommissionPercent !== null && (
-                      <span className="text-[11px] font-bold text-violet-700">
-                        Auto {autoCommissionPercent}% (editable)
+                      Descripción / Nombre{" "}
+                      <span className="font-semibold normal-case text-slate-400">
+                        (opcional, por defecto &ldquo;
+                        {itemType === "DEPOSIT"
+                          ? "Envase retornable"
+                          : "Varios"}
+                        &rdquo;)
                       </span>
-                    )}
-                  </div>
-                  <div className="relative mt-1.5">
-                    <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-black text-violet-700">
-                      $
-                    </span>
+                    </label>
                     <input
-                      id="common-product-commission"
+                      ref={nameInputRef}
+                      id="common-product-name"
                       type="text"
-                      inputMode="numeric"
+                      maxLength={120}
                       autoComplete="off"
-                      value={commissionInput}
-                      onChange={(e) => {
-                        setAutoCommissionPercent(null);
-                        setCommissionInput(e.target.value.replace(/[^\d]/g, ""));
-                      }}
-                      placeholder="0"
-                      className="w-full rounded-lg border border-violet-300 bg-white py-2 pr-3 pl-7 text-right text-base font-black text-violet-950 tabular-nums focus:border-violet-600 focus:outline-none"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                      placeholder={
+                        itemType === "DEPOSIT"
+                          ? "Ej. Envase retornable 2L"
+                          : "Ej. Pan suelto, Hielo, Varios..."
+                      }
+                      className="w-full rounded-xl border-2 border-slate-300 bg-slate-50 px-4 py-2.5 text-base font-bold text-slate-900 focus:border-amber-500 focus:bg-white focus:outline-none"
                     />
                   </div>
-                  <p className="mt-1 text-[11px] font-medium text-violet-900/80">
-                    El monto total entra a caja; solo esta comisión suma a tu
-                    ganancia estimada.
-                  </p>
-                </div>
-              )}
 
-              {itemType === "DEPOSIT" && (
-                <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs font-semibold text-sky-950">
-                  Se cobra en caja como <strong>garantía de envase</strong>: no
-                  infla tus ventas de mercadería ni suma ganancia ($0).
-                </div>
-              )}
-
-              {itemType === "AD_HOC" && (
-                <div>
-                  <button
-                    type="button"
-                    onClick={() => setShowOptionalCost((v) => !v)}
-                    className="inline-flex cursor-pointer items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-900"
-                  >
-                    {showOptionalCost ? (
-                      <ChevronUp className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    )}
-                    <span>Costo neto estimado (opcional)</span>
-                  </button>
-                  {showOptionalCost && (
-                    <div className="mt-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label
+                        htmlFor="common-product-price"
+                        className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
+                      >
+                        Precio unitario (CLP) *
+                      </label>
                       <div className="relative">
-                        <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-black text-slate-500">
+                        <span className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-base font-black text-slate-500">
                           $
                         </span>
                         <input
+                          ref={priceInputRef}
+                          id="common-product-price"
                           type="text"
                           inputMode="numeric"
+                          maxLength={8}
+                          required
                           autoComplete="off"
-                          value={costInput}
+                          value={priceInput}
                           onChange={(e) =>
-                            setCostInput(e.target.value.replace(/[^\d]/g, ""))
+                            setPriceInput(e.target.value.replace(/[^\d]/g, ""))
                           }
-                          placeholder="500"
-                          className="w-full rounded-lg border border-slate-300 bg-white py-2 pr-3 pl-7 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-amber-500 focus:outline-none"
+                          placeholder="1000"
+                          className="w-full rounded-xl border-2 border-slate-300 bg-slate-50 py-2.5 pr-3.5 pl-8 text-right text-xl font-black text-slate-900 tabular-nums focus:border-amber-500 focus:bg-white focus:outline-none"
                         />
                       </div>
-                      <p className="mt-1 text-[11px] text-slate-500">
-                        Dejar vacío si no conoces el costo; así no infla tu
-                        ganancia estimada.
-                      </p>
+                    </div>
+
+                    <div>
+                      <label
+                        htmlFor="common-product-qty"
+                        className="mb-1 block text-xs font-extrabold tracking-wide text-slate-700 uppercase"
+                      >
+                        Cantidad
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQuantityInput(String(Math.max(1, parsedQty - 1)))
+                          }
+                          className="flex h-[48px] w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                          aria-label="Disminuir cantidad"
+                        >
+                          <Minus className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                        <input
+                          id="common-product-qty"
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={5}
+                          autoComplete="off"
+                          value={quantityInput}
+                          onChange={(e) =>
+                            setQuantityInput(
+                              e.target.value.replace(/[^\d]/g, "")
+                            )
+                          }
+                          className="h-[48px] w-full rounded-xl border-2 border-slate-300 bg-slate-50 px-2 text-center text-xl font-black text-slate-900 tabular-nums focus:border-amber-500 focus:bg-white focus:outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setQuantityInput(String(parsedQty + 1))
+                          }
+                          className="flex h-[48px] w-11 shrink-0 cursor-pointer items-center justify-center rounded-xl border-2 border-slate-300 bg-white text-slate-800 hover:bg-slate-100"
+                          aria-label="Aumentar cantidad"
+                        >
+                          <Plus className="h-4 w-4" aria-hidden="true" />
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+
+                  {itemType === "DEPOSIT" && (
+                    <div className="rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2.5 text-xs font-semibold text-sky-950">
+                      Se cobra en caja como <strong>garantía de envase</strong>:
+                      no infla tus ventas de mercadería ni suma ganancia ($0).
+                    </div>
+                  )}
+
+                  {itemType === "AD_HOC" && (
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => setShowOptionalCost((v) => !v)}
+                        className="inline-flex cursor-pointer items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-900"
+                      >
+                        {showOptionalCost ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                        <span>Costo neto estimado (opcional)</span>
+                      </button>
+                      {showOptionalCost && (
+                        <div className="mt-1.5 rounded-xl border border-slate-200 bg-slate-50 p-3">
+                          <div className="relative">
+                            <span className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm font-black text-slate-500">
+                              $
+                            </span>
+                            <input
+                              type="text"
+                              inputMode="numeric"
+                              maxLength={8}
+                              autoComplete="off"
+                              value={costInput}
+                              onChange={(e) =>
+                                setCostInput(
+                                  e.target.value.replace(/[^\d]/g, "")
+                                )
+                              }
+                              placeholder="500"
+                              className="w-full rounded-lg border border-slate-300 bg-white py-2 pr-3 pl-7 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-amber-500 focus:outline-none"
+                            />
+                          </div>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            Dejar vacío si no conoces el costo; así no infla tu
+                            ganancia estimada.
+                          </p>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-              )}
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
-            <div>
-              <div className="text-xs font-bold uppercase tracking-wide text-slate-600">
-                Subtotal a cobrar
               </div>
-              {itemType === "SERVICE" && (parsedCommission ?? 0) > 0 && (
-                <div className="text-[11px] font-bold text-violet-700 tabular-nums">
-                  Comisión estimada:{" "}
-                  {formatCLP((parsedCommission ?? 0) * parsedQty)}
+
+              {validationError && (
+                <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2 text-xs font-bold text-red-800">
+                  {validationError}
                 </div>
               )}
-            </div>
-            <span className="text-xl font-black text-slate-950 tabular-nums">
-              {formatCLP(subtotal)}
-            </span>
-          </div>
 
-          <div className="flex items-center justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={onClose}
-              className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100"
-            >
-              Cancelar (Esc)
-            </button>
-            <button
-              type="submit"
-              disabled={!canSubmit}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
-            >
-              <Plus className="h-4 w-4" aria-hidden="true" />
-              Agregar al Carrito
-            </button>
-          </div>
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                <div className="text-xs font-bold uppercase tracking-wide text-slate-600">
+                  Subtotal a cobrar
+                </div>
+                <span className="text-xl font-black text-slate-950 tabular-nums">
+                  {formatCLP(subtotal)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="cursor-pointer rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 hover:bg-slate-100"
+                >
+                  Cancelar (Esc)
+                </button>
+                <button
+                  type="submit"
+                  disabled={!canSubmit}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-black text-white shadow-sm hover:bg-emerald-700 disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  Agregar al Carrito
+                </button>
+              </div>
             </>
           )}
         </form>

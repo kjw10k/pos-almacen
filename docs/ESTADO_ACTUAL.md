@@ -28,24 +28,27 @@ Este documento resume el estado exacto de la rama `feat/multi-rubro-pos` al cier
   * Respaldo local automático en IndexedDB al cerrar sesión con operaciones pendientes (con aviso en `/login`), manejo explícito `HTTP 403` en `sync-engine.ts` y bump de caché del shell a `pos-pages-shell-v3`.
   * Importador Excel/CSV dividido en **Directo / Offline (sin IA)** (siempre disponible, encola en `inventoryOutbox`) y **Asistido con IA (Online)**.
   * Helper `generateUUID()` (`src/lib/uuid.ts`) compatible con contextos HTTP en red local (LAN) y contrato multi-rubro en 4 pasos en `.agents/skills/pos-chile/SKILL.md`.
-* **Extensión POS pre-Fase 3 (Producto Común clasificado, Garantías y UX Caja):**
-  * Clasificación contable en `sale_items` (`CATALOG`, `AD_HOC`, `DEPOSIT`, `SERVICE`) con `product_id` y `unit_cost_net_snapshot` nullable y `commission_amount` entero CLP (`drizzle/0016_common_sale_items.sql`, `src/lib/sale-item-types.ts`).
-  * Modal rápido de Caja (`CommonProductModal`, atajo `F2`) con accesos rápidos de 1 clic, 3 tipos contables y pestaña **Devolver garantía (Efectivo)**.
+* **Extensión POS pre-Fase 3 (`a7bb300` + separación `F3` y pulido UI):**
+  * Clasificación contable limpia en `sale_items` (`CATALOG`, `AD_HOC`, `DEPOSIT`) con `product_id` y `unit_cost_net_snapshot` nullable (`drizzle/0016_common_sale_items.sql`, `src/lib/sale-item-types.ts`; sin `SERVICE` ni `commission_amount`).
+  * **Módulo 10 — Producto Común y Envases (`commonProducts`, atajo `F2`):** modal rápido (`CommonProductModal`) con accesos rápidos de 1 clic (`Envase 1.5L`, `Envase 2L`, `Bolsa`), 2 tipos (`Producto vario` y `Envase`) y pestaña **Devolver garantía (Efectivo)**, activable/desactivable desde `/admin/tiendas` con gating en UI, `/configuracion` y backend (`403 MODULE_DISABLED`).
+  * **Módulo 11 — Entradas y Salidas de Efectivo (`cashMovements`, atajo `F3`):** modal dedicado (`CashMovementModal`) para registrar ingresos o egresos directos de caja (`cash_in` / `cash_out`) con contexto/motivo y monto en CLP, sin afectar ventas ni ganancia, activable/desactivable desde `/admin/tiendas` con gating en UI y backend (`403 MODULE_DISABLED`).
   * Configuración de accesos rápidos por local en `/configuracion` (`QuickCommonItemsSettingsCard`, persistido en `stores.module_configs.quickCommonItems`, sincronizado offline).
-  * Tabla independiente `cash_movements` (`drizzle/0017_cash_movements_deposit_returns.sql`), endpoint idempotente `POST /api/sync/cash-movements`, Dexie `version(5)` aditiva (`cashMovementsOutbox`) y `pushPendingCashMovementsFIFO()` en `sync-engine.ts`.
-  * Cuadratura neta de efectivo y listado de devoluciones en `/ventas`; separación de **Ventas de Mercadería**, **Ganancia Estimada** real y sección **Otros Movimientos de Caja** (Envases retornables con saldo retenido + Recargas y Servicios con comisión) en `/estadisticas` (online y offline).
-  * Atajos de Caja actualizados: `F1` buscar, `F2` producto común / devolver garantía, `F3` libre, `F4` cobrar (sin interferir con `Alt+F4`), `F12` libre.
+  * Tabla independiente `cash_movements` (`drizzle/0017_cash_movements_deposit_returns.sql`, tipos `deposit_return`, `cash_in`, `cash_out`), endpoint idempotente `POST /api/sync/cash-movements`, Dexie `version(5)` aditiva (`cashMovementsOutbox`) y `pushPendingCashMovementsFIFO()` en `sync-engine.ts`.
+  * `/ventas`: diseño balanceado en 2 filas (3 tarjetas tributarias compactas arriba + panel horizontal de **Cuadratura de Caja** abajo con `efectivo ventas + abonos fiados + entradas F3 - salidas F3 - devoluciones F2`) y listado unificado de **Movimientos de Efectivo y Devoluciones**.
+  * `/estadisticas` (online y offline): estado vacío limpio (*"No hay datos disponibles para este período"*), separación de **Ventas de Mercadería**, **Ganancia Estimada** real y sección **Otros Movimientos de Caja** (Envases retornables + Entradas y Salidas de Efectivo).
+  * Atajos de Caja actualizados: `F1` buscar, `F2` producto común / devolver garantía, `F3` entrada/salida de efectivo, `F4` cobrar (sin interferir con `Alt+F4`), `F12` libre.
+  * Protección contra desbordamiento `INT4` en precios/cantidades comunes (frontend + Zod backend) y botón **Descartar venta** en conflictos no recuperables de `SyncStatusBar`.
   * Barra superior (`SyncStatusBar`) responsive para ventanas pequeñas, pantalla dividida, tablets y móviles.
 
 ---
 
 ## 2. Estado de Migraciones SQL en Neon Postgres
 
-| Migración | Descripción | Rama `preview` (`.env.local`) | Rama `production` |
+| Migración | Descripción | Rama `dev-multi-rubro` (`.env.local`) | Rama `production` |
 | :--- | :--- | :---: | :---: |
-| `drizzle/0015_store_verticals_and_features.sql` | Columnas multi-rubro en `stores` y `metadata` en `products`/`sales` | Aplicada | Pendiente (Fase 3) |
-| `drizzle/0016_common_sale_items.sql` | `product_id`/`unit_cost_net_snapshot` nullable, `item_type` y `commission_amount` en `sale_items` | Aplicada | Pendiente (Fase 3) |
-| `drizzle/0017_cash_movements_deposit_returns.sql` | Tabla `cash_movements` para devoluciones de garantías/envases | Aplicada | Pendiente (Fase 3) |
+| `drizzle/0015_store_verticals_and_features.sql` | Columnas multi-rubro en `stores` y `metadata` en `products`/`sales` | Aplicada (tras reset limpio) | Pendiente (Fase 3) |
+| `drizzle/0016_common_sale_items.sql` | `product_id`/`unit_cost_net_snapshot` nullable e `item_type` (`CATALOG`, `AD_HOC`, `DEPOSIT`) en `sale_items` | Aplicada (tras reset limpio) | Pendiente (Fase 3) |
+| `drizzle/0017_cash_movements_deposit_returns.sql` | Tabla `cash_movements` para devoluciones de garantías (`deposit_return`) y entradas/salidas de efectivo (`cash_in`/`cash_out`) | Aplicada (tras reset limpio) | Pendiente (Fase 3) |
 
 > Todas las migraciones (`0015`–`0017`) son 100% aditivas e idempotentes y deben ejecutarse sobre `DATABASE_URL_UNPOOLED`.
 
@@ -54,9 +57,9 @@ Este documento resume el estado exacto de la rama `feat/multi-rubro-pos` al cier
 ## 3. Próximos Pasos Exactos
 
 ### Fase 3 — QA Multi-Almacén, Preview y Despliegue Seguro a Producción
-1. **QA comparativo en entorno Preview (Vercel conectado a Neon `preview`):**
-   * **Almacén A (Completo):** todos los módulos activos → validar Caja (`F1`/`F2`/`F4`), Producto Común + Devolución de garantías, Inventario, Importar CSV (offline/online), Ventas, Estadísticas, Fiados y Point.
-   * **Almacén B (Simplificado):** módulos desactivados desde `/admin/tiendas` y otro color → validar ocultamiento en UI, redirección de `/fiados` y `/estadisticas`, `403 MODULE_DISABLED` en API, persistencia offline y respaldo automático en logout.
+1. **QA comparativo en entorno Preview (Vercel conectado a Neon `dev-multi-rubro`):**
+   * **Almacén A (Completo):** los 11 módulos activos → validar Caja (`F1`/`F2`/`F3`/`F4`), Producto Común + Devolución de garantías, Entradas/Salidas de efectivo, Inventario, Importar CSV (offline/online), Ventas, Estadísticas, Fiados y Point.
+   * **Almacén B (Simplificado):** módulos desactivados desde `/admin/tiendas` (incluyendo `commonProducts` y `cashMovements`) y otro color → validar ocultamiento en UI, redirección de `/fiados` y `/estadisticas`, `403 MODULE_DISABLED` en API, persistencia offline y respaldo automático en logout.
 2. **Prueba de upgrade Dexie (`v4 → v5`) en build de producción (`npm run build && npm run start`):**
    * Verificar ausencia total de `VersionError` y sincronización íntegra de colas previas (`salesOutbox`, `inventoryOutbox`, `cashMovementsOutbox`).
 3. **Salida controlada a Producción:**

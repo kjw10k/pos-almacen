@@ -754,15 +754,17 @@ export default function ConfiguracionPage() {
         </div>
       </div>
 
-      {/* Accesos rápidos de Producto Común (Envases, Bolsas, Recargas) */}
-      <QuickCommonItemsSettingsCard
-        store={localStore ?? null}
-        isOnline={syncState.isOnline}
-        onUpdated={(nextStore) => {
-          void saveLocalStoreConfig(nextStore);
-          void pullCatalogDelta();
-        }}
-      />
+      {/* Accesos rápidos de Producto Común (Envases y Varios) */}
+      <FeatureGate feature="commonProducts">
+        <QuickCommonItemsSettingsCard
+          store={localStore ?? null}
+          isOnline={syncState.isOnline}
+          onUpdated={(nextStore) => {
+            void saveLocalStoreConfig(nextStore);
+            void pullCatalogDelta();
+          }}
+        />
+      </FeatureGate>
 
       {/* Integración multi-tienda con Terminal Mercado Pago Point Smart (Modo PDV / Standalone) */}
       <FeatureGate feature="mercadoPagoPoint">

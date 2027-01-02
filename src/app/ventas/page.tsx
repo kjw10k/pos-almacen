@@ -37,6 +37,7 @@ import {
 import {
   normalizeSaleItemType,
   SALE_ITEM_TYPE_LABELS,
+  type CashMovementType,
   type SaleItemType,
 } from "@/lib/sale-item-types";
 import {
@@ -59,7 +60,6 @@ interface CloudSaleItem {
   barcodeSnapshot: string | null;
   departmentSnapshot?: string | null;
   unitCostNetSnapshot: number | null;
-  commissionAmount?: number | null;
   unitPriceGross: number;
   quantity: number;
   lineTotalGross: number;
@@ -111,7 +111,6 @@ interface UnifiedSale {
     itemType?: SaleItemType;
     productNameSnapshot: string;
     barcodeSnapshot: string | null;
-    commissionAmount?: number | null;
     unitPriceGross: number;
     quantity: number;
     lineTotalGross: number;
@@ -420,12 +419,13 @@ export default function VentasPage() {
     );
   }, [cloudSales, localOutbox, dateFrom, dateTo]);
 
-  // Fusión deduplicada de devoluciones de garantía (Neon + Dexie local)
-  const unifiedDepositReturns = useMemo(() => {
+  // Fusión deduplicada de movimientos de efectivo y devoluciones de garantía (Neon + Dexie local)
+  const unifiedCashMovements = useMemo(() => {
     const byId = new Map<
       string,
       {
         clientMovementId: string;
+        movementType: CashMovementType;
         description: string;
         quantity: number;
         amount: number;
@@ -437,6 +437,7 @@ export default function VentasPage() {
     for (const mov of cloudCashMovements) {
       byId.set(mov.clientMovementId, {
         clientMovementId: mov.clientMovementId,
+        movementType: mov.movementType ?? "deposit_return",
         description: mov.description,
         quantity: mov.quantity,
         amount: mov.amount,
@@ -450,6 +451,7 @@ export default function VentasPage() {
       if (existing && mov.syncStatus === "synced") continue;
       byId.set(mov.clientMovementId, {
         clientMovementId: mov.clientMovementId,
+        movementType: mov.movementType ?? "deposit_return",
         description: mov.description,
         quantity: mov.quantity,
         amount: mov.amount,
@@ -466,7 +468,7 @@ export default function VentasPage() {
       .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
   }, [cloudCashMovements, localCashMovements, dateFrom, dateTo]);
 
-  // Resumen financiero, tributario y cuadratura exacta de caja (Efectivo + Tarjetas Débito/Crédito - Devoluciones)
+  // Resumen financiero, tributario y cuadratura exacta de caja (Efectivo + Tarjetas Débito/Crédito + Entradas - Salidas - Devoluciones)
   const summary = useMemo(() => {
     let totalGross = 0;
     let totalNet = 0;
@@ -507,14 +509,30 @@ export default function VentasPage() {
     totalDebit += creditPaymentsSummary.cardDebitTotal;
     totalCredit += creditPaymentsSummary.cardCreditTotal;
 
-    // Restar devoluciones de garantías entregadas en efectivo
+    // Aplicar movimientos de efectivo (F3) y devoluciones de garantías (F2)
+    let cashInTotal = 0;
+    let cashInCount = 0;
+    let cashOutTotal = 0;
+    let cashOutCount = 0;
     let depositReturnsTotal = 0;
+    let depositReturnsCount = 0;
     let depositReturnsUnits = 0;
-    for (const ret of unifiedDepositReturns) {
-      if (ret.syncStatus === "conflict") continue;
-      depositReturnsTotal += ret.amount;
-      depositReturnsUnits += ret.quantity;
+    for (const mov of unifiedCashMovements) {
+      if (mov.syncStatus === "conflict") continue;
+      if (mov.movementType === "cash_in") {
+        cashInTotal += mov.amount;
+        cashInCount += 1;
+      } else if (mov.movementType === "cash_out") {
+        cashOutTotal += mov.amount;
+        cashOutCount += 1;
+      } else {
+        depositReturnsTotal += mov.amount;
+        depositReturnsCount += 1;
+        depositReturnsUnits += mov.quantity;
+      }
     }
+    totalCashInDrawer += cashInTotal;
+    totalCashInDrawer -= cashOutTotal;
     totalCashInDrawer -= depositReturnsTotal;
 
     return {
@@ -529,11 +547,15 @@ export default function VentasPage() {
       totalDebit,
       totalCredit,
       totalFiadoSales,
+      cashInTotal,
+      cashInCount,
+      cashOutTotal,
+      cashOutCount,
       depositReturnsTotal,
-      depositReturnsCount: unifiedDepositReturns.length,
+      depositReturnsCount,
       depositReturnsUnits,
     };
-  }, [unifiedSales, creditPaymentsSummary, unifiedDepositReturns]);
+  }, [unifiedSales, creditPaymentsSummary, unifiedCashMovements]);
 
   async function handleRetryConflict(clientSaleId: string) {
     setRetryingId(clientSaleId);
@@ -631,8 +653,8 @@ export default function VentasPage() {
         </div>
       )}
 
-      {/* Tarjetas de resumen tributario y medios de pago */}
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {/* Fila 1: Tarjetas compactas de resumen tributario */}
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
           <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
             Total Vendido
@@ -668,18 +690,28 @@ export default function VentasPage() {
             {formatCLP(summary.totalTax)}
           </div>
         </div>
+      </div>
 
-        <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
-          <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
-            Cuadratura de Caja
-          </div>
-          <div className="mt-2 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-bold text-slate-700">
+      {/* Fila 2: Panel horizontal de Cuadratura de Caja */}
+      <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+        <div className="text-xs font-extrabold uppercase tracking-wide text-slate-500">
+          Cuadratura de Caja
+        </div>
+        <div
+          className={`mt-3 grid grid-cols-1 gap-4 ${
+            summary.totalFiadoSales > 0 || creditPaymentsSummary.total > 0
+              ? "md:grid-cols-3"
+              : "md:grid-cols-2"
+          }`}
+        >
+          {/* Efectivo y ajustes de caja */}
+          <div className="space-y-1.5">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-sm font-bold text-slate-700">
                 💵 Efectivo en Caja
               </span>
               <span
-                className={`text-sm font-black tabular-nums ${
+                className={`text-xl font-black tabular-nums ${
                   summary.totalCashInDrawer < 0
                     ? "text-rose-700"
                     : "text-emerald-700"
@@ -690,8 +722,28 @@ export default function VentasPage() {
                   : formatCLP(summary.totalCashInDrawer)}
               </span>
             </div>
+            {summary.cashInTotal > 0 && (
+              <div className="flex items-center justify-between text-xs text-emerald-800">
+                <span className="font-semibold">
+                  📥 Entradas efectivo ({summary.cashInCount})
+                </span>
+                <span className="font-extrabold tabular-nums">
+                  +{formatCLP(summary.cashInTotal)}
+                </span>
+              </div>
+            )}
+            {summary.cashOutTotal > 0 && (
+              <div className="flex items-center justify-between text-xs text-rose-800">
+                <span className="font-semibold">
+                  📤 Salidas efectivo ({summary.cashOutCount})
+                </span>
+                <span className="font-extrabold tabular-nums">
+                  -{formatCLP(summary.cashOutTotal)}
+                </span>
+              </div>
+            )}
             {summary.depositReturnsTotal > 0 && (
-              <div className="flex items-center justify-between text-[11px] text-sky-900">
+              <div className="flex items-center justify-between text-xs text-sky-900">
                 <span className="font-semibold">
                   ♻️ Devoluciones garantías ({summary.depositReturnsUnits} un.)
                 </span>
@@ -700,85 +752,132 @@ export default function VentasPage() {
                 </span>
               </div>
             )}
-            {(summary.totalFiadoSales > 0 || creditPaymentsSummary.total > 0) && (
-              <div className="mt-1 space-y-0.5 border-t border-slate-100 pt-1 text-[11px]">
-                {summary.totalFiadoSales > 0 && (
-                  <div className="flex items-center justify-between text-amber-800">
-                    <span className="font-bold">📒 Ventas Fiadas</span>
-                    <span className="font-extrabold tabular-nums">
-                      {formatCLP(summary.totalFiadoSales)}
-                    </span>
-                  </div>
-                )}
-                {creditPaymentsSummary.total > 0 && (
-                  <div className="flex items-center justify-between text-emerald-800">
-                    <span className="font-semibold">
-                      Incluye {creditPaymentsSummary.count} abono(s) fiados
-                    </span>
-                    <span className="font-extrabold tabular-nums">
-                      +{formatCLP(creditPaymentsSummary.total)}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
-            <div className="flex items-center justify-between border-t border-slate-100 pt-1.5">
-              <span className="font-bold text-slate-700">
+          </div>
+
+          {/* Tarjetas */}
+          <div className="space-y-1.5 border-t border-slate-100 pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-4">
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-sm font-bold text-slate-700">
                 💳 Total Tarjetas
               </span>
-              <span className="text-sm font-black text-slate-900 tabular-nums">
+              <span className="text-xl font-black text-slate-900 tabular-nums">
                 {formatCLP(summary.totalCards)}
               </span>
             </div>
-            <div className="flex items-center justify-between pl-4 text-[11px] text-slate-500">
-              <span>Débito: {formatCLP(summary.totalDebit)}</span>
-              <span>Crédito: {formatCLP(summary.totalCredit)}</span>
+            <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+              <span>Débito</span>
+              <span className="font-bold text-slate-800">
+                {formatCLP(summary.totalDebit)}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
+              <span>Crédito</span>
+              <span className="font-bold text-slate-800">
+                {formatCLP(summary.totalCredit)}
+              </span>
             </div>
           </div>
+
+          {/* Fiados y Abonos (solo si existen en el período) */}
+          {(summary.totalFiadoSales > 0 || creditPaymentsSummary.total > 0) && (
+            <div className="space-y-1.5 border-t border-slate-100 pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-4">
+              {summary.totalFiadoSales > 0 && (
+                <div className="flex items-baseline justify-between gap-2 text-amber-800">
+                  <span className="text-sm font-bold">📒 Ventas Fiadas</span>
+                  <span className="text-xl font-black tabular-nums">
+                    {formatCLP(summary.totalFiadoSales)}
+                  </span>
+                </div>
+              )}
+              {creditPaymentsSummary.total > 0 && (
+                <div className="flex items-center justify-between text-xs text-emerald-800">
+                  <span className="font-semibold">
+                    Incluye {creditPaymentsSummary.count} abono(s) fiados
+                  </span>
+                  <span className="font-extrabold tabular-nums">
+                    +{formatCLP(creditPaymentsSummary.total)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Devoluciones de Garantías / Envases en el período */}
-      {unifiedDepositReturns.length > 0 && (
-        <section className="overflow-hidden rounded-xl border border-sky-200 bg-sky-50/60 shadow-2xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-200 px-4 py-3">
-            <div className="text-sm font-black text-sky-950">
-              ♻️ Devoluciones de Garantías / Envases (
-              {unifiedDepositReturns.length})
+      {/* Movimientos de Efectivo (F3) y Devoluciones de Garantías (F2) en el período */}
+      {unifiedCashMovements.length > 0 && (
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+            <div className="text-sm font-black text-slate-900">
+              💵 Movimientos de Efectivo y Devoluciones (
+              {unifiedCashMovements.length})
             </div>
-            <div className="text-xs font-extrabold text-sky-900 tabular-nums">
-              Total entregado en efectivo: -
-              {formatCLP(summary.depositReturnsTotal)} (
-              {summary.depositReturnsUnits} un.)
+            <div className="flex flex-wrap items-center gap-3 text-xs font-extrabold tabular-nums">
+              {summary.cashInTotal > 0 && (
+                <span className="text-emerald-700">
+                  Entradas: +{formatCLP(summary.cashInTotal)}
+                </span>
+              )}
+              {summary.cashOutTotal > 0 && (
+                <span className="text-rose-700">
+                  Salidas: -{formatCLP(summary.cashOutTotal)}
+                </span>
+              )}
+              {summary.depositReturnsTotal > 0 && (
+                <span className="text-sky-900">
+                  Devoluciones: -{formatCLP(summary.depositReturnsTotal)} (
+                  {summary.depositReturnsUnits} un.)
+                </span>
+              )}
             </div>
           </div>
-          <div className="divide-y divide-sky-200/70 bg-white">
-            {unifiedDepositReturns.map((ret) => (
-              <div
-                key={ret.clientMovementId}
-                className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
-              >
-                <div className="flex items-center gap-2.5">
-                  <span className="rounded bg-sky-100 px-2 py-0.5 text-[10px] font-extrabold text-sky-900">
-                    Devolución
-                  </span>
-                  <span className="font-bold text-slate-900">
-                    {ret.description}
-                  </span>
-                  <span className="text-slate-500 tabular-nums">
-                    {ret.quantity} un. · {formatDateTimeCL(ret.occurredAt)}
-                  </span>
-                  {ret.syncStatus !== "synced" && (
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
-                      Pendiente sync
+          <div className="divide-y divide-slate-200/70 bg-white">
+            {unifiedCashMovements.map((mov) => {
+              const isCashIn = mov.movementType === "cash_in";
+              const isCashOut = mov.movementType === "cash_out";
+              return (
+                <div
+                  key={mov.clientMovementId}
+                  className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    {isCashIn ? (
+                      <span className="rounded bg-emerald-100 px-2 py-0.5 text-[10px] font-extrabold text-emerald-900">
+                        Entrada
+                      </span>
+                    ) : isCashOut ? (
+                      <span className="rounded bg-rose-100 px-2 py-0.5 text-[10px] font-extrabold text-rose-900">
+                        Salida
+                      </span>
+                    ) : (
+                      <span className="rounded bg-sky-100 px-2 py-0.5 text-[10px] font-extrabold text-sky-900">
+                        Devolución
+                      </span>
+                    )}
+                    <span className="font-bold text-slate-900">
+                      {mov.description}
                     </span>
-                  )}
+                    <span className="text-slate-500 tabular-nums">
+                      {!isCashIn && !isCashOut ? `${mov.quantity} un. · ` : ""}
+                      {formatDateTimeCL(mov.occurredAt)}
+                    </span>
+                    {mov.syncStatus !== "synced" && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-900">
+                        Pendiente sync
+                      </span>
+                    )}
+                  </div>
+                  <span
+                    className={`text-sm font-black tabular-nums ${
+                      isCashIn ? "text-emerald-700" : "text-rose-700"
+                    }`}
+                  >
+                    {isCashIn ? "+" : "-"}
+                    {formatCLP(mov.amount)}
+                  </span>
                 </div>
-                <span className="text-sm font-black text-rose-700 tabular-nums">
-                  -{formatCLP(ret.amount)}
-                </span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
@@ -958,19 +1057,12 @@ export default function VentasPage() {
                                   const badgeClass =
                                     itemType === "DEPOSIT"
                                       ? "bg-sky-100 text-sky-900"
-                                      : itemType === "SERVICE"
-                                        ? "bg-violet-100 text-violet-900"
-                                        : "bg-amber-100 text-amber-900";
+                                      : "bg-amber-100 text-amber-900";
                                   return (
                                     <span
                                       className={`ml-2 inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-extrabold ${badgeClass}`}
                                     >
                                       {SALE_ITEM_TYPE_LABELS[itemType]}
-                                      {itemType === "SERVICE" &&
-                                        typeof item.commissionAmount ===
-                                          "number" &&
-                                        item.commissionAmount > 0 &&
-                                        ` · Com. ${formatCLP(item.commissionAmount)}`}
                                     </span>
                                   );
                                 })()}

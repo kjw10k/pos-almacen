@@ -9,7 +9,10 @@ interface UsePosKeyboardShortcutsParams {
   scannerFirst: boolean;
   completedSale: LocalSaleOutbox | null;
   mpPointModalOpen: boolean;
+  commonProductsEnabled: boolean;
   commonModalOpen: boolean;
+  cashMovementsEnabled: boolean;
+  cashMovementModalOpen: boolean;
   restockModal: RestockModalState | null;
   bulkModalProduct: LocalProduct | null;
   cart: CartLine[];
@@ -28,6 +31,8 @@ interface UsePosKeyboardShortcutsParams {
   mixedCashInputRef: RefObject<HTMLInputElement | null>;
   openCommonProductModal: () => void;
   closeCommonProductModal: () => void;
+  openCashMovementModal: () => void;
+  closeCashMovementModal: () => void;
   setRestockModal: (state: RestockModalState | null) => void;
   setBulkModalProduct: (product: LocalProduct | null) => void;
   setSearchQuery: (query: string) => void;
@@ -41,14 +46,17 @@ interface UsePosKeyboardShortcutsParams {
 }
 
 /**
- * Atajos de teclado de caja rápida: F1 (buscar), F2 (producto común), F4 (cobrar), +, -, Escape y Enter (post-venta).
- * F3 y F12 quedan libres.
+ * Atajos de teclado de caja rápida: F1 (buscar), F2 (producto común), F3 (entrada/salida efectivo), F4 (cobrar), +, -, Escape y Enter (post-venta).
+ * F12 queda libre.
  */
 export function usePosKeyboardShortcuts({
   scannerFirst,
   completedSale,
   mpPointModalOpen,
+  commonProductsEnabled,
   commonModalOpen,
+  cashMovementsEnabled,
+  cashMovementModalOpen,
   restockModal,
   bulkModalProduct,
   cart,
@@ -67,6 +75,8 @@ export function usePosKeyboardShortcuts({
   mixedCashInputRef,
   openCommonProductModal,
   closeCommonProductModal,
+  openCashMovementModal,
+  closeCashMovementModal,
   setRestockModal,
   setBulkModalProduct,
   setSearchQuery,
@@ -93,6 +103,14 @@ export function usePosKeyboardShortcuts({
         if (e.key === "Escape") {
           e.preventDefault();
           closeCommonProductModal();
+        }
+        return;
+      }
+
+      if (cashMovementModalOpen) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeCashMovementModal();
         }
         return;
       }
@@ -128,9 +146,27 @@ export function usePosKeyboardShortcuts({
         return;
       }
 
-      if (!e.altKey && !e.ctrlKey && !e.metaKey && e.key === "F2") {
+      if (
+        commonProductsEnabled &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.key === "F2"
+      ) {
         e.preventDefault();
         openCommonProductModal();
+        return;
+      }
+
+      if (
+        cashMovementsEnabled &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.key === "F3"
+      ) {
+        e.preventDefault();
+        openCashMovementModal();
         return;
       }
 
@@ -196,7 +232,10 @@ export function usePosKeyboardShortcuts({
     scannerFirst,
     completedSale,
     mpPointModalOpen,
+    commonProductsEnabled,
     commonModalOpen,
+    cashMovementsEnabled,
+    cashMovementModalOpen,
     restockModal,
     bulkModalProduct,
     cart,
@@ -215,6 +254,8 @@ export function usePosKeyboardShortcuts({
     mixedCashInputRef,
     openCommonProductModal,
     closeCommonProductModal,
+    openCashMovementModal,
+    closeCashMovementModal,
     setRestockModal,
     setBulkModalProduct,
     setSearchQuery,

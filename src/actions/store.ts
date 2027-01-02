@@ -9,7 +9,12 @@ import { stores } from "@/db/schema";
 import { getActiveStore, invalidateActiveStoreCache } from "@/db/store";
 import type { LocalStoreInfo } from "@/lib/offline/db";
 import type { QuickCommonItemPreset } from "@/lib/sale-item-types";
-import { serializeStoreForClient } from "@/lib/tenant";
+import {
+  FeatureDisabledError,
+  requireFeature,
+  requireTenant,
+  serializeStoreForClient,
+} from "@/lib/tenant";
 import {
   updateStoreSettingsSchema,
   type UpdateStoreSettingsInput,
@@ -104,7 +109,9 @@ export async function updateQuickCommonItemsAction(
   }
 
   try {
-    const active = await getActiveStore();
+    const tenant = await requireTenant();
+    requireFeature(tenant, "commonProducts");
+    const active = tenant.store;
     const nextModuleConfigs = {
       ...(active.moduleConfigs ?? {}),
       quickCommonItems: parsed.data,
@@ -128,6 +135,9 @@ export async function updateQuickCommonItemsAction(
 
     return { ok: true, data: serializeStoreForClient(updated) };
   } catch (err) {
+    if (err instanceof FeatureDisabledError) {
+      return { ok: false, error: "MODULE_DISABLED" };
+    }
     console.error("[updateQuickCommonItemsAction] Error:", err);
     return {
       ok: false,

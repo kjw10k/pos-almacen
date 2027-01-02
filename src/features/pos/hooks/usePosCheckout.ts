@@ -321,15 +321,6 @@ export function usePosCheckout({
                 unitPriceGross: line.unitPriceGross,
                 unitCostNetSnapshot:
                   commonType === "AD_HOC" ? (line.unitCostNet ?? null) : null,
-                commissionAmount:
-                  commonType === "SERVICE"
-                    ? Math.max(
-                        0,
-                        Math.round(
-                          (line.unitCommissionAmount ?? 0) * line.quantity
-                        )
-                      )
-                    : null,
                 departmentSnapshot: SALE_ITEM_DEFAULT_DEPARTMENTS[commonType],
               };
             }

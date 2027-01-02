@@ -59,14 +59,8 @@ type ProfitSummaryRow = {
   merchandise_covered_gross: string | number;
   total_cost_gross: string | number;
   catalog_without_cost_count: string | number;
-  ad_hoc_without_cost_gross: string | number;
-  ad_hoc_without_cost_count: string | number;
   deposit_sales_gross: string | number;
   deposit_units_count: string | number;
-  deposit_lines_count: string | number;
-  service_sales_gross: string | number;
-  service_commission_total: string | number;
-  service_lines_count: string | number;
   total_items_count: string | number;
 };
 
@@ -106,10 +100,14 @@ type CreditPaymentRow = {
   card_payments: string | number;
 };
 
-type DepositReturnRow = {
-  total_amount: string | number;
-  total_units: string | number;
-  returns_count: string | number;
+type CashMovementSummaryRow = {
+  deposit_return_amount: string | number;
+  deposit_return_units: string | number;
+  deposit_return_count: string | number;
+  cash_in_total: string | number;
+  cash_in_count: string | number;
+  cash_out_total: string | number;
+  cash_out_count: string | number;
 };
 
 const WEEKDAY_LABELS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
@@ -159,7 +157,7 @@ export async function GET(request: NextRequest) {
       weekdayRes,
       hourRes,
       creditPayRes,
-      depositReturnsRes,
+      cashMovementsRes,
     ] = await Promise.all([
       db.execute<SummaryRow>(sql`
         SELECT
@@ -182,14 +180,8 @@ export async function GET(request: NextRequest) {
           COALESCE(SUM(CASE WHEN si.item_type = 'CATALOG' OR (si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NOT NULL) THEN si.line_total_gross ELSE 0 END), 0)::bigint AS merchandise_covered_gross,
           COALESCE(SUM(CASE WHEN si.item_type = 'CATALOG' OR (si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NOT NULL) THEN ROUND(COALESCE(si.unit_cost_net_snapshot, 0) * 1.19 * si.quantity) ELSE 0 END), 0)::bigint AS total_cost_gross,
           COUNT(*) FILTER (WHERE si.item_type = 'CATALOG' AND (si.unit_cost_net_snapshot IS NULL OR si.unit_cost_net_snapshot <= 0))::int AS catalog_without_cost_count,
-          COALESCE(SUM(CASE WHEN si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL THEN si.line_total_gross ELSE 0 END), 0)::bigint AS ad_hoc_without_cost_gross,
-          COUNT(*) FILTER (WHERE si.item_type = 'AD_HOC' AND si.unit_cost_net_snapshot IS NULL)::int AS ad_hoc_without_cost_count,
           COALESCE(SUM(CASE WHEN si.item_type = 'DEPOSIT' THEN si.line_total_gross ELSE 0 END), 0)::bigint AS deposit_sales_gross,
           COALESCE(SUM(CASE WHEN si.item_type = 'DEPOSIT' THEN si.quantity ELSE 0 END), 0)::numeric(12, 3) AS deposit_units_count,
-          COUNT(*) FILTER (WHERE si.item_type = 'DEPOSIT')::int AS deposit_lines_count,
-          COALESCE(SUM(CASE WHEN si.item_type = 'SERVICE' THEN si.line_total_gross ELSE 0 END), 0)::bigint AS service_sales_gross,
-          COALESCE(SUM(CASE WHEN si.item_type = 'SERVICE' THEN COALESCE(si.commission_amount, 0) ELSE 0 END), 0)::bigint AS service_commission_total,
-          COUNT(*) FILTER (WHERE si.item_type = 'SERVICE')::int AS service_lines_count,
           COUNT(*) FILTER (WHERE si.item_type IN ('CATALOG', 'AD_HOC'))::int AS total_items_count
         FROM sale_items si
         INNER JOIN sales s ON s.id = si.sale_id
@@ -301,14 +293,17 @@ export async function GET(request: NextRequest) {
           AND created_at < ${rangeEnd}
       `),
 
-      db.execute<DepositReturnRow>(sql`
+      db.execute<CashMovementSummaryRow>(sql`
         SELECT
-          COALESCE(SUM(amount), 0)::bigint AS total_amount,
-          COALESCE(SUM(quantity), 0)::bigint AS total_units,
-          COUNT(*)::int AS returns_count
+          COALESCE(SUM(amount) FILTER (WHERE movement_type = 'deposit_return'), 0)::bigint AS deposit_return_amount,
+          COALESCE(SUM(quantity) FILTER (WHERE movement_type = 'deposit_return'), 0)::bigint AS deposit_return_units,
+          COUNT(*) FILTER (WHERE movement_type = 'deposit_return')::int AS deposit_return_count,
+          COALESCE(SUM(amount) FILTER (WHERE movement_type = 'cash_in'), 0)::bigint AS cash_in_total,
+          COUNT(*) FILTER (WHERE movement_type = 'cash_in')::int AS cash_in_count,
+          COALESCE(SUM(amount) FILTER (WHERE movement_type = 'cash_out'), 0)::bigint AS cash_out_total,
+          COUNT(*) FILTER (WHERE movement_type = 'cash_out')::int AS cash_out_count
         FROM cash_movements
         WHERE store_id = ${store.id}::uuid
-          AND movement_type = 'deposit_return'
           AND occurred_at >= ${rangeStart}
           AND occurred_at < ${rangeEnd}
       `),
@@ -317,7 +312,7 @@ export async function GET(request: NextRequest) {
     const summary = summaryRes.rows[0];
     const profitRow = profitRes.rows[0];
     const creditPay = creditPayRes.rows[0];
-    const depositReturnRow = depositReturnsRes.rows[0];
+    const cashMovRow = cashMovementsRes.rows[0];
 
     const salesCount = Number(summary?.sales_count ?? 0);
     const totalSalesGross = Number(summary?.total_sales_gross ?? 0);
@@ -329,19 +324,12 @@ export async function GET(request: NextRequest) {
       profitRow?.merchandise_covered_gross ?? 0
     );
     const totalCostGross = Number(profitRow?.total_cost_gross ?? 0);
-    const serviceCommissionTotal = Number(
-      profitRow?.service_commission_total ?? 0
-    );
     const merchandiseProfit = merchandiseCoveredGross - totalCostGross;
-    const estimatedProfit = merchandiseProfit + serviceCommissionTotal;
+    const estimatedProfit = merchandiseProfit;
     const profitMarginPercent =
       merchandiseCoveredGross > 0
         ? Math.round((merchandiseProfit / merchandiseCoveredGross) * 1000) / 10
         : 0;
-    const profitCoveragePercent =
-      merchandiseSalesGross > 0
-        ? Math.round((merchandiseCoveredGross / merchandiseSalesGross) * 100)
-        : 100;
     const averageTicket =
       salesCount > 0 ? Math.round(totalSalesGross / salesCount) : 0;
 
@@ -440,7 +428,6 @@ export async function GET(request: NextRequest) {
           totalSalesNet,
           merchandiseSalesGross,
           merchandiseCoveredGross,
-          profitCoveragePercent,
           totalCostGross,
           estimatedProfit,
           profitMarginPercent,
@@ -451,26 +438,25 @@ export async function GET(request: NextRequest) {
           creditSalesTotal: Number(summary?.credit_sales_total ?? 0),
           creditPaymentsTotal: Number(creditPay?.total_payments ?? 0),
           itemsWithoutCost: Number(profitRow?.catalog_without_cost_count ?? 0),
-          adHocWithoutCostGross: Number(
-            profitRow?.ad_hoc_without_cost_gross ?? 0
-          ),
-          adHocWithoutCostCount: Number(
-            profitRow?.ad_hoc_without_cost_count ?? 0
-          ),
           depositSalesGross: Number(profitRow?.deposit_sales_gross ?? 0),
           depositUnitsCount:
             Math.round(Number(profitRow?.deposit_units_count ?? 0) * 1000) /
             1000,
-          depositLinesCount: Number(profitRow?.deposit_lines_count ?? 0),
-          depositReturnsGross: Number(depositReturnRow?.total_amount ?? 0),
-          depositReturnsUnitsCount: Number(depositReturnRow?.total_units ?? 0),
-          depositReturnsCount: Number(depositReturnRow?.returns_count ?? 0),
+          depositReturnsGross: Number(cashMovRow?.deposit_return_amount ?? 0),
+          depositReturnsUnitsCount: Number(
+            cashMovRow?.deposit_return_units ?? 0
+          ),
+          depositReturnsCount: Number(cashMovRow?.deposit_return_count ?? 0),
           depositNetBalanceGross:
             Number(profitRow?.deposit_sales_gross ?? 0) -
-            Number(depositReturnRow?.total_amount ?? 0),
-          serviceSalesGross: Number(profitRow?.service_sales_gross ?? 0),
-          serviceCommissionTotal,
-          serviceLinesCount: Number(profitRow?.service_lines_count ?? 0),
+            Number(cashMovRow?.deposit_return_amount ?? 0),
+          cashInTotal: Number(cashMovRow?.cash_in_total ?? 0),
+          cashInCount: Number(cashMovRow?.cash_in_count ?? 0),
+          cashOutTotal: Number(cashMovRow?.cash_out_total ?? 0),
+          cashOutCount: Number(cashMovRow?.cash_out_count ?? 0),
+          cashMovementsNet:
+            Number(cashMovRow?.cash_in_total ?? 0) -
+            Number(cashMovRow?.cash_out_total ?? 0),
           totalItemsCount: Number(profitRow?.total_items_count ?? 0),
         },
         byDepartment,

@@ -14,7 +14,6 @@ export interface AnalyticsData {
     totalSalesNet: number;
     merchandiseSalesGross: number;
     merchandiseCoveredGross: number;
-    profitCoveragePercent: number;
     totalCostGross: number;
     estimatedProfit: number;
     profitMarginPercent: number;
@@ -25,18 +24,17 @@ export interface AnalyticsData {
     creditSalesTotal: number;
     creditPaymentsTotal: number;
     itemsWithoutCost: number;
-    adHocWithoutCostGross: number;
-    adHocWithoutCostCount: number;
     depositSalesGross: number;
     depositUnitsCount: number;
-    depositLinesCount: number;
     depositReturnsGross: number;
     depositReturnsUnitsCount: number;
     depositReturnsCount: number;
     depositNetBalanceGross: number;
-    serviceSalesGross: number;
-    serviceCommissionTotal: number;
-    serviceLinesCount: number;
+    cashInTotal: number;
+    cashInCount: number;
+    cashOutTotal: number;
+    cashOutCount: number;
+    cashMovementsNet: number;
     totalItemsCount: number;
   };
   byDepartment: Array<{
@@ -150,14 +148,8 @@ export async function computeLocalAnalytics(
   let cardSalesTotal = 0;
   let creditSalesTotal = 0;
   let itemsWithoutCost = 0;
-  let adHocWithoutCostGross = 0;
-  let adHocWithoutCostCount = 0;
   let depositSalesGross = 0;
   let depositUnitsCount = 0;
-  let depositLinesCount = 0;
-  let serviceSalesGross = 0;
-  let serviceCommissionTotal = 0;
-  let serviceLinesCount = 0;
   let totalItemsCount = 0;
 
   const deptAcc = new Map<
@@ -232,14 +224,6 @@ export async function computeLocalAnalytics(
       if (itemType === "DEPOSIT") {
         depositSalesGross += item.lineTotalGross;
         depositUnitsCount += item.quantity;
-        depositLinesCount += 1;
-        continue;
-      }
-
-      if (itemType === "SERVICE") {
-        serviceSalesGross += item.lineTotalGross;
-        serviceCommissionTotal += Math.max(0, item.commissionAmount ?? 0);
-        serviceLinesCount += 1;
         continue;
       }
 
@@ -254,10 +238,7 @@ export async function computeLocalAnalytics(
       merchandiseSalesGross += item.lineTotalGross;
       totalItemsCount += 1;
 
-      if (isAdHocUnknownCost) {
-        adHocWithoutCostGross += item.lineTotalGross;
-        adHocWithoutCostCount += 1;
-      } else {
+      if (!isAdHocUnknownCost) {
         merchandiseCoveredGross += item.lineTotalGross;
         totalCostGross += lineCostGross;
         if (
@@ -344,27 +325,35 @@ export async function computeLocalAnalytics(
   let depositReturnsGross = 0;
   let depositReturnsUnitsCount = 0;
   let depositReturnsCount = 0;
+  let cashInTotal = 0;
+  let cashInCount = 0;
+  let cashOutTotal = 0;
+  let cashOutCount = 0;
   for (const mov of allCashMovements) {
     if (mov.syncStatus === "conflict") continue;
-    if (mov.movementType !== "deposit_return") continue;
     const movDate = toChileDateString(mov.occurredAt);
     if (!movDate || movDate < fromDate || movDate > toDate) continue;
-    depositReturnsGross += mov.amount;
-    depositReturnsUnitsCount += mov.quantity;
-    depositReturnsCount += 1;
+    if (mov.movementType === "cash_in") {
+      cashInTotal += mov.amount;
+      cashInCount += 1;
+    } else if (mov.movementType === "cash_out") {
+      cashOutTotal += mov.amount;
+      cashOutCount += 1;
+    } else {
+      depositReturnsGross += mov.amount;
+      depositReturnsUnitsCount += mov.quantity;
+      depositReturnsCount += 1;
+    }
   }
   const depositNetBalanceGross = depositSalesGross - depositReturnsGross;
+  const cashMovementsNet = cashInTotal - cashOutTotal;
 
   const merchandiseProfit = merchandiseCoveredGross - totalCostGross;
-  const estimatedProfit = merchandiseProfit + serviceCommissionTotal;
+  const estimatedProfit = merchandiseProfit;
   const profitMarginPercent =
     merchandiseCoveredGross > 0
       ? Math.round((merchandiseProfit / merchandiseCoveredGross) * 1000) / 10
       : 0;
-  const profitCoveragePercent =
-    merchandiseSalesGross > 0
-      ? Math.round((merchandiseCoveredGross / merchandiseSalesGross) * 100)
-      : 100;
   const averageTicket =
     salesCount > 0 ? Math.round(totalSalesGross / salesCount) : 0;
 
@@ -432,7 +421,6 @@ export async function computeLocalAnalytics(
       totalSalesNet,
       merchandiseSalesGross,
       merchandiseCoveredGross,
-      profitCoveragePercent,
       totalCostGross,
       estimatedProfit,
       profitMarginPercent,
@@ -443,18 +431,17 @@ export async function computeLocalAnalytics(
       creditSalesTotal,
       creditPaymentsTotal,
       itemsWithoutCost,
-      adHocWithoutCostGross,
-      adHocWithoutCostCount,
       depositSalesGross,
       depositUnitsCount: Math.round(depositUnitsCount * 1000) / 1000,
-      depositLinesCount,
       depositReturnsGross,
       depositReturnsUnitsCount,
       depositReturnsCount,
       depositNetBalanceGross,
-      serviceSalesGross,
-      serviceCommissionTotal,
-      serviceLinesCount,
+      cashInTotal,
+      cashInCount,
+      cashOutTotal,
+      cashOutCount,
+      cashMovementsNet,
       totalItemsCount,
     },
     byDepartment,

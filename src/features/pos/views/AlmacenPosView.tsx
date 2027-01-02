@@ -2,6 +2,7 @@
 
 import {
   ArrowLeftRight,
+  ArrowUpDown,
   Banknote,
   Barcode,
   BookUser,
@@ -36,6 +37,7 @@ import {
   SALE_ITEM_TYPE_LABELS,
 } from "@/lib/sale-item-types";
 import { BulkWeightModal } from "../components/BulkWeightModal";
+import { CashMovementModal } from "../components/CashMovementModal";
 import { CommonProductModal } from "../components/CommonProductModal";
 import { CompletedSaleModal } from "../components/CompletedSaleModal";
 import { QuickRestockModal } from "../components/QuickRestockModal";
@@ -315,21 +317,47 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={cart.openCommonProductModal}
-              title="Agregar un producto común sin inventario (F2)"
-              className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-amber-300 bg-amber-50 px-3.5 text-sm font-extrabold text-amber-950 hover:border-amber-500 hover:bg-amber-100 active:bg-amber-200 sm:h-20 sm:px-4 sm:text-base"
-            >
-              <Tag className="h-5 w-5 shrink-0 text-amber-700" aria-hidden="true" />
-              <span className="hidden xl:inline">Común</span>
-              <span className="hidden rounded-md border border-amber-400/70 bg-white px-1.5 py-0.5 font-mono text-xs font-extrabold text-amber-900 sm:inline">
-                F2
-              </span>
-              <span className="sr-only xl:hidden">
-                Agregar producto común (F2)
-              </span>
-            </button>
+            {features.commonProducts && (
+              <button
+                type="button"
+                onClick={cart.openCommonProductModal}
+                title="Agregar un producto común sin inventario (F2)"
+                className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-amber-300 bg-amber-50 px-3.5 text-sm font-extrabold text-amber-950 hover:border-amber-500 hover:bg-amber-100 active:bg-amber-200 sm:h-20 sm:px-4 sm:text-base"
+              >
+                <Tag
+                  className="h-5 w-5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span className="hidden xl:inline">Común</span>
+                <span className="hidden rounded-md border border-amber-400/70 bg-white px-1.5 py-0.5 font-mono text-xs font-extrabold text-amber-900 sm:inline">
+                  F2
+                </span>
+                <span className="sr-only xl:hidden">
+                  Agregar producto común (F2)
+                </span>
+              </button>
+            )}
+
+            {features.cashMovements && (
+              <button
+                type="button"
+                onClick={engine.openCashMovementModal}
+                title="Registrar entrada o salida de efectivo (F3)"
+                className="flex h-16 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-2xl border-[3px] border-violet-300 bg-violet-50 px-3.5 text-sm font-extrabold text-violet-950 hover:border-violet-500 hover:bg-violet-100 active:bg-violet-200 sm:h-20 sm:px-4 sm:text-base"
+              >
+                <ArrowUpDown
+                  className="h-5 w-5 shrink-0 text-violet-700"
+                  aria-hidden="true"
+                />
+                <span className="hidden xl:inline">Efectivo</span>
+                <span className="hidden rounded-md border border-violet-400/70 bg-white px-1.5 py-0.5 font-mono text-xs font-extrabold text-violet-900 sm:inline">
+                  F3
+                </span>
+                <span className="sr-only xl:hidden">
+                  Entrada o salida de efectivo (F3)
+                </span>
+              </button>
+            )}
 
             {features.barcodeCamera && (
               <button
@@ -355,9 +383,16 @@ export function AlmacenPosView({ engine }: PosViewProps) {
               <span>
                 <kbd className={kbdClass}>F1</kbd> Buscar
               </span>
-              <span>
-                <kbd className={kbdClass}>F2</kbd> Producto común
-              </span>
+              {features.commonProducts && (
+                <span>
+                  <kbd className={kbdClass}>F2</kbd> Producto común
+                </span>
+              )}
+              {features.cashMovements && (
+                <span>
+                  <kbd className={kbdClass}>F3</kbd> Efectivo
+                </span>
+              )}
               <span>
                 <kbd className={kbdClass}>+</kbd>{" "}
                 <kbd className={kbdClass}>-</kbd> Cantidad
@@ -525,9 +560,7 @@ export function AlmacenPosView({ engine }: PosViewProps) {
                           const badgeClass =
                             itemType === "DEPOSIT"
                               ? "bg-sky-100 text-sky-900"
-                              : itemType === "SERVICE"
-                                ? "bg-violet-100 text-violet-900"
-                                : "bg-amber-100 text-amber-900";
+                              : "bg-amber-100 text-amber-900";
                           return (
                             <span
                               className={`rounded-md px-2 py-0.5 text-xs font-extrabold ${badgeClass}`}
@@ -1268,13 +1301,24 @@ export function AlmacenPosView({ engine }: PosViewProps) {
       )}
 
       {/* Modal rápido de Producto Común / Devolución de Garantía (F2) */}
-      <CommonProductModal
-        open={cart.commonModalOpen}
-        quickItems={storeConfig.moduleConfigs.quickCommonItems}
-        onClose={cart.closeCommonProductModal}
-        onConfirm={cart.addCommonProductToCart}
-        onReturnDeposit={engine.handleReturnDeposit}
-      />
+      {features.commonProducts && (
+        <CommonProductModal
+          open={cart.commonModalOpen}
+          quickItems={storeConfig.moduleConfigs.quickCommonItems}
+          onClose={cart.closeCommonProductModal}
+          onConfirm={cart.addCommonProductToCart}
+          onReturnDeposit={engine.handleReturnDeposit}
+        />
+      )}
+
+      {/* Modal de Entrada / Salida de Efectivo (F3) */}
+      {features.cashMovements && (
+        <CashMovementModal
+          open={engine.cashMovementModalOpen}
+          onClose={engine.closeCashMovementModal}
+          onConfirm={engine.handleRecordCashMovement}
+        />
+      )}
 
       {/* Escáner de código de barras con cámara trasera (funciona 100% offline sobre Dexie.js) */}
       {features.barcodeCamera && (

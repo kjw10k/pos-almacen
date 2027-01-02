@@ -2,24 +2,38 @@ export const SALE_ITEM_TYPES = [
   "CATALOG",
   "AD_HOC",
   "DEPOSIT",
-  "SERVICE",
 ] as const;
+
+export const MAX_COMMON_ITEM_PRICE_CLP = 50_000_000;
+export const MAX_COMMON_ITEM_QTY = 10_000;
 
 export type SaleItemType = (typeof SALE_ITEM_TYPES)[number];
 export type CommonSaleItemType = Exclude<SaleItemType, "CATALOG">;
+
+export const CASH_MOVEMENT_TYPES = [
+  "deposit_return",
+  "cash_in",
+  "cash_out",
+] as const;
+
+export type CashMovementType = (typeof CASH_MOVEMENT_TYPES)[number];
+
+export const CASH_MOVEMENT_TYPE_LABELS: Record<CashMovementType, string> = {
+  deposit_return: "Devolución garantía",
+  cash_in: "Entrada de efectivo",
+  cash_out: "Salida de efectivo",
+};
 
 export const SALE_ITEM_TYPE_LABELS: Record<SaleItemType, string> = {
   CATALOG: "Catálogo",
   AD_HOC: "Vario",
   DEPOSIT: "Envase",
-  SERVICE: "Servicio",
 };
 
 export const SALE_ITEM_DEFAULT_DEPARTMENTS: Record<CommonSaleItemType, string> =
   {
     AD_HOC: "Productos Varios",
     DEPOSIT: "Envases Retornables",
-    SERVICE: "Recargas y Servicios",
   };
 
 export function isSaleItemType(value: unknown): value is SaleItemType {
@@ -46,7 +60,6 @@ export interface QuickCommonItemPreset {
   description: string;
   itemType: CommonSaleItemType;
   fixedPriceGross: number | null;
-  defaultCommissionPercent?: number | null;
 }
 
 export function buildQuickCommonItemLabel(
@@ -84,13 +97,5 @@ export const DEFAULT_QUICK_COMMON_ITEMS: readonly QuickCommonItemPreset[] = [
     description: "Bolsa",
     itemType: "AD_HOC",
     fixedPriceGross: 100,
-  },
-  {
-    id: "recarga",
-    label: "Recarga de cuenta",
-    description: "Recarga de cuenta",
-    itemType: "SERVICE",
-    fixedPriceGross: null,
-    defaultCommissionPercent: 4,
   },
 ];

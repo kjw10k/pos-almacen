@@ -19,6 +19,8 @@ export const STORE_FEATURE_KEYS = [
   "familyPriceAlerts",
   "analyticsAdvanced",
   "barcodeCamera",
+  "commonProducts",
+  "cashMovements",
 ] as const;
 
 export type StoreFeatureKey = (typeof STORE_FEATURE_KEYS)[number];
@@ -86,6 +88,18 @@ export const STORE_FEATURE_META: Record<
       "Lectura de códigos EAN con cámara trasera y sugerencia automática de nombres.",
     category: "caja",
   },
+  commonProducts: {
+    label: "Producto Común y Envases",
+    description:
+      "Cobro rápido de productos varios y envases retornables (con devolución de garantía) en Caja (F2).",
+    category: "caja",
+  },
+  cashMovements: {
+    label: "Entradas y Salidas de Efectivo",
+    description:
+      "Registro rápido en Caja (F3) de ingresos o egresos de efectivo con contexto (recargas, retiros, caja chica, pagos menores).",
+    category: "caja",
+  },
 };
 
 export const businessTypeSchema = z
@@ -113,6 +127,8 @@ export const featureOverridesInputSchema = z
     familyPriceAlerts: z.boolean().optional(),
     analyticsAdvanced: z.boolean().optional(),
     barcodeCamera: z.boolean().optional(),
+    commonProducts: z.boolean().optional(),
+    cashMovements: z.boolean().optional(),
   })
   .strict();
 
@@ -126,6 +142,8 @@ const featureOverridesParseSchema = z.object({
   familyPriceAlerts: z.boolean().optional(),
   analyticsAdvanced: z.boolean().optional(),
   barcodeCamera: z.boolean().optional(),
+  commonProducts: z.boolean().optional(),
+  cashMovements: z.boolean().optional(),
 });
 
 export type StoreFeatureOverrides = z.infer<typeof featureOverridesInputSchema>;
@@ -172,15 +190,8 @@ export const quickCommonItemPresetSchema = z.object({
   id: z.string().trim().min(1).max(60),
   label: z.string().trim().min(1).max(60),
   description: z.string().trim().min(1).max(120),
-  itemType: z.enum(["AD_HOC", "DEPOSIT", "SERVICE"]),
+  itemType: z.enum(["AD_HOC", "DEPOSIT"]),
   fixedPriceGross: z.number().int().min(1).max(10_000_000).nullable(),
-  defaultCommissionPercent: z
-    .number()
-    .int()
-    .min(0)
-    .max(100)
-    .nullable()
-    .optional(),
 });
 
 /**
@@ -302,6 +313,8 @@ export const VERTICAL_PRESETS: Record<BusinessType, VerticalPreset> = {
       familyPriceAlerts: true,
       analyticsAdvanced: true,
       barcodeCamera: true,
+      commonProducts: true,
+      cashMovements: true,
     },
     defaultModuleConfigs: {
       defaultTargetMarginPercent: 30,
@@ -444,6 +457,12 @@ export function resolveStoreConfig(
       : {}),
     ...(featureOverrides.barcodeCamera !== undefined
       ? { barcodeCamera: featureOverrides.barcodeCamera }
+      : {}),
+    ...(featureOverrides.commonProducts !== undefined
+      ? { commonProducts: featureOverrides.commonProducts }
+      : {}),
+    ...(featureOverrides.cashMovements !== undefined
+      ? { cashMovements: featureOverrides.cashMovements }
       : {}),
   };
 

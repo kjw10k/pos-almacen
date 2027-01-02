@@ -82,13 +82,6 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
           item.unitCostNet >= 0
             ? item.unitCostNet
             : null;
-        const unitCommissionAmount =
-          itemType === "SERVICE" &&
-          typeof item.unitCommissionAmount === "number" &&
-          Number.isInteger(item.unitCommissionAmount) &&
-          item.unitCommissionAmount >= 0
-            ? item.unitCommissionAmount
-            : null;
         seenLineKeys.add(rawKey);
         validLines.push({
           lineKey: rawKey,
@@ -98,7 +91,6 @@ export function readDraftCartFromStorage(storeId: string): CartLine[] {
           barcode: null,
           unitPriceGross,
           unitCostNet,
-          unitCommissionAmount,
           quantity: normalizedQty,
           isBulk: false,
           unlimitedStock: true,

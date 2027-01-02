@@ -12,7 +12,6 @@ export interface CartLine {
   barcode: string | null;
   unitPriceGross: number;
   unitCostNet?: number | null;
-  unitCommissionAmount?: number | null;
   quantity: number;
   isBulk: boolean;
   unlimitedStock: boolean;

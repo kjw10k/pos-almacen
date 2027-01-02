@@ -665,8 +665,6 @@ async function pushPendingSalesFIFO(): Promise<{
                   : itemType === "AD_HOC"
                     ? (item.unitCostNetSnapshot ?? null)
                     : null,
-              commissionAmount:
-                itemType === "SERVICE" ? (item.commissionAmount ?? 0) : null,
             };
           }),
         }),
@@ -728,12 +726,17 @@ async function pushPendingSalesFIFO(): Promise<{
       if (response.status === 400 || response.status === 422) {
         const body = (await response.json().catch(() => null)) as {
           error?: string;
+          details?: Array<{ path?: string; message?: string }>;
         } | null;
+        const firstDetail = body?.details?.[0]?.message;
+        const composedError = firstDetail
+          ? `${body?.error || "Datos de venta inválidos"}: ${firstDetail}`
+          : body?.error ||
+            `Error de validación del servidor (HTTP ${response.status}).`;
         await posDb.salesOutbox.update(sale.clientSaleId, {
           syncStatus: "conflict",
           retryCount: sale.retryCount + 1,
-          lastError:
-            body?.error || `Error de validación del servidor (HTTP ${response.status}).`,
+          lastError: composedError,
         });
         continue;
       }
@@ -828,6 +831,24 @@ async function pushPendingCashMovementsFIFO(): Promise<{
         });
         handleUnauthorizedSession();
         return { networkFailed: true, pushedCount };
+      }
+
+      if (response.status === 403) {
+        const errBody = (await response.json().catch(() => null)) as {
+          error?: string;
+          module?: string;
+          message?: string;
+        } | null;
+        await posDb.cashMovementsOutbox.update(mov.clientMovementId, {
+          syncStatus: "conflict",
+          retryCount: mov.retryCount + 1,
+          lastError:
+            errBody?.message ||
+            (errBody?.module
+              ? `Módulo desactivado (${errBody.module}): esta devolución no puede sincronizarse hasta reactivar el módulo.`
+              : "Operación bloqueada: módulo desactivado para este local (HTTP 403)."),
+        });
+        continue;
       }
 
       if (
@@ -1164,6 +1185,16 @@ export async function retryConflictSale(clientSaleId: string): Promise<boolean> 
   });
 
   return runSyncCycle({ forceUnlimitedFlags: true });
+}
+
+/**
+ * Descarta una venta en conflicto no recuperable (ej. error de validación 400 o prueba inválida)
+ * eliminándola de salesOutbox local.
+ */
+export async function discardConflictSale(clientSaleId: string): Promise<void> {
+  const existing = await posDb.salesOutbox.get(clientSaleId);
+  if (!existing || existing.syncStatus !== "conflict") return;
+  await posDb.salesOutbox.delete(clientSaleId);
 }
 
 /**

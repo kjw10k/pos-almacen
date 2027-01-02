@@ -16,6 +16,10 @@ import {
   type LocalProduct,
   type LocalStoreInfo,
 } from "@/lib/offline/db";
+import {
+  MAX_COMMON_ITEM_PRICE_CLP,
+  MAX_COMMON_ITEM_QTY,
+} from "@/lib/sale-item-types";
 import { generateUUID } from "@/lib/uuid";
 import type { CommonProductConfirmInput } from "../components/CommonProductModal";
 import type { CartLine } from "../types";
@@ -167,12 +171,33 @@ export function usePosCart({
         flashFeedback("error", "Ingresa un nombre o descripción.");
         return;
       }
-      if (!Number.isInteger(cleanPrice) || cleanPrice < 1) {
-        flashFeedback("error", "El precio debe ser al menos $1 CLP.");
+      if (
+        !Number.isInteger(cleanPrice) ||
+        cleanPrice < 1 ||
+        cleanPrice > MAX_COMMON_ITEM_PRICE_CLP
+      ) {
+        flashFeedback(
+          "error",
+          `El precio debe estar entre $1 y ${formatCLP(MAX_COMMON_ITEM_PRICE_CLP)}.`
+        );
         return;
       }
-      if (!Number.isInteger(cleanQty) || cleanQty < 1) {
-        flashFeedback("error", "La cantidad debe ser un entero mayor a 0.");
+      if (
+        !Number.isInteger(cleanQty) ||
+        cleanQty < 1 ||
+        cleanQty > MAX_COMMON_ITEM_QTY
+      ) {
+        flashFeedback(
+          "error",
+          `La cantidad debe ser un entero entre 1 y ${MAX_COMMON_ITEM_QTY.toLocaleString("es-CL")}.`
+        );
+        return;
+      }
+      if (cleanPrice * cleanQty > MAX_COMMON_ITEM_PRICE_CLP) {
+        flashFeedback(
+          "error",
+          `El subtotal máximo por línea es ${formatCLP(MAX_COMMON_ITEM_PRICE_CLP)}.`
+        );
         return;
       }
 
@@ -188,10 +213,6 @@ export function usePosCart({
           unitPriceGross: cleanPrice,
           unitCostNet:
             input.itemType === "AD_HOC" ? input.unitCostNet : null,
-          unitCommissionAmount:
-            input.itemType === "SERVICE"
-              ? Math.max(0, Math.round(input.unitCommissionAmount ?? 0))
-              : null,
           quantity: cleanQty,
           isBulk: false,
           unlimitedStock: true,
@@ -384,6 +405,16 @@ export function usePosCart({
         }
         if (nextQuantity <= 0) {
           setCart((prev) => prev.filter((l) => l.lineKey !== lineKey));
+          return;
+        }
+        if (
+          nextQuantity > MAX_COMMON_ITEM_QTY ||
+          currentLine.unitPriceGross * nextQuantity > MAX_COMMON_ITEM_PRICE_CLP
+        ) {
+          flashFeedback(
+            "error",
+            `Límite máximo excedido (máx. ${MAX_COMMON_ITEM_QTY.toLocaleString("es-CL")} un. y ${formatCLP(MAX_COMMON_ITEM_PRICE_CLP)} por línea).`
+          );
           return;
         }
         setCart((prev) =>

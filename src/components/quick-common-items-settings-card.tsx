@@ -9,7 +9,6 @@ import {
   Recycle,
   RotateCcw,
   Save,
-  Smartphone,
   Tag,
   Trash2,
   X,
@@ -23,7 +22,6 @@ import {
   buildQuickCommonItemLabel,
   DEFAULT_QUICK_COMMON_ITEMS,
   SALE_ITEM_TYPE_LABELS,
-  type CommonSaleItemType,
   type QuickCommonItemPreset,
 } from "@/lib/sale-item-types";
 import { generateUUID } from "@/lib/uuid";
@@ -45,11 +43,10 @@ export function QuickCommonItemsSettingsCard({
     ...DEFAULT_QUICK_COMMON_ITEMS,
   ]);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [formType, setFormType] = useState<CommonSaleItemType>("DEPOSIT");
+  const [formType, setFormType] = useState<"AD_HOC" | "DEPOSIT">("DEPOSIT");
   const [formDescription, setFormDescription] = useState("");
   const [formPriceMode, setFormPriceMode] = useState<"fixed" | "open">("fixed");
   const [formPriceInput, setFormPriceInput] = useState("");
-  const [formCommissionPct, setFormCommissionPct] = useState("4");
 
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -72,12 +69,11 @@ export function QuickCommonItemsSettingsCard({
     setFormDescription("");
     setFormPriceMode("fixed");
     setFormPriceInput("");
-    setFormCommissionPct("4");
   }
 
   function handleStartEdit(preset: QuickCommonItemPreset) {
     setEditingId(preset.id);
-    setFormType(preset.itemType);
+    setFormType(preset.itemType === "DEPOSIT" ? "DEPOSIT" : "AD_HOC");
     setFormDescription(preset.description);
     if (preset.fixedPriceGross !== null) {
       setFormPriceMode("fixed");
@@ -86,12 +82,6 @@ export function QuickCommonItemsSettingsCard({
       setFormPriceMode("open");
       setFormPriceInput("");
     }
-    setFormCommissionPct(
-      preset.defaultCommissionPercent !== null &&
-        preset.defaultCommissionPercent !== undefined
-        ? String(preset.defaultCommissionPercent)
-        : "4"
-    );
     setFeedback(null);
   }
 
@@ -122,17 +112,6 @@ export function QuickCommonItemsSettingsCard({
       fixedPriceGross = parsed;
     }
 
-    const commissionPct =
-      formType === "SERVICE"
-        ? Math.min(
-            100,
-            Math.max(
-              0,
-              Number.parseInt(formCommissionPct.replace(/[^\d]/g, "") || "0", 10)
-            )
-          )
-        : null;
-
     if (!editingId && items.length >= MAX_QUICK_ITEMS) {
       setFeedback({
         type: "error",
@@ -147,9 +126,6 @@ export function QuickCommonItemsSettingsCard({
       description: cleanDesc,
       itemType: formType,
       fixedPriceGross,
-      ...(formType === "SERVICE"
-        ? { defaultCommissionPercent: commissionPct }
-        : {}),
     };
 
     userEditedRef.current = true;
@@ -240,7 +216,7 @@ export function QuickCommonItemsSettingsCard({
               Accesos Rápidos de Producto Común (Caja · F2)
             </h2>
             <p className="text-xs text-slate-500">
-              Configura botones de 1 clic para envases, bolsas o recargas. Se
+              Configura botones de 1 clic para envases o productos varios. Se
               sincronizan offline en Caja.
             </p>
           </div>
@@ -305,9 +281,7 @@ export function QuickCommonItemsSettingsCard({
                 const badgeClass =
                   preset.itemType === "DEPOSIT"
                     ? "bg-sky-100 text-sky-900"
-                    : preset.itemType === "SERVICE"
-                      ? "bg-violet-100 text-violet-900"
-                      : "bg-amber-100 text-amber-900";
+                    : "bg-amber-100 text-amber-900";
                 const isEditing = editingId === preset.id;
                 return (
                   <li
@@ -324,8 +298,6 @@ export function QuickCommonItemsSettingsCard({
                       >
                         {preset.itemType === "DEPOSIT" ? (
                           <Recycle className="h-3 w-3" />
-                        ) : preset.itemType === "SERVICE" ? (
-                          <Smartphone className="h-3 w-3" />
                         ) : (
                           <Tag className="h-3 w-3" />
                         )}
@@ -339,10 +311,6 @@ export function QuickCommonItemsSettingsCard({
                           {preset.fixedPriceGross !== null
                             ? `Precio fijo: ${formatCLP(preset.fixedPriceGross)} (1 clic)`
                             : "Precio abierto (pide monto en Caja)"}
-                          {preset.itemType === "SERVICE" &&
-                            typeof preset.defaultCommissionPercent ===
-                              "number" &&
-                            ` · Comisión ${preset.defaultCommissionPercent}%`}
                         </div>
                       </div>
                     </div>
@@ -418,11 +386,7 @@ export function QuickCommonItemsSettingsCard({
             <select
               value={formType}
               onChange={(e) => {
-                const next = e.target.value as CommonSaleItemType;
-                setFormType(next);
-                if (next === "SERVICE") {
-                  setFormPriceMode("open");
-                }
+                setFormType(e.target.value as "AD_HOC" | "DEPOSIT");
               }}
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900 focus:border-emerald-600 focus:outline-none"
             >
@@ -431,9 +395,6 @@ export function QuickCommonItemsSettingsCard({
               </option>
               <option value="AD_HOC">
                 Producto vario (Suma a ventas de mercadería)
-              </option>
-              <option value="SERVICE">
-                Recarga / Servicio (Solo comisión suma a ganancia)
               </option>
             </select>
           </div>
@@ -451,9 +412,7 @@ export function QuickCommonItemsSettingsCard({
               placeholder={
                 formType === "DEPOSIT"
                   ? "Ej. Envase retornable 1.5L"
-                  : formType === "SERVICE"
-                    ? "Ej. Recarga de cuenta..."
-                    : "Ej. Bolsa, Hielo, Pan"
+                  : "Ej. Bolsa, Hielo, Pan"
               }
               className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm font-semibold text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
@@ -508,27 +467,6 @@ export function QuickCommonItemsSettingsCard({
                 placeholder="1000"
                 className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none"
               />
-            </div>
-          )}
-
-          {formType === "SERVICE" && (
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">
-                Comisión sugerida (%)
-              </label>
-              <input
-                type="text"
-                inputMode="numeric"
-                value={formCommissionPct}
-                onChange={(e) =>
-                  setFormCommissionPct(e.target.value.replace(/[^\d]/g, ""))
-                }
-                placeholder="4"
-                className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-right text-sm font-bold text-slate-900 tabular-nums focus:border-emerald-600 focus:outline-none"
-              />
-              <p className="mt-0.5 text-[11px] text-slate-500">
-                Se calcula automáticamente sobre el monto en Caja (editable).
-              </p>
             </div>
           )}
 
